@@ -318,11 +318,14 @@ try {
   await waitFor(async () => (await sApi()).handoffs.length >= 4);
   sa = await sApi(); calls = await apiCalls();
   check("api worker: Wake Angel starts it again with a fresh hello (which clears the card's note); a refused key stops it with the reason and hands the turn on", calls.length === 6 && sa.waits.filter(w => w.generation === null).length === hellos + 1 && sa.notes.at(-1)?.state === "stopped" && /refused the key/.test(sa.notes.at(-1)?.reason ?? "") && /refused the key/.test(sa.handoffs[3]?.reason ?? ""), JSON.stringify(sa.notes.at(-1)));
-  await apiMode("text"); await setApi(ev(106, "turn", "r6")); await new Promise(x => setTimeout(x, 2500));
+  await apiMode("cut"); await setApi(ev(106, "turn", "r6")); await new Promise(x => setTimeout(x, 2500));
   check("api worker: once stopped it calls nothing until woken", (await apiCalls()).length === 6 && (await plansNow()).length === 1);
   await setApi("a.wake = { n: 2, launch: 'L1' }");
   await waitFor(async () => (await plansNow()).length >= 2);
   ap = await plansNow();
+  check("api worker (0.4.5): a turn asks for at least 8000 tokens", (await apiCalls()).filter(c => /"requestId":"r/.test(c.body?.messages?.[0]?.content?.[0]?.text ?? "")).every(c => c.body?.max_tokens >= 8000), JSON.stringify((await apiCalls()).map(c => c.body?.max_tokens)));
+  check("api worker (0.4.5): a cut-off answer is logged as cut off, with its tokens and stop reason in the audit", /cut off at 8000 tokens/.test(fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8"))
+    && fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").trim().split("\n").map(l => JSON.parse(l)).some(a => a.tool === "api-worker" && a.args?.requestId === "r6" && a.stop === "max_tokens" && a.outTokens === 8000));
   check("api worker: woken again, an answer with no JSON goes in as it came for the module to refuse", ap.length === 2 && ap[1].id === "r6" && ap[1].x === "I would bite the wizard.", JSON.stringify(ap[1] ?? null).slice(0, 200));
   /* 0.4.1: Encounter Builder 0.33.0's fight-start look is answered too, and its "looked" counts as landed (no hand-on) */
   { const handed = (await sApi()).handoffs.length; await apiMode("ok"); await setApi(ev(107, "look", "look", "opus"));

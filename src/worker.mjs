@@ -190,7 +190,8 @@ export class ApiWorker {
       const content = [{ type: "text", text: `${ASK}\n\n${JSON.stringify(ev)}` }];
       const b = ev.packet?.you?.burrow;
       if (b?.judgeGround || b?.judgeWalls) { try { const img = await look(this.foundry, { region: "element", selector: GROUND, maxWidth: 1400, quality: 70 }); content.push({ type: "image", source: { type: "base64", media_type: img.mimeType, data: img.data } }); } catch (e) { this.log("api", `no map picture for the ground: ${e.message}`); } }
-      out = await this.whileThinking(() => this.call(model, content));
+      /* a turn gets at least 8000 tokens to answer in (0.4.5): at 4000, long answers seemed to stop part way through their JSON (never proven: the log held no token counts) */
+      out = await this.whileThinking(() => this.call(model, content, null, { maxTokens: Math.max(8000, Number(this.cfg.apiMaxTokens) || 0) }));
     } catch (e) {
       const why = failureWords(e.status, e.apiMessage ?? e.message);
       this.audit({ tool: "api-worker", args: { requestId: ev.requestId, kind: ev.kind, model }, ok: false, error: why, ms: Date.now() - t0 });
@@ -202,7 +203,8 @@ export class ApiWorker {
     const cost = price ? costOf(u, price) : null, text = (out.json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
     if (cost != null) this.spent += cost;
     /* the answer goes in as it came when it holds no JSON: the module refuses it in words, and its own count of tries decides what comes next */
-    const plan = planOf(text) ?? text;
+    const plan = planOf(text) ?? text, stop = out.json.stop_reason ?? null, cut = stop === "max_tokens";
+    if (cut) this.log("api", `${ev.monster ?? "a monster"} (${ev.kind}): the answer was cut off at ${u.output_tokens ?? "?"} tokens (max_tokens)`);
     const meta = { by: "api", generation: this.generation, model, usage: { in: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), out: u.output_tokens ?? 0, seconds: out.seconds, cost } };
     try { await this.foundry.eval(apiSpendIn, { combatId: ev.combatId, use: { model, cost, in: meta.usage.in, out: meta.usage.out, seconds: out.seconds, requestId: ev.requestId } }); } catch (e) { this.log("api", `couldn't keep the cost on the fight: ${e.message}`); }
     let res;
@@ -212,8 +214,8 @@ export class ApiWorker {
        or the route changed): nothing more. Anything else leaves the turn waiting with nobody on it, so it is handed on (review 2). */
     const landed = ["ready", "running", "done", "manual", "chosen", "looked", "submitted", "held", "stopped", "saves"].includes(res?.state) || (res?.state === "requested" && Number.isFinite(res?.triesLeft)) || res?.ignored;
     if (!landed) await this.handOff(ev, `the API's answer couldn't be handed in (${String(res?.error ?? res?.reason ?? "no answer").slice(0, 120)})`);
-    this.audit({ tool: "api-worker", args: { requestId: ev.requestId, kind: ev.kind, model }, ok: !res?.error, ms: Date.now() - t0, seconds: out.seconds, cost, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
-    this.log("api", `${ev.monster ?? "a monster"} (${ev.kind}, ${model}): ${res?.state ?? "?"}${res?.reason ? ` (${String(res.reason).slice(0, 120)})` : ""}, ${out.seconds.toFixed(1)} s${cost != null ? `, $${cost.toFixed(4)}` : ""}`);
+    this.audit({ tool: "api-worker", args: { requestId: ev.requestId, kind: ev.kind, model }, ok: !res?.error, ms: Date.now() - t0, seconds: out.seconds, cost, outTokens: u.output_tokens ?? null, stop, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
+    this.log("api", `${ev.monster ?? "a monster"} (${ev.kind}, ${model}): ${res?.state ?? "?"}${res?.reason ? ` (${String(res.reason).slice(0, 120)})` : ""}, ${out.seconds.toFixed(1)} s, ${u.output_tokens ?? "?"} out${cut ? " (cut off)" : ""}${cost != null ? `, $${cost.toFixed(4)}` : ""}`);
   }
   async handOff(ev, why) {
     try { await this.foundry.eval(apiSubmitIn, { combatId: ev.combatId, requestId: ev.requestId, plan: null, meta: { by: "api", generation: this.generation }, handOff: why }); }

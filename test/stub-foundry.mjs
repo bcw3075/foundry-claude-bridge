@@ -116,6 +116,7 @@ export function startStub(port = 30999) {
       return res.json({ content: [{ type: "text", text: '{"reply": "Three wolves.", "brief": {"name": "Wolves", "creatures": [{"uuid": "Actor.w1", "count": 3}]}}' }], usage: { input_tokens: 500, cache_read_input_tokens: 2000, output_tokens: 120 }, stop_reason: "end_turn" }); }
     if (api.mode === "room") return res.json({ content: [{ type: "text", text: '{"room": 2, "why": "They sleep in the back room, out of sight."}' }], usage: { input_tokens: 1500, output_tokens: 30 }, stop_reason: "end_turn" });
     if (api.mode === "text") return res.json({ content: [{ type: "text", text: "I would bite the wizard." }], usage: { input_tokens: 10, output_tokens: 5 }, stop_reason: "end_turn" });
+    if (api.mode === "cut") return res.json({ content: [{ type: "text", text: "I would bite the wizard." }], usage: { input_tokens: 10, output_tokens: 8000 }, stop_reason: "max_tokens" });
     res.json({ content: [{ type: "text", text: '```json\n{ "requestId": "r1", "reason": "Bite the nearest.", "steps": [{ "do": "strike", "item": "jaws", "target": "E1" }] }\n```' }],
       usage: { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 0, output_tokens: 200 }, stop_reason: "end_turn" });
   });
