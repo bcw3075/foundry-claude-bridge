@@ -86,6 +86,10 @@ try {
   r = await call("map_exploration_sync"); check("map_exploration_sync", r.ok && r.data.exploredSqMi === 66.29, r.text);
   r = await call("map_sheet_export", { sceneId: "s1" }); check("map_sheet_export", r.ok && r.data.fingerprint === -356423167);
   r = await call("map_sheet_apply", { data: { paint: "" } }); check("map_sheet_apply", r.ok && !!r.data.job);
+  /* the bridge's cursor never goes out (Rhea, 2026-12-01): the init script wraps broadcastActivity and clears the shown cursor once */
+  await new Promise(r => setTimeout(r, 1500));
+  r = await call("run_script", { code: "game.user.broadcastActivity({ cursor: { x: 5, y: 5 }, ruler: null }); game.user.broadcastActivity({ cursor: { x: 6, y: 6 } }); return window.__stubActivity" });
+  check("the bridge's cursor is never broadcast", r.ok && JSON.stringify(r.data) === JSON.stringify([{ cursor: null }, { ruler: null }]), r.text);
   r = await call("run_script", { code: "return game.world.title + ' ' + (await Promise.resolve(42))" }); check("run_script (allowed in test config)", r.ok && r.data === "PF2 Test 42", r.text);
   r = await call("job_status", { job: "nope" }); check("unknown job fails cleanly", !r.ok);
 

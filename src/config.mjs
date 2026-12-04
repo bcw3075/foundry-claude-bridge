@@ -24,6 +24,9 @@ const DEFAULTS = {
   /* let Claude open hidden test sessions and use real input and screenshots (the session, ui_* and client_tools tools).
      Off unless the owner turns it on here. */
   allowUi: false,
+  /* keep the bridge's own mouse pointer from showing on other people's screens (Rhea, 2026-12-01: players saw it in a live game).
+     Set false only to see it while testing. */
+  hideCursor: true,
   /* the UI tools only work while one of these worlds is running (world ids) */
   uiWorlds: ["pf2-test"],
   /* the Foundry accounts the two test sessions join as. Neither may be the bridge's own account, and the tools refuse

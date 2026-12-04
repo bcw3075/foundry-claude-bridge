@@ -99,6 +99,7 @@ export function startStub(port = 30999) {
       document.getElementById("open-dialog").addEventListener("click",()=>openDialog());
       setInterval(async()=>{ try{ const a=await (await fetch("/stub/alive")).json(); if(!a.alive) location.href="/join"; users.forEach(u=>{u.active=a.online.includes(u.name)}); }catch(e){} },500);
       window.game.socket.disconnect=()=>{navigator.sendBeacon("/stub/logout?user=${uid}")};
+      window.__stubActivity=[]; game.user.broadcastActivity=(d)=>{window.__stubActivity.push(d)};
     </script></body></html>`);
   });
   /* a stand-in for the Claude Messages API (0.4.0): it records each call (whether a key came, never the key itself) and answers by its mode */

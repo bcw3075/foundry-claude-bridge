@@ -78,6 +78,22 @@ export async function installHelpers(page) {
   });
 }
 
+/** Installed on the bridge's own page before every load (a world relaunch, a rejoin, and a reload Foundry starts by itself, such as turning a
+    module on, which a helper installed after joining would miss): the bridge's user never shares its cursor. Foundry sends a GM's cursor to
+    everyone the world's "show cursor" permission allows, and the bridge's account shares a role with real people, so the permission can't be used.
+    Each page load gets a fresh `game.user`: the loop wraps its broadcastActivity once, drops `cursor` from it, and clears the shown one. */
+export function hideCursorScript() {
+  const t = setInterval(() => {
+    const u = window.game?.user;
+    if (!u || typeof u.broadcastActivity !== "function" || u.__bridgeNoCursor) return;
+    const orig = u.broadcastActivity.bind(u);
+    u.broadcastActivity = (data = {}, opts) => { if (data && "cursor" in data) { data = { ...data }; delete data.cursor; if (!Object.keys(data).length) return; } return orig(data, opts); };
+    u.__bridgeNoCursor = true;
+    try { orig({ cursor: null }); } catch {}
+  }, 1000);
+  window.addEventListener("pagehide", () => clearInterval(t));
+}
+
 /** Run a self-contained function in a page with a time limit. */
 export async function evalOn(page, fn, arg, ms) {
   let timer;
@@ -115,6 +131,7 @@ export class FoundryClient {
     this.browser = await chromium.launch(launchOptions(this.cfg));
     const ctx = await this.browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: true });
     this.page = await ctx.newPage();
+    if (this.cfg.hideCursor !== false) await this.page.addInitScript(hideCursorScript);
     watchConsole(this.page, this.console, this.log, "foundry");
     this.page.on("crash", () => { this.state = "down"; this.lastError = "page crashed"; });
     await this.join().catch(e => this.fail(e));
@@ -154,7 +171,10 @@ export class FoundryClient {
     try {
       alive = await this.page.evaluate(() => !!(window.game?.ready && game.socket?.connected && location.pathname.endsWith("/game"))).catch(() => false);
     } catch { alive = false; }
-    if (alive) { if (this.state !== "ready") { this.state = "ready"; this.log("foundry", "connection is back"); } return; }
+    if (alive) {
+      /* a reload Foundry made by itself (a module turned on) keeps the login but clears the helpers: put them back */
+      if (!(await this.page.evaluate(() => !!window.__bridge).catch(() => true))) { await installHelpers(this.page).catch(() => {}); this.log("foundry", "the page reloaded itself: helpers put back"); }
+      if (this.state !== "ready") { this.state = "ready"; this.log("foundry", "connection is back"); } return; }
     if (this.state === "ready") this.log("foundry", "connection lost, will rejoin");
     this.state = "down";
     try { await this.join(); } catch (e) { this.fail(e); }
