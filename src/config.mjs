@@ -107,6 +107,14 @@ const DEFAULTS = {
   /* a guard against a fault that repaints in a loop, kept across restarts (data/paint-ledger.json): at most this many requests an hour. The owner
      caps money on Google's side (0.6.1 dropped the daily dollar cap). A GM can raise the hour's limit from the module ("Allow 30 more this hour"),
      never past paintMaxGrant more; the bridge never raises it by itself. */
+  /* ---- bridge_update (0.7.0): the bridge updates itself (with allowAdmin). The release zip's address must start with one of swapSources. ---- */
+  bridgeUpdateZip: "https://raw.githubusercontent.com/bcw3075/foundry-claude-bridge/main/dist/foundry-claude-bridge.zip",
+  /* the install to update (default: this folder), where its backups go (default: "<folder>-backups" beside it), the command run when the
+     release changes package.json or package-lock.json, and whether the bridge restarts itself after (its Start window's loop starts it again) */
+  bridgeRoot: null,
+  bridgeBackupDir: null,
+  bridgeNpmCommand: "npm install --omit=dev --no-audit --no-fund",
+  bridgeRestart: true,
   paintMaxPerHour: 30,
   paintMaxGrant: 300,
   /* how often it looks for an ask (a read that writes nothing), how long one request may take, and the wait before a retry (then twice as long) */
@@ -124,11 +132,15 @@ export function loadConfig() {
   cfg.publicUrl = cfg.publicUrl.replace(/\/+$/, "");
   cfg.foundryDataPath = path.resolve(ROOT, cfg.foundryDataPath);
   cfg.moduleBackupDir = path.resolve(ROOT, cfg.moduleBackupDir || path.join(cfg.foundryDataPath, "..", "module-backups"));
+  cfg.bridgeRoot = path.resolve(ROOT, cfg.bridgeRoot || ".");
+  cfg.bridgeBackupDir = path.resolve(ROOT, cfg.bridgeBackupDir || `${cfg.bridgeRoot}-backups`);
   return cfg;
 }
 
 export function saveConfig(cfg) {
   const out = { ...cfg };
   out.dataDir = path.relative(ROOT, cfg.dataDir) || "data";
+  if (out.bridgeRoot === ROOT) delete out.bridgeRoot;
+  if (out.bridgeBackupDir === `${ROOT}-backups`) delete out.bridgeBackupDir;
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(out, null, 2) + "\n");
 }

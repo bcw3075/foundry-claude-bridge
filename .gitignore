@@ -6,3 +6,6 @@ api-test-results/
 test/.foundry/
 test/.secrets/
 secrets/
+test/.bridge/
+test/.bridge-backups/
+test/.launch/

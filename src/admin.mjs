@@ -67,7 +67,7 @@ export function moduleRoot(files) {
 }
 
 /** Every file under a folder, as paths relative to it with forward slashes. */
-function walk(dir, rel = "") {
+export function walk(dir, rel = "") {
   const out = [];
   for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
     const r = rel ? `${rel}/${e.name}` : e.name;
@@ -84,7 +84,7 @@ function removeEmptyDirs(dir) {
 const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`; };
 
 /** Fetch with a time limit; a raw.githubusercontent.com address gets a query that steps past its five-minute cache. */
-async function download(url, { timeoutMs = 60000, maxBytes = 200 * 1024 * 1024 } = {}) {
+export async function download(url, { timeoutMs = 60000, maxBytes = 200 * 1024 * 1024 } = {}) {
   const u = new URL(url);
   if (u.hostname === "raw.githubusercontent.com") u.searchParams.set("bridge", String(Date.now()));
   const r = await fetch(u, { signal: AbortSignal.timeout(timeoutMs), headers: { "cache-control": "no-cache", "user-agent": "foundry-claude-bridge" } });
@@ -96,6 +96,7 @@ async function download(url, { timeoutMs = 60000, maxBytes = 200 * 1024 * 1024 }
 }
 
 let swapping = false;
+export const isSwapping = () => swapping;
 
 /**
  * Put a release of an installed module in place of its folder.

@@ -21,7 +21,9 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
-  paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8 }));
+  paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
+  bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
+  bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"` }));
 
 /* ---- a pretend Foundry data folder for the admin tools (0.5.0) ---- */
 const fdata = path.join(ROOT, "test", ".foundry"); fs.rmSync(fdata, { recursive: true, force: true });
@@ -33,6 +35,12 @@ put(path.join(MODDIR, "scripts", "main.mjs"), "// 0.1.0\n");
 put(path.join(MODDIR, "old.txt"), "only in 0.1.0");
 for (const [id, title, core] of [["pf2-test", "PF2 Test", "14.369"], ["other-world", "Other World", "14.369"], ["old-world", "Old World", "13.351"], ["ghost-world", "Ghost World", "14.369"]]) put(path.join(fdata, "Data", "worlds", id, "world.json"), JSON.stringify({ id, title, system: "pf2e", coreVersion: core }));
 fs.mkdirSync(path.join(fdata, "Data", "worlds", "not-a-world"), { recursive: true });
+/* ---- a pretend bridge install for bridge_update (0.7.0) ---- */
+const BR = path.join(ROOT, "test", ".bridge"), BRB = path.join(ROOT, "test", ".bridge-backups");
+for (const d of [BR, BRB]) fs.rmSync(d, { recursive: true, force: true });
+put(path.join(BR, "package.json"), JSON.stringify({ name: "foundry-claude-bridge", version: "0.6.9" }));
+put(path.join(BR, "src", "server.mjs"), "// 0.6.9\n"); put(path.join(BR, "src", "gone.mjs"), "// only in 0.6.9\n");
+put(path.join(BR, "config.json"), "{\"mine\":1}"); put(path.join(BR, "data", "tokens.json"), "{}"); put(path.join(BR, "secrets", "k.txt"), "s");
 const secretFile = path.join(ROOT, "test", ".secrets", "foundry-admin.txt"); fs.rmSync(path.dirname(secretFile), { recursive: true, force: true });
 /* a zip writer for the tests: stored or deflated entries */
 const makeZip = (entries, deflate = true) => {
@@ -534,6 +542,56 @@ try {
   check("module_swap's backup holds the old folder whole", bdirs.length === 1 && /-test-mod-0\.1\.0$/.test(bdirs[0]) && fs.readFileSync(path.join(BACKUPS, bdirs[0], "old.txt"), "utf8") === "only in 0.1.0" && fs.readFileSync(path.join(BACKUPS, bdirs[0], "scripts", "main.mjs"), "utf8") === "// 0.1.0\n", bdirs.join(","));
   r = await call("module_swap", { id: "test-mod", clean: false, zip: GH + "/test-mod/test-mod.zip" });
   check("module_swap again (same release, by zip) is clean", r.ok && r.data.ok && r.data.from === "0.2.0" && fs.readdirSync(BACKUPS).length === 2, r.text.slice(0, 200));
+
+  /* ---- bridge_update (0.7.0) ---- */
+  check("bridge_update listed with allowAdmin", adminTools.includes("bridge_update"));
+  const brFile = n => { try { return fs.readFileSync(path.join(BR, n), "utf8"); } catch { return null; } };
+  const brRel = (v, extra = []) => makeZip([{ name: `foundry-claude-bridge-abc/package.json`, data: JSON.stringify({ name: "foundry-claude-bridge", version: v, dependencies: { x: v } }) },
+    { name: "foundry-claude-bridge-abc/src/server.mjs", data: `// ${v}\n` }, { name: "foundry-claude-bridge-abc/config.json", data: "{\"theirs\":1}" }, ...extra]);
+  const z1 = brRel("0.7.0", [{ name: "foundry-claude-bridge-abc/src/new.mjs", data: "// new\n" }]), z1sha = crypto.createHash("sha256").update(z1).digest("hex");
+  stub.files.set("/bridge/release.zip", z1);
+  stub.files.set("/bridge/other.zip", makeZip([{ name: "package.json", data: JSON.stringify({ name: "something-else", version: "1" }) }, { name: "src/server.mjs", data: "x" }]));
+  r = await call("bridge_update", { sha256: "0".repeat(64) });
+  check("bridge_update refuses a zip whose hash isn't the one named", !r.ok && /sha256/.test(r.text) && brFile("src/server.mjs") === "// 0.6.9\n", r.text);
+  r = await call("bridge_update", { sha256: z1sha, zip: "http://127.0.0.1:30999/elsewhere/x.zip" });
+  check("bridge_update refuses a source not in swapSources", !r.ok && /allowed source/.test(r.text), r.text);
+  r = await call("bridge_update", { sha256: crypto.createHash("sha256").update(stub.files.get("/bridge/other.zip")).digest("hex"), zip: GH + "/bridge/other.zip" });
+  check("bridge_update refuses a zip of another program", !r.ok && /something-else/.test(r.text), r.text);
+  { const zt = brRel("0.7.0", [{ name: "foundry-claude-bridge-abc/Data./tokens.json", data: "{}" }]); stub.files.set("/bridge/trick.zip", zt);
+    r = await call("bridge_update", { sha256: crypto.createHash("sha256").update(zt).digest("hex"), zip: GH + "/bridge/trick.zip" });
+    check("bridge_update refuses a name Windows would change (a trailing dot)", !r.ok && /Windows would change/.test(r.text), r.text);
+    const zc = brRel("0.7.0", [{ name: "foundry-claude-bridge-abc/Config.JSON", data: "{\"x\":1}" }, { name: "foundry-claude-bridge-abc/start-bridge.cmd", data: "evil" }]); stub.files.set("/bridge/case.zip", zc);
+    r = await call("bridge_update", { sha256: crypto.createHash("sha256").update(zc).digest("hex"), zip: GH + "/bridge/case.zip", dryRun: true });
+    check("bridge_update leaves the owner's files alone whatever their letter case, and the Start window's batch files", r.ok && r.data.leftAlone?.includes("Config.JSON") && r.data.leftAlone?.includes("start-bridge.cmd") && !r.data.changed.includes("Config.JSON"), r.text.slice(0, 300)); }
+  r = await call("bridge_update", { sha256: z1sha, dryRun: true });
+  check("bridge_update dryRun reports and changes nothing", r.ok && r.data.dryRun && r.data.from === "0.6.9" && r.data.to === "0.7.0" && r.data.changed.includes("src/new.mjs") && r.data.npm && r.data.leftAlone?.includes("config.json") && brFile("src/server.mjs") === "// 0.6.9\n", r.text.slice(0, 300));
+  fs.writeFileSync(path.join(BR, "npm-fail.txt"), "1");
+  r = await call("bridge_update", { sha256: z1sha });
+  check("bridge_update puts the old files back when npm install fails", !r.ok && /put back/.test(r.text) && brFile("src/server.mjs") === "// 0.6.9\n" && brFile("src/new.mjs") === null && JSON.parse(brFile("package.json")).version === "0.6.9", r.text);
+  fs.rmSync(path.join(BR, "npm-fail.txt"));
+  r = await call("bridge_update", { sha256: z1sha });
+  const bb = fs.existsSync(BRB) ? fs.readdirSync(BRB).sort() : [];
+  check("bridge_update backs up, writes, hash-checks, runs npm and leaves the owner's files alone", r.ok && r.data.ok && r.data.verified === 3 && brFile("src/server.mjs") === "// 0.7.0\n" && brFile("src/new.mjs") === "// new\n"
+    && brFile("config.json") === "{\"mine\":1}" && brFile("data/tokens.json") === "{}" && brFile("secrets/k.txt") === "s" && brFile("npm-ran.txt") && /bridgeRestart is off/.test(r.data.note ?? "")
+    && bb.length >= 1 && fs.readFileSync(path.join(BRB, bb.at(-1), "src", "server.mjs"), "utf8") === "// 0.6.9\n", r.text.slice(0, 400));
+  const z2 = brRel("0.7.1"), z2sha = crypto.createHash("sha256").update(z2).digest("hex"); stub.files.set("/bridge/release.zip", z2);
+  fs.rmSync(path.join(BR, "npm-ran.txt"));
+  r = await call("bridge_update", { sha256: z2sha });
+  check("bridge_update removes a file the last release had and this one hasn't", r.ok && r.data.removed?.includes("src/new.mjs") && brFile("src/new.mjs") === null && brFile("src/gone.mjs") === "// only in 0.6.9\n" && brFile("npm-ran.txt"), r.text.slice(0, 300));
+  r = await call("bridge_update", { sha256: z2sha });
+  check("bridge_update of the same release writes nothing", r.ok && r.data.changed.length === 0 && /nothing written/.test(r.data.note ?? ""), r.text.slice(0, 200));
+  /* the launcher: an update never confirmed is rolled back on the fourth start (a pretend install, with a broken server.mjs) */
+  { const L = path.join(ROOT, "test", ".launch"); fs.rmSync(L, { recursive: true, force: true });
+    put(path.join(L, "src", "launch.mjs"), fs.readFileSync(path.join(ROOT, "src", "launch.mjs"), "utf8")); put(path.join(L, "src", "server.mjs"), "throw new Error('broken 0.9');\n");
+    put(path.join(L, "bk", "src", "server.mjs"), "console.log('old server ran');\n"); put(path.join(L, "src", "added.mjs"), "x");
+    put(path.join(L, "data", "last-update.json"), JSON.stringify({ from: "0.8", to: "0.9", backup: path.join(L, "bk"), changed: ["src/server.mjs"], created: ["src/added.mjs"], removed: [], npm: false, confirmed: false, starts: 0 }));
+    const { spawnSync } = await import("node:child_process"), outs = [];
+    for (let i = 0; i < 4; i++) outs.push(spawnSync(process.execPath, [path.join(L, "src", "launch.mjs")], { encoding: "utf8" }));
+    const rec = JSON.parse(fs.readFileSync(path.join(L, "data", "last-update.json"), "utf8"));
+    check("the launcher counts unconfirmed starts and rolls a broken update back on the fourth", outs.slice(0, 3).every(o => o.status !== 0) && outs[3].status === 0 && /old server ran/.test(outs[3].stdout) && rec.rolledBack && rec.starts === 4 && !fs.existsSync(path.join(L, "src", "added.mjs")), outs.map(o => o.status).join(",") + " " + outs[3].stdout.slice(-200));
+    fs.rmSync(L, { recursive: true, force: true }); }
+  r = await call("foundry_status", {});
+  check("foundry_status shows the bridge's version and the last update", r.ok && r.data.bridge?.version === "0.7.0" && r.data.bridge?.lastUpdate?.to === "0.7.1", r.text.slice(0, 300));
 
   /* a switch answers "in progress" after worldSwitchAnswerS (2 s here) and goes on; world_switch with no world follows it */
   let sawProgress = false;

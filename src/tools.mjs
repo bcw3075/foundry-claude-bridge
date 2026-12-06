@@ -2,7 +2,8 @@
    Reads are free; writes are the few the GM asked for; nothing here deletes documents. The admin tools (allowAdmin) replace module files and stop and start worlds; see src/admin.mjs. */
 import { z } from "zod";
 import * as ui from "./ui.mjs";
-import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp } from "./admin.mjs";
+import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping } from "./admin.mjs";
+import { updateBridge, lastUpdate, isUpdating } from "./update.mjs";
 
 const json = v => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 1) }] });
 /* an image plus a short JSON note; the image is returned to the caller and never written anywhere */
@@ -64,7 +65,7 @@ async function fightPlanOnce({ combatId, requestId, plan, generation, model, che
 /* the MCP server is built fresh for every request, so the running world switch is kept here, once per process */
 let switching = null;
 
-export function registerTools(server, foundry, cfg, audit, sessions = null, worker = null, painter = null) {
+export function registerTools(server, foundry, cfg, audit, sessions = null, worker = null, painter = null, hooks = {}) {
   const tool = (name, def, run) => server.registerTool(name, def, async (args, extra) => {
     const t0 = Date.now();
     try {
@@ -85,7 +86,8 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     inputSchema: {}, annotations: READ
   }, async () => {
     const s = foundry.status(), api = worker ? worker.status() : null, paint = painter ? painter.status() : null;   /* the API worker (0.4.0): whether it has a key, listens, stopped and why, calls this hour */
-    if (s.state !== "ready") return json({ connected: false, ...s, ...(api ? { api } : {}), ...(paint ? { paint } : {}) });
+    const up = cfg.allowAdmin ? lastUpdate(cfg) : null, bridge = { version: hooks.version ?? null, ...(up ? { lastUpdate: { at: up.at, from: up.from, to: up.to, changed: up.changed.length, removed: up.removed.length, npm: up.npm } } : {}) };
+    if (s.state !== "ready") return json({ connected: false, bridge, ...s, ...(api ? { api } : {}), ...(paint ? { paint } : {}) });
     const info = await foundry.eval(() => ({
       world: game.world.title, worldId: game.world.id, core: game.version, system: `${game.system.id} ${game.system.version}`,
       user: game.user.name, role: game.user.role, paused: game.paused,
@@ -95,7 +97,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       worldTime: game.time.worldTime,
       modules: [...game.modules].filter(m => m.active).map(m => `${m.id} ${m.version}`)
     }));
-    return json({ connected: true, since: s.since, ...info, ui: cfg.allowUi ? { enabled: true, worlds: cfg.uiWorlds, ...(sessions?.status() ?? {}) } : { enabled: false }, ...(api ? { api } : {}), ...(paint ? { paint } : {}) });
+    return json({ connected: true, bridge, since: s.since, ...info, ui: cfg.allowUi ? { enabled: true, worlds: cfg.uiWorlds, ...(sessions?.status() ?? {}) } : { enabled: false }, ...(api ? { api } : {}), ...(paint ? { paint } : {}) });
   });
 
   /* ---------- chat ---------- */
@@ -315,6 +317,34 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     }, async args => {
       if (args.manifest && args.zip) throw new Error("Give manifest or zip, not both.");
       return json(await swapModule(cfg, args, log));
+    });
+
+    tool("bridge_update", {
+      title: "Update the bridge itself",
+      description: "Install a release of this bridge from its zip (default: the release zip in the bridge's repo; only from swapSources) and restart. sha256 is required: only the exact zip named is installed. Backs up every file it replaces; never touches config.json, data/, secrets/ or node_modules/; reads every file back by hash; runs npm install when package.json or package-lock.json changed and puts the old files back if that fails. Then the bridge stops and its Start window starts the new version about 12 s later: call foundry_status after about 30 s (bridge.version, bridge.lastUpdate); if the new version fails to start three times, the launcher puts the old one back. An npm install can take minutes: the call then answers inProgress after about 45 s, and the update goes on and restarts by itself. Refused while a world switch or module swap runs, or an Encounter Builder monster turn is busy (unless force: true). dryRun: check and report, change nothing.",
+      inputSchema: {
+        sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).describe("The release zip's sha256"),
+        zip: z.string().url().max(500).optional().describe("A zip URL to use instead of the configured release zip"),
+        dryRun: z.boolean().default(false), force: z.boolean().default(false).describe("Update even while a monster turn is busy (it is cut off)")
+      }, annotations: ADMIN
+    }, async ({ sha256, zip, dryRun, force }) => {
+      if (!dryRun && switching && !switching.done) throw new Error(`Not updating: a world switch to ${switching.to} is running, and the restart would cut it off.`);
+      if (!dryRun && isSwapping()) throw new Error("Not updating: a module swap is running.");
+      if (!dryRun && isUpdating()) throw new Error("An update is already running; foundry_status shows bridge.lastUpdate when it is done.");
+      if (!dryRun && !force && foundry.state === "ready") {
+        const busy = await foundry.eval(fightBusy, undefined, { timeout: 10000 }).catch(() => ({ busy: false }));
+        if (busy.busy) throw new Error("Not updating: an Encounter Builder monster turn is busy, and the restart would cut it off. Wait for it, or force: true.");
+      }
+      /* the update goes on by itself if the call is cut (an npm install takes minutes; claude.ai cuts a call at 60 s) */
+      const job = updateBridge(cfg, { sha256, zip, dryRun }, (area, msg) => foundry.log?.(area, msg)).then(r => {
+        if (r.restart) { hooks.restart?.(); r.note = "Restarting: the bridge stops in about 2 s and its Start window starts it again about 10 s later. Call foundry_status after about 30 s."; }
+        else if (r.ok && r.changed?.length && !dryRun) r.note = "Installed; bridgeRestart is off, so the new code runs from the next restart.";
+        const { restart, ...out } = r; return out;
+      });
+      const done = await within(job.then(r => ({ r }), e => ({ e })), cfg.worldSwitchAnswerS * 1000);
+      if (!done) { job.catch(e => foundry.log?.("admin", `bridge_update failed: ${e.message}`)); return json({ inProgress: true, note: "Still installing (npm install, likely). It goes on by itself and restarts the bridge when done; foundry_status shows bridge.lastUpdate, or bridge.log says why it failed." }); }
+      if (done.e) throw done.e;
+      return json(done.r);
     });
 
     tool("world_switch", {
