@@ -104,8 +104,9 @@ const DEFAULTS = {
   paintModel: "gemini-nano-banana-2.1",
   /* dollars per picture by size, from Google's pricing page (read 2026-12-06), for the cost the module shows */
   paintPrices: { "gemini-nano-banana-2.1": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 }, "gemini-3.1-flash-image": { "1K": 0.067, "2K": 0.101, "4K": 0.151 }, "gemini-3-pro-image": { "1K": 0.134, "2K": 0.134, "4K": 0.24 } },
-  /* a guard against a fault that loops: at most this many requests an hour (about $1 at 1K) */
+  /* guards against a fault that loops, kept across restarts (data/paint-ledger.json): at most this many requests an hour, and this many dollars a day */
   paintMaxPerHour: 30,
+  paintMaxDollarsPerDay: 3,
   /* how often it looks for an ask (a read that writes nothing), how long one request may take, and the wait before a retry (then twice as long) */
   paintPollS: 5,
   paintTimeoutS: 150,

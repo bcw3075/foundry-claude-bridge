@@ -69,9 +69,9 @@ export function startStub(port = 30999) {
         tool:async(sid,name,input)=>{window.__stubAsk.tools.push({sid,name,input});return name==="find_creatures"?{creatures:[{uuid:"Actor.w1",name:"Wolf",level:1}]}:{error:"stub: no "+name}},
         answer:async(sid,seq,a,meta)=>{window.__stubAsk.answers.push({sid,seq,a,meta});return meta?.failed?{state:"refused",error:meta.failed}:{state:"answered"}}};
       /* Angel's Map Generator (bridge 0.6.0): set __stubPaint.ask to a pending ask; answer records what the painter hands back */
-      window.__stubPaint={ask:null,answers:[]};
-      const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:()=>{const r=window.__stubPaint;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)?r.ask:null},
-        answer:async(sid,seq,res)=>{window.__stubPaint.answers.push({sid,seq,res});return res?.failed?{state:"failed"}:{state:"painted"}}}}};
+      window.__stubPaint={ask:null,answers:[],throws:0};
+      const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:skip=>{const r=window.__stubPaint;r.skips=skip;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(r.ask.sceneId+"|"+r.ask.seq)?r.ask:null},
+        answer:async(sid,seq,res)=>{const r=window.__stubPaint;if(r.throws>0){r.throws--;throw new Error("stub: the page went away")}r.answers.push({sid,seq,res});return res?.failed?{state:"failed"}:{state:"painted"}}}}};
       const encounterBuilder={id:"lythara-encounter-builder",version:"0.3.3",active:true,api:{room,ask,fight:{current:c=>window.__stubFight,waitForEvent:brainWait,submitPlan:brainCall("submit"),checkPlan:brainCall("check"),reportFailure:brainCall("giveUp"),
         handOff:async(c,id,reason,meta)=>{window.__stubApi.handoffs.push({combat:c.id,id,reason,meta});return {state:"requested",handedOff:true}},
         route:{wanted:()=>({ok:true,want:window.__stubApi.want,wake:window.__stubApi.wake,launch:window.__stubApi.launch}),note:async n=>{window.__stubApi.notes.push(n);return n},

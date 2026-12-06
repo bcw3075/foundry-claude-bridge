@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase } from "../src/auth.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf } from "../src/worker.mjs";
-import { imageOf, errorWords, paintCost, paintTarget, photoUrl } from "../src/painter.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey } from "../src/painter.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
@@ -21,7 +21,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
-  paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 7 }));
+  paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8 }));
 
 /* ---- a pretend Foundry data folder for the admin tools (0.5.0) ---- */
 const fdata = path.join(ROOT, "test", ".foundry"); fs.rmSync(fdata, { recursive: true, force: true });
@@ -435,32 +435,44 @@ try {
       && pc.photoSame && pc.mime === "image/jpeg" && pc.format?.aspect_ratio === "5:4" && pc.format?.image_size === "1K" && pc.format?.type === "image" && /No black ink/.test(pc.text) && Math.abs(got.cost - 0.0336) < 1e-9 && got.model === "gemini-nano-banana-2.1",
       JSON.stringify({ got, pc }).slice(0, 400));
     await new Promise(x => setTimeout(x, 2500));
-    check("painter: an ask is painted once", (await answers()).length === 2 && (await pcalls()).length === 1);
-    await pmode("401"); await ask(603); await waitFor(async () => (await answers()).length > 2);
+    check("painter: an ask is painted once, and the module is told which asks the painter has taken", (await answers()).length === 2 && (await pcalls()).length === 1
+      && (await call("run_script", { code: "return window.__stubPaint.skips" })).data?.includes("sMap1|602"));
+    /* the answer doesn't reach the module (the page went away): handed in again at the next look, not painted again */
+    await call("run_script", { code: "window.__stubPaint.throws = 1; return 1" }); await ask(609); await waitFor(async () => (await answers()).length > 2);
     a = await answers();
-    check("painter: a refused key is answered failed with Google's words", /Google answered 400: API key not valid/.test(a[2]?.res?.failed ?? "") && !(a[2]?.res?.failed ?? "").includes(GKEY), a[2]?.res?.failed);
-    await pmode("500"); await ask(604); await waitFor(async () => (await answers()).length > 3, 60);
+    check("painter: an answer that didn't land is handed in again, without a second painting", a[2]?.seq === 609 && a[2]?.res?.path === `${DIR}/sMap1-ground-paint-609.png` && (await pcalls()).length === 2, JSON.stringify(a[2] ?? null).slice(0, 200));
+    /* the module asks again for a picture already on disk (a restart lost the answer): handed in, not paid for */
+    await call("run_script", { code: "window.__stubPaint.answers = window.__stubPaint.answers.filter(x => x.seq !== 602); return 1" });
+    const nAns = (await answers()).length;
+    check("painter: an ask it has answered stays answered after the module forgets (skip)", await new Promise(r => setTimeout(r, 2500)).then(async () => (await answers()).length === nAns && (await pcalls()).length === 2));
+    await call("run_script", { code: "window.__stubPaint.answers = []; return 1" });
+    await pmode("401"); await ask(603); await waitFor(async () => (await answers()).length > 0);
+    a = await answers();
+    check("painter: a refused key is answered failed with Google's words", /Google answered 400: API key not valid/.test(a[0]?.res?.failed ?? "") && !(a[0]?.res?.failed ?? "").includes(GKEY), a[0]?.res?.failed);
+    await pmode("500"); await ask(604); await waitFor(async () => (await answers()).length > 1, 60);
     a = await answers(); const n500 = (await pcalls()).filter(c => c.mode === "500").length;
-    check("painter: a failing API is tried three times, then answered failed", /Google answered 500/.test(a[3]?.res?.failed ?? "") && n500 === 3, `${n500} tries; ${a[3]?.res?.failed}`);
-    await pmode("noimage"); await ask(605); await waitFor(async () => (await answers()).length > 4);
+    check("painter: a failing API is tried three times, then answered failed", /Google answered 500/.test(a[1]?.res?.failed ?? "") && n500 === 3, `${n500} tries; ${a[1]?.res?.failed}`);
+    await pmode("noimage"); await ask(605); await waitFor(async () => (await answers()).length > 2);
     a = await answers();
-    check("painter: an answer with no picture is answered failed", /no picture/.test(a[4]?.res?.failed ?? ""), a[4]?.res?.failed);
+    check("painter: an answer with no picture is answered failed", /no picture/.test(a[2]?.res?.failed ?? ""), a[2]?.res?.failed);
     await pmode("ok"); const before = (await pcalls()).length;
-    await ask(606, ", dir: 'worlds/pf2-test/elsewhere'"); await waitFor(async () => (await answers()).length > 5);
+    await ask(606, ", dir: 'worlds/pf2-test/elsewhere'"); await waitFor(async () => (await answers()).length > 3);
     a = await answers();
-    check("painter: an ask whose photograph is outside the module's folder is refused without calling Google", /module's folder/.test(a[5]?.res?.failed ?? "") && (await pcalls()).length === before, a[5]?.res?.failed);
-    await ask(607); await waitFor(async () => (await answers()).length > 6);
-    await ask(608); await waitFor(async () => (await answers()).length > 7);
+    check("painter: an ask whose photograph is outside the module's folder is refused without calling Google", /module's folder/.test(a[3]?.res?.failed ?? "") && (await pcalls()).length === before, a[3]?.res?.failed);
+    await ask(607); await waitFor(async () => (await answers()).length > 4);
+    await ask(608); await waitFor(async () => (await answers()).length > 5);
     a = await answers();
-    check("painter: past paintMaxPerHour requests it refuses, in words", a[6]?.res?.path && /limit of 7 paintings an hour/.test(a[7]?.res?.failed ?? ""), a[7]?.res?.failed);
+    check("painter: past paintMaxPerHour requests it refuses, in words", a[4]?.res?.path && /limit of 8 paintings an hour/.test(a[5]?.res?.failed ?? ""), a[5]?.res?.failed);
     const st = await call("foundry_status", {});
-    check("painter: foundry_status shows the painter (key there, model, paintings this hour, spent) and never the key", st.data?.paint?.key === true && st.data.paint.model === "gemini-nano-banana-2.1" && st.data.paint.paintsLastHour >= 7 && st.data.paint.spent > 0 && !st.text.includes(GKEY), JSON.stringify(st.data?.paint));
+    check("painter: foundry_status shows the painter (key there, model, paintings this hour, spent) and never the key", st.data?.paint?.key === true && st.data.paint.model === "gemini-nano-banana-2.1" && st.data.paint.paintsLastHour >= 8 && st.data.paint.spentToday > 0 && st.data.paint.spent > 0 && !st.text.includes(GKEY), JSON.stringify(st.data?.paint));
     const h = await (await fetch(PUB + "/health")).json();
     check("painter: /health says whether it can paint", h.paint === "ready", JSON.stringify(h));
     check("painter: the helpers", imageOf({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "x".repeat(200) } }] } }] })?.mime === "image/png" && imageOf({ steps: [{ type: "thought", summary: [{ type: "image", data: "y".repeat(200) }] }] }) === null
       && errorWords(403, { error: { message: "bad AIzaSyAbcdefghijklmnopqrstuvwx" } }).includes("[key]") && paintCost({ m: { "1K": 0.03, "2K": 0.05 } }, "m", "2K") === 0.05
       && (() => { try { paintTarget("/d", { dir: "worlds/w/angel-map-generator", world: "w", sceneId: "../x", floor: "g", seq: 1 }, "png"); return false; } catch { return true; } })()
       && (() => { try { photoUrl("http://f", { dir: "worlds/w/angel-map-generator", src: "worlds/w/angel-map-generator/../../x" }); return false; } catch { return true; } })()
+      && scrubKey("bad header value: secret-key-123 here", "secret-key-123") === "bad header value: [key] here"
+      && (() => { const f = path.join(ROOT, "test", ".secrets", "two-lines.txt"); fs.writeFileSync(f, "AIzaFirstLine1234567890\r\nsecond"); return readKey("test/.secrets/two-lines.txt") === null; })()
       && photoUrl("http://f/", { dir: "worlds/w/angel-map-generator", src: "worlds/w/angel-map-generator/a b.jpg?v=1" }) === "http://f/worlds/w/angel-map-generator/a%20b.jpg");
     await call("run_script", { code: "window.__stubPaint.ask = null; return 1" });
   }

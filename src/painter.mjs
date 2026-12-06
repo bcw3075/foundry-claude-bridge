@@ -12,10 +12,10 @@ import { ROOT } from "./config.mjs";
 const MODULE = "angel-map-generator";
 
 /* ---------- in-page functions (self-contained: they are serialised into the bridge's page) ---------- */
-function paintPendingIn() {
+function paintPendingIn({ skip }) {
   const m = game.modules.get("angel-map-generator");
   if (!m?.active || typeof m.api?.paint?.pending !== "function") return { module: false };
-  return { module: true, ask: m.api.paint.pending() };
+  return { module: true, ask: m.api.paint.pending(skip) };
 }
 async function paintAnswerIn({ sceneId, seq, result }) {
   const p = game.modules.get("angel-map-generator")?.api?.paint;
@@ -26,8 +26,11 @@ async function paintAnswerIn({ sceneId, seq, result }) {
 /* ---------- pure helpers (exported for the tests) ---------- */
 /** The key from its file, or null. Read only when a call needs it. */
 export function readKey(file) {
-  try { const k = fs.readFileSync(path.resolve(ROOT, file), "utf8").trim(); return k || null; } catch { return null; }
+  let k; try { k = fs.readFileSync(path.resolve(ROOT, file), "utf8").trim(); } catch { return null; }
+  return /^[\x21-\x7e]{10,200}$/.test(k) ? k : null;   /* one printable word: anything else (two lines, a stray CR) would make the request throw with the header in its words */
 }
+/** Words with the key taken out, whatever shape it has. */
+export function scrubKey(words, key) { let w = String(words ?? ""); if (key) w = w.split(key).join("[key]"); return w.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[key]"); }
 /** The picture in an answer from the image API: the last image block of the model's output (Interactions API), or of the older
     generateContent shape. `{ data, mime }` or null. */
 export function imageOf(json) {
@@ -64,30 +67,55 @@ export function photoUrl(foundryUrl, ask) {
 export class Painter {
   constructor(cfg, foundry, log, audit) {
     this.cfg = cfg; this.foundry = foundry; this.log = log; this.audit = audit;
-    this.seen = new Set(); this.calls = []; this.spent = 0; this.busy = false; this.timer = null; this.last = null;
+    this.done = new Set(); this.owed = new Map(); this.spent = 0; this.busy = false; this.timer = null; this.last = null;
+    /* every request's time and cost, kept in dataDir so a restart doesn't reset the caps */
+    this.ledgerFile = path.join(cfg.dataDir, "paint-ledger.json");
+    try { this.ledger = JSON.parse(fs.readFileSync(this.ledgerFile, "utf8")).filter(x => Number.isFinite(x?.t)); } catch { this.ledger = []; }
+  }
+  record(cost) {
+    const day = Date.now() - 86400e3; this.ledger = this.ledger.filter(x => x.t > day); this.ledger.push({ t: Date.now(), cost });
+    try { fs.writeFileSync(this.ledgerFile, JSON.stringify(this.ledger)); } catch (e) { this.log("paint", `ledger not saved: ${e.message}`); }
+  }
+  /* why no request may be sent now, or null */
+  capped(cost) {
+    const hour = Date.now() - 3600e3, day = Date.now() - 86400e3, cfg = this.cfg;
+    if (this.ledger.filter(x => x.t > hour).length >= cfg.paintMaxPerHour) return `The bridge's limit of ${cfg.paintMaxPerHour} paintings an hour is reached; try again later.`;
+    const spentDay = this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0);
+    if (spentDay + cost > cfg.paintMaxDollarsPerDay + 1e-9) return `The bridge's limit of $${cfg.paintMaxDollarsPerDay} of paintings a day is reached; try again tomorrow.`;
+    return null;
   }
   get hasKey() { return !!readKey(this.cfg.paintKeyFile); }
-  status() { const hour = Date.now() - 3600e3; return { key: this.hasKey, model: this.cfg.paintModel, paintsLastHour: this.calls.filter(t => t > hour).length, spent: +this.spent.toFixed(4), last: this.last }; }
+  status() { const hour = Date.now() - 3600e3, day = Date.now() - 86400e3;
+    return { key: this.hasKey, model: this.cfg.paintModel, paintsLastHour: this.ledger.filter(x => x.t > hour).length, spentToday: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4), spent: +this.spent.toFixed(4), last: this.last }; }
   start() { if (this.timer) return; this.timer = setInterval(() => { this.tick().catch(e => this.log("paint", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.paintPollS) || 5) * 1000); }
   stop() { clearInterval(this.timer); this.timer = null; }
 
   async tick() {
     if (this.busy || this.foundry.state !== "ready") return;
-    const r = await this.foundry.eval(paintPendingIn, {}); const ask = r?.ask;
+    const r = await this.foundry.eval(paintPendingIn, { skip: [...this.done] }); const ask = r?.ask;
     if (!r?.module || !ask?.sceneId || ask.seq == null) return;
-    const k = `${ask.sceneId}|${ask.seq}`; if (this.seen.has(k)) return;
-    this.seen.add(k); this.busy = true;
-    try { await this.paint(ask); } finally { this.busy = false; }
+    const k = `${ask.sceneId}|${ask.seq}`;
+    this.busy = true;
+    try {
+      /* an ask painted (or failed) whose answer didn't reach the module: answer it again, without painting again */
+      const owed = this.owed.get(k);
+      if (owed) { await this.answer(ask, owed); return; }
+      await this.paint(ask);
+    } finally { this.busy = false; }
   }
 
+  /* hands a result to the module; a result that didn't land is kept to hand in again at the next look */
   async answer(ask, result) {
-    try { return await this.foundry.eval(paintAnswerIn, { sceneId: ask.sceneId, seq: ask.seq, result }); }
-    catch (e) { this.log("paint", `answer failed: ${e.message}`); return { error: e.message }; }
+    const k = `${ask.sceneId}|${ask.seq}`;
+    try { const res = await this.foundry.eval(paintAnswerIn, { sceneId: ask.sceneId, seq: ask.seq, result }); this.owed.delete(k); this.done.add(k); return res; }
+    catch (e) { this.log("paint", `answer failed, will hand it in again: ${e.message}`); this.owed.set(k, result); return { error: e.message }; }
   }
 
   async paint(ask) {
-    const t0 = Date.now(), cfg = this.cfg, model = cfg.paintModel, size = ["1K", "2K", "4K"].includes(ask.size) ? ask.size : "1K";
-    const fail = async why => {
+    const t0 = Date.now(), cfg = this.cfg, model = cfg.paintModel, size = ask.size === "2K" ? "2K" : "1K";   /* the module offers 1K and 2K only */
+    let key = null;
+    const fail = async words => {
+      const why = scrubKey(words, key);
       this.last = { at: new Date().toISOString(), ok: false, why };
       const res = await this.answer(ask, { failed: why, model, seconds: (Date.now() - t0) / 1000 });
       this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size }, ok: false, error: why, ms: Date.now() - t0, state: res?.state ?? null });
@@ -95,10 +123,12 @@ export class Painter {
     };
     let url;
     try { url = photoUrl(cfg.foundryUrl, ask); paintTarget(cfg.foundryDataPath, ask, "png"); } catch (e) { return fail(`Couldn't read the photograph: ${e.message}`); }
-    const key = readKey(cfg.paintKeyFile);
-    if (!key) return fail(`The bridge has no Google image key yet (${cfg.paintKeyFile} on the server).`);
-    const hour = Date.now() - 3600e3; this.calls = this.calls.filter(t => t > hour);
-    if (this.calls.length >= cfg.paintMaxPerHour) return fail(`The bridge's limit of ${cfg.paintMaxPerHour} paintings an hour is reached; try again later.`);
+    key = readKey(cfg.paintKeyFile);
+    if (!key) return fail(`The bridge has no Google image key yet (${cfg.paintKeyFile} on the server, one line).`);
+    /* painted already (a restart lost the answer): hand the picture in again rather than pay twice */
+    const done = ["png", "jpg", "webp"].map(e => paintTarget(cfg.foundryDataPath, ask, e)).find(t => fs.existsSync(t.file));
+    if (done) { const res = await this.answer(ask, { path: done.rel, model, cost: 0, seconds: 0 }); this.log("paint", `${ask.sceneId}: already painted, handed in again (${done.rel})`); return res; }
+    const cost = paintCost(cfg.paintPrices, model, size);
     /* the photograph, from Foundry on this machine */
     let photo;
     try {
@@ -111,7 +141,8 @@ export class Painter {
       response_format: { type: "image", ...(ask.aspect ? { aspect_ratio: String(ask.aspect) } : {}), image_size: size } };
     let json = null, tries = 0, last = "";
     for (;;) {
-      tries++; this.calls.push(Date.now());
+      const capped = this.capped(cost); if (capped) return fail(tries ? `${last} Then: ${capped}` : capped);
+      tries++; this.record(cost);
       try {
         const r = await fetch(cfg.paintUrl, { method: "POST", redirect: "error", signal: AbortSignal.timeout(cfg.paintTimeoutS * 1000),
           headers: { "content-type": "application/json", "x-goog-api-key": key, "api-revision": cfg.paintApiRevision }, body: JSON.stringify(body) });
@@ -119,7 +150,11 @@ export class Painter {
         if (r.ok) { json = j; break; }
         last = errorWords(r.status, j, text);
         if (!(r.status === 429 || r.status >= 500) || tries >= 3) return fail(last);
-      } catch (e) { last = `The image API didn't answer (${e.name === "TimeoutError" ? `no answer in ${cfg.paintTimeoutS} s` : e.message}).`; if (tries >= 3) return fail(last); }
+      } catch (e) {
+        /* a request that timed out may still have been painted and billed: never sent again */
+        if (e.name === "TimeoutError") return fail(`The image API gave no answer in ${cfg.paintTimeoutS} s (not tried again: it may still have been billed).`);
+        last = `The image API couldn't be reached (${e.message}).`; if (tries >= 3) return fail(last);
+      }
       await new Promise(r => setTimeout(r, cfg.paintRetryMs * tries));
     }
     const img = imageOf(json);
@@ -128,7 +163,10 @@ export class Painter {
     let target;
     try { target = paintTarget(cfg.foundryDataPath, ask, ext); fs.mkdirSync(path.dirname(target.file), { recursive: true }); fs.writeFileSync(target.file, Buffer.from(img.data, "base64")); }
     catch (e) { return fail(`Couldn't save the painting: ${e.message}`); }
-    const cost = paintCost(cfg.paintPrices, model, size), seconds = (Date.now() - t0) / 1000;
+    /* Foundry must serve the file at the path handed back, or the floor would show a broken picture */
+    try { const chk = await fetch(`${cfg.foundryUrl.replace(/\/+$/, "")}/${target.rel.split("/").map(encodeURIComponent).join("/")}`, { method: "HEAD", signal: AbortSignal.timeout(15000) }); if (!chk.ok) throw new Error(`Foundry answered ${chk.status}`); }
+    catch (e) { return fail(`The painting was saved as ${target.rel} but Foundry doesn't serve it (${e.message}); check foundryDataPath.`); }
+    const seconds = (Date.now() - t0) / 1000;
     this.spent += cost;
     const res = await this.answer(ask, { path: target.rel, model, cost, seconds });
     this.last = { at: new Date().toISOString(), ok: !res?.error, scene: ask.sceneId, seconds: +seconds.toFixed(1) };
