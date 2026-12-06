@@ -1,0 +1,282 @@
+/* The admin tools' work (0.5.0), done by the bridge itself on the machine that runs Foundry:
+   - swapModule: put a module release in place of an installed module's folder, after a backup, and check every file by its hash;
+   - FoundryAdmin: return Foundry to its setup screen and launch a world over Foundry's own HTTP routes, with the setup-screen
+     admin password read from a file at the moment of use. The password is never logged, audited, returned or sent anywhere
+     but Foundry on this machine. */
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { ROOT } from "./config.mjs";
+
+const sha256 = buf => crypto.createHash("sha256").update(buf).digest("hex");
+const parseJson = buf => JSON.parse(buf.toString("utf8").replace(/^\uFEFF/, ""));
+
+/** Whether an address is from one of the allowed sources, judged on the address as fetch will use it ("..", "%2e%2e" resolved). */
+export function allowedSource(url, sources) {
+  let href; try { href = new URL(url).href; } catch { return false; }
+  if (!/^https?:\/\//.test(href)) return false;
+  return (sources ?? []).some(p => { if (!p) return false; let q; try { q = new URL(p).href; } catch { return false; } if (!q.endsWith("/")) q += "/"; return href.startsWith(q); });
+}
+
+/* ---------- a small zip reader (stored and deflated entries; no zip64, no encryption) ---------- */
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+export function crc32(buf) { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+
+/** The files in a zip as [{ name, data }]; folders are left out. Refuses names that would land outside the folder. */
+export function readZip(buf, { maxBytes = 300 * 1024 * 1024, maxFiles = 10000 } = {}) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error("That download isn't a zip file.");
+  const count = buf.readUInt16LE(eocd + 10), cdOffset = buf.readUInt32LE(eocd + 16);
+  if (count === 0xFFFF || cdOffset === 0xFFFFFFFF) throw new Error("That zip is a zip64 file, which the bridge doesn't read.");
+  if (count > maxFiles) throw new Error(`That zip holds ${count} entries, more than ${maxFiles}.`);
+  const files = []; let p = cdOffset, total = 0;
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error("That zip's directory is damaged.");
+    const flags = buf.readUInt16LE(p + 8), method = buf.readUInt16LE(p + 10), crc = buf.readUInt32LE(p + 16);
+    const csize = buf.readUInt32LE(p + 20), usize = buf.readUInt32LE(p + 24);
+    const nlen = buf.readUInt16LE(p + 28), elen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32), local = buf.readUInt32LE(p + 42);
+    const raw = buf.subarray(p + 46, p + 46 + nlen).toString("utf8");
+    p += 46 + nlen + elen + clen;
+    const name = raw.replace(/\\/g, "/");
+    if (name.endsWith("/")) continue;
+    if (name.startsWith("/") || /^[a-zA-Z]:/.test(name) || name.split("/").some(s => s === ".." || s === "")) throw new Error(`That zip has an unsafe file name: ${JSON.stringify(raw)}.`);
+    if (flags & 1) throw new Error("That zip is encrypted.");
+    total += usize; if (total > maxBytes) throw new Error(`That zip unpacks to more than ${Math.round(maxBytes / 1048576)} MB.`);
+    if (buf.readUInt32LE(local) !== 0x04034b50) throw new Error("That zip's file headers are damaged.");
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    if (start + csize > buf.length) throw new Error(`${name} in that zip is cut short.`);
+    const comp = buf.subarray(start, start + csize);
+    let data;
+    try { data = method === 0 ? Buffer.from(comp) : method === 8 ? zlib.inflateRawSync(comp, { maxOutputLength: Math.max(1, usize) }) : (() => { throw new Error(`That zip uses a packing method (${method}) the bridge doesn't read.`); })(); }
+    catch (e) { if (/packing method/.test(e.message)) throw e; throw new Error(`${name} in that zip is damaged (it unpacks larger than it says, or not at all).`); }
+    if (data.length !== usize || crc32(data) !== crc) throw new Error(`${name} in that zip is damaged (size or checksum).`);
+    files.push({ name, data });
+  }
+  return files;
+}
+
+/** Where module.json sits in a module zip: at the top, or in one folder that holds everything. */
+export function moduleRoot(files) {
+  if (files.some(f => f.name === "module.json")) return "";
+  const tops = new Set(files.map(f => f.name.split("/")[0]));
+  if (tops.size === 1) { const t = [...tops][0] + "/"; if (files.some(f => f.name === t + "module.json")) return t; }
+  throw new Error("That zip has no module.json at its top (or in its one top folder).");
+}
+
+/** Every file under a folder, as paths relative to it with forward slashes. */
+function walk(dir, rel = "") {
+  const out = [];
+  for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+    const r = rel ? `${rel}/${e.name}` : e.name;
+    if (e.isSymbolicLink()) throw new Error(`${path.join(dir, r)} is a link (symlink or junction); module_swap only works on a plain folder.`);
+    if (e.isDirectory()) out.push(...walk(dir, r)); else out.push(r);
+  }
+  return out;
+}
+
+function removeEmptyDirs(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) { const d = path.join(dir, e.name); removeEmptyDirs(d); if (!fs.readdirSync(d).length) fs.rmdirSync(d); }
+}
+
+const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`; };
+
+/** Fetch with a time limit; a raw.githubusercontent.com address gets a query that steps past its five-minute cache. */
+async function download(url, { timeoutMs = 60000, maxBytes = 200 * 1024 * 1024 } = {}) {
+  const u = new URL(url);
+  if (u.hostname === "raw.githubusercontent.com") u.searchParams.set("bridge", String(Date.now()));
+  const r = await fetch(u, { signal: AbortSignal.timeout(timeoutMs), headers: { "cache-control": "no-cache", "user-agent": "foundry-claude-bridge" } });
+  if (!r.ok) throw new Error(`${url} answered ${r.status}.`);
+  if (Number(r.headers.get("content-length") ?? 0) > maxBytes) throw new Error(`${url} is larger than ${Math.round(maxBytes / 1048576)} MB.`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.length > maxBytes) throw new Error(`${url} is larger than ${Math.round(maxBytes / 1048576)} MB.`);
+  return buf;
+}
+
+let swapping = false;
+
+/**
+ * Put a release of an installed module in place of its folder.
+ * args: id; manifest (default: the installed module.json's manifest) or zip (a zip's address); sha256 (the zip's expected hash);
+ * clean (remove files the release doesn't have, default true); dryRun (check and report, change nothing).
+ */
+export async function swapModule(cfg, { id, manifest, zip, sha256: want, clean = true, dryRun = false }, log = () => {}) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(id)) throw new Error("That isn't a module id.");
+  const allowed = url => typeof url === "string" && allowedSource(url, cfg.swapSources);
+  const sources = (cfg.swapSources ?? []).join(", ") || "none: add swapSources to config.json";
+  const modulesDir = path.join(cfg.foundryDataPath, "modules"), target = path.join(modulesDir, id);
+  if (!fs.existsSync(path.join(target, "module.json"))) throw new Error(`No module "${id}" is installed in ${modulesDir} (module_swap only replaces installed modules).`);
+  const real = fs.realpathSync.native(target), same = process.platform === "win32" ? real.toLowerCase() === path.resolve(target).toLowerCase() : real === path.resolve(target);
+  if (fs.lstatSync(target).isSymbolicLink() || !same) throw new Error(`${target} is a link (to ${real}); module_swap only works on a plain folder.`);
+  const cur = parseJson(fs.readFileSync(path.join(target, "module.json")));
+  if (swapping) throw new Error("Another module swap is running; try again when it ends.");
+  swapping = true;
+  try {
+    let zipUrl = zip, manifestUrl = null, manifestVersion = null;
+    if (!zipUrl) {
+      manifestUrl = manifest || cur.manifest;
+      if (!allowed(manifestUrl)) throw new Error(`The manifest ${manifestUrl ? JSON.stringify(manifestUrl) : "(none in the installed module.json)"} isn't from an allowed source (${sources}).`);
+      const man = parseJson(await download(new URL(manifestUrl).href, { maxBytes: 1024 * 1024 }));
+      if (man.id !== id) throw new Error(`That manifest is for "${man.id}", not "${id}".`);
+      zipUrl = man.download; manifestVersion = man.version ?? null;
+    }
+    if (!allowed(zipUrl)) throw new Error(`The zip ${JSON.stringify(zipUrl)} isn't from an allowed source (${sources}).`);
+    zipUrl = new URL(zipUrl).href;
+    const buf = await download(zipUrl, { timeoutMs: 120000 });
+    const zipSha = sha256(buf);
+    if (want && want.toLowerCase() !== zipSha) throw new Error(`The zip's sha256 is ${zipSha}, not the ${want} asked for. Nothing was changed.`);
+    const all = readZip(buf), root = moduleRoot(all);
+    const files = all.filter(f => f.name.startsWith(root)).map(f => ({ rel: f.name.slice(root.length), data: f.data }));
+    const next = parseJson(files.find(f => f.rel === "module.json").data);
+    if (next.id !== id) throw new Error(`That zip holds "${next.id}", not "${id}". Nothing was changed.`);
+    const keep = new Set(files.map(f => f.rel.toLowerCase()));
+    const present = walk(target), stale = present.filter(r => !keep.has(r.toLowerCase()));
+    /* a file whose name changes only in case: Windows would keep the old name, so it is removed before the new one is written */
+    const byLower = new Map(present.map(r => [r.toLowerCase(), r]));
+    const recased = files.map(f => byLower.get(f.rel.toLowerCase())).filter((old, i) => old && old !== files[i].rel);
+    const report = { id, from: cur.version, to: next.version, manifestVersion, zip: { url: zipUrl, sha256: zipSha, bytes: buf.length }, files: files.length, stale: clean ? stale : [], kept: clean ? [] : stale };
+    if (dryRun) return { ...report, dryRun: true, changed: false };
+
+    /* back up the whole folder first, and check the copy */
+    fs.mkdirSync(cfg.moduleBackupDir, { recursive: true });
+    let backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${cur.version}`);
+    for (let n = 2; fs.existsSync(backup); n++) backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${cur.version}-${n}`);
+    fs.cpSync(target, backup, { recursive: true, errorOnExist: true, force: false });
+    const short = present.filter(r => { try { return fs.statSync(path.join(backup, ...r.split("/"))).size !== fs.statSync(path.join(target, ...r.split("/"))).size; } catch { return true; } });
+    if (short.length) throw new Error(`The backup in ${backup} doesn't match the folder (${short.slice(0, 5).join(", ")}). Nothing was changed.`);
+    log("admin", `module_swap ${id}: backup ${backup}`);
+
+    /* write every file over the old one (Copy-Item -Force style), then take away what the release no longer has */
+    const failed = [];
+    for (const old of recased) { try { fs.unlinkSync(path.join(target, ...old.split("/"))); } catch (e) { failed.push({ file: old, error: `not renamed: ${e.code || e.message}` }); } }
+    for (const f of files) {
+      const dest = path.join(target, ...f.rel.split("/"));
+      if (!dest.startsWith(target + path.sep)) { failed.push({ file: f.rel, error: "outside the folder" }); continue; }
+      try { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, f.data); } catch (e) { failed.push({ file: f.rel, error: e.code || e.message }); }
+    }
+    const removed = [];
+    if (clean && !failed.length) {
+      for (const r of stale) { try { fs.unlinkSync(path.join(target, ...r.split("/"))); removed.push(r); } catch (e) { failed.push({ file: r, error: `not removed: ${e.code || e.message}` }); } }
+      try { removeEmptyDirs(target); } catch { /* an empty folder left behind is harmless */ }
+    }
+
+    /* read every file back and compare it with the zip by its hash */
+    const mismatched = [];
+    for (const f of files) { let ok = false; try { ok = sha256(fs.readFileSync(path.join(target, ...f.rel.split("/")))) === sha256(f.data); } catch { ok = false; } if (!ok) mismatched.push(f.rel); }
+    const ok = !failed.length && !mismatched.length;
+    log("admin", `module_swap ${id}: ${cur.version} -> ${next.version}, ${files.length - mismatched.length}/${files.length} files match${removed.length ? `, ${removed.length} removed` : ""}${ok ? "" : ", NOT CLEAN"}`);
+    return { ...report, changed: true, ok, backup, verified: files.length - mismatched.length, mismatched, removed, failed,
+      next: ok ? "Pages load the new files when they reload; Foundry lists the new version after the world is relaunched (world_switch with relaunch: true)."
+        : `Some files didn't go in. The old folder is in ${backup}; put it back or try again.` };
+  } finally { swapping = false; }
+}
+
+/* ---------- Foundry's own setup routes ---------- */
+
+/** The admin password, read from its file now. Windows PowerShell may save it as UTF-16 or with a BOM; only line ends are trimmed. */
+export function readAdminPassword(cfg) {
+  const file = path.resolve(ROOT, cfg.adminPasswordFile);
+  let buf;
+  try { buf = fs.readFileSync(file); } catch { throw new Error(`The admin password file ${file} can't be read.`); }
+  let text;
+  if (buf[0] === 0xFF && buf[1] === 0xFE) text = buf.subarray(2).toString("utf16le");
+  else if (buf[0] === 0xFE && buf[1] === 0xFF) { const b = Buffer.from(buf.subarray(2)); b.swap16(); text = b.toString("utf16le"); }
+  else text = buf.toString("utf8");
+  text = text.replace(/^\uFEFF/, "").replace(/[\r\n]+$/, "");
+  if (!text) throw new Error(`The admin password file ${file} is empty.`);
+  if (text.includes("\uFFFD")) throw new Error(`The admin password file ${file} isn't UTF-8 or UTF-16 text: save it again as UTF-8.`);
+  return text;
+}
+
+/** Newer version test for dotted numbers ("14.371" > "13.351"). */
+export function newer(a, b) {
+  const pa = String(a ?? "").split("."), pb = String(b ?? "").split(".");
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const x = Number(pa[i] ?? 0), y = Number(pb[i] ?? 0); if (x !== y) return x > y; }
+  return false;
+}
+
+export class FoundryAdmin {
+  constructor(cfg) { this.cfg = cfg; this.base = cfg.foundryUrl.replace(/\/+$/, ""); this.jar = new Map(); }
+
+  /** The worlds installed, from their world.json files. */
+  worlds() {
+    const dir = path.join(this.cfg.foundryDataPath, "worlds");
+    let names;
+    try { names = fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name); }
+    catch { throw new Error(`Foundry's worlds folder ${dir} can't be read: set foundryDataPath in config.json.`); }
+    const out = [];
+    for (const n of names) {
+      try {
+        const w = JSON.parse(fs.readFileSync(path.join(dir, n, "world.json"), "utf8"));
+        out.push({ id: w.id ?? n, title: w.title ?? n, system: w.system ?? null, coreVersion: w.coreVersion ?? w.compatibility?.verified ?? null });
+      } catch { /* not a world */ }
+    }
+    return out;
+  }
+
+  find(name) {
+    const all = this.worlds(), k = String(name).trim().toLowerCase();
+    return all.find(w => w.id.toLowerCase() === k) ?? all.find(w => w.title.toLowerCase() === k) ?? null;
+  }
+
+  async status(ms = 10000) {
+    const r = await fetch(this.base + "/api/status", { signal: AbortSignal.timeout(Math.max(1000, Math.min(10000, ms))) });
+    if (!r.ok) throw new Error(`Foundry's status answered ${r.status}.`);
+    return r.json();
+  }
+
+  async http(method, route, { form, json, timeoutMs = 30000 } = {}) {
+    const headers = { "user-agent": "foundry-claude-bridge" };
+    if (this.jar.size) headers.cookie = [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ");
+    let body;
+    if (form) { headers["content-type"] = "application/x-www-form-urlencoded"; body = new URLSearchParams(form).toString(); }
+    if (json) { headers["content-type"] = "application/json"; body = JSON.stringify(json); }
+    const r = await fetch(this.base + route, { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    for (const c of r.headers.getSetCookie?.() ?? []) { const [kv] = c.split(";"); const i = kv.indexOf("="); if (i > 0) this.jar.set(kv.slice(0, i).trim(), kv.slice(i + 1).trim()); }
+    return r;
+  }
+
+  async until(f, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { /* each try may run past ms by its own time limit */ try { const v = await f(); if (v) return v; } catch (e) { if (e.foundry) throw e; /* else Foundry between states */ } await new Promise(r => setTimeout(r, 1000)); } return null; }
+
+  /** Return Foundry to its setup screen (the join page's Return to Setup, with the admin password). */
+  async shutdown(pw, ms = 30000) {
+    if (!this.jar.size) await this.http("GET", "/join", { timeoutMs: 10000 });
+    await this.http("POST", "/setup", { form: { action: "worldShutdown", adminPassword: pw }, timeoutMs: 15000 });
+    const s = await this.until(async () => { const st = await this.status(5000); return st.active ? null : st; }, Math.max(5000, ms));
+    if (!s) throw new Error("Foundry didn't return to its setup screen (is the admin password in the file right?).");
+    return s;
+  }
+
+  /** Sign in to the setup screen as the administrator. */
+  async auth(pw) {
+    await this.http("GET", "/auth", { timeoutMs: 10000 });
+    await this.http("POST", "/auth", { form: { adminPassword: pw, action: "adminAuth" }, timeoutMs: 10000 });
+    const r = await this.http("GET", "/setup", { timeoutMs: 10000 });
+    if (r.status !== 200) throw new Error("Foundry refused the admin password in the file.");
+  }
+
+  /** Launch a world and wait until Foundry says it is running. */
+  async launch(id, ms) {
+    const post = this.http("POST", "/setup", { json: { action: "launchWorld", world: id }, timeoutMs: ms }).then(async r => {
+      const t = await r.text().catch(() => ""); let j = null; try { j = JSON.parse(t); } catch { /* not JSON */ }
+      return { status: r.status, error: j?.error ?? (r.status >= 300 ? `Foundry answered ${r.status}${r.headers.get("location") ? " (to " + r.headers.get("location") + ")" : ""}` : null) };
+    }).catch(e => ({ status: 0, error: null, thrown: e.message }));
+    let answered = null; post.then(a => { answered = a; });
+    const s = await this.until(async () => {
+      if (answered?.error) throw Object.assign(new Error(answered.error), { foundry: true });
+      const st = await this.status(5000); return st.active && st.world === id ? st : null;
+    }, ms).catch(e => { if (e.foundry) throw new Error(`Foundry couldn't launch ${id}: ${e.message}`); throw e; });
+    if (!s) { const a = answered?.error ? ` (${answered.error})` : answered?.thrown ? ` (the request: ${answered.thrown})` : ""; throw new Error(`${id} didn't come up in ${Math.round(ms / 1000)} s${a}.`); }
+    return s;
+  }
+}
+
+/** Foundry must be on this machine: the admin password goes nowhere else. */
+export function loopback(url) { try { const h = new URL(url).hostname.replace(/^\[|\]$/g, ""); return h === "localhost" || h === "::1" || /^127\./.test(h); } catch { return false; } }
+
+/** A promise, or null once ms have passed (the promise goes on by itself). */
+export const within = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(null), Math.max(0, ms)))]);
+
+/** Take a secret out of any text before it goes anywhere. */
+export const scrub = (text, secret) => secret ? String(text).split(secret).join("[hidden]") : String(text);

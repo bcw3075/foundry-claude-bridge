@@ -9,13 +9,40 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase } from "../src/auth.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf } from "../src/worker.mjs";
+import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword } from "../src/admin.mjs";
+import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8790, PUB = `http://127.0.0.1:${PORT}`, PASS = "open sesame 2026", KEY = "sk-ant-test-" + crypto.randomBytes(8).toString("hex"), NKEY = "secret_test" + crypto.randomBytes(8).toString("hex");
 const dataDir = path.join(ROOT, "test", ".data"); fs.rmSync(dataDir, { recursive: true, force: true }); fs.mkdirSync(dataDir, { recursive: true });
 const cfgPath = path.join(ROOT, "config.json"), hadCfg = fs.existsSync(cfgPath), savedCfg = hadCfg ? fs.readFileSync(cfgPath) : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
-  anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1" }));
+  anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
+  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90 }));
+
+/* ---- a pretend Foundry data folder for the admin tools (0.5.0) ---- */
+const fdata = path.join(ROOT, "test", ".foundry"); fs.rmSync(fdata, { recursive: true, force: true });
+const MODDIR = path.join(fdata, "Data", "modules", "test-mod"), BACKUPS = path.join(fdata, "module-backups");
+const GH = "http://127.0.0.1:30999/stub/gh";
+const put = (p, text) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
+put(path.join(MODDIR, "module.json"), JSON.stringify({ id: "test-mod", version: "0.1.0", manifest: GH + "/test-mod/module.json" }));
+put(path.join(MODDIR, "scripts", "main.mjs"), "// 0.1.0\n");
+put(path.join(MODDIR, "old.txt"), "only in 0.1.0");
+for (const [id, title, core] of [["pf2-test", "PF2 Test", "14.369"], ["other-world", "Other World", "14.369"], ["old-world", "Old World", "13.351"], ["ghost-world", "Ghost World", "14.369"]]) put(path.join(fdata, "Data", "worlds", id, "world.json"), JSON.stringify({ id, title, system: "pf2e", coreVersion: core }));
+fs.mkdirSync(path.join(fdata, "Data", "worlds", "not-a-world"), { recursive: true });
+const secretFile = path.join(ROOT, "test", ".secrets", "foundry-admin.txt"); fs.rmSync(path.dirname(secretFile), { recursive: true, force: true });
+/* a zip writer for the tests: stored or deflated entries */
+const makeZip = (entries, deflate = true) => {
+  const locals = [], centrals = []; let off = 0;
+  for (const { name, data: d } of entries) {
+    const data = Buffer.from(d), comp = deflate ? zlib.deflateRawSync(data) : data, nm = Buffer.from(name), crc = crc32(data), m = deflate ? 8 : 0;
+    const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(m, 8); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(data.length, 22); lh.writeUInt16LE(nm.length, 26);
+    const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(m, 10); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(comp.length, 20); ch.writeUInt32LE(data.length, 24); ch.writeUInt16LE(nm.length, 28); ch.writeUInt32LE(off, 42);
+    locals.push(lh, nm, comp); centrals.push(ch, nm); off += 30 + nm.length + comp.length;
+  }
+  const cd = Buffer.concat(centrals), e = Buffer.alloc(22); e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(entries.length, 8); e.writeUInt16LE(entries.length, 10); e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(off, 16);
+  return Buffer.concat([...locals, cd, e]);
+};
 
 const results = []; const check = (name, ok, info = "") => { results.push([name, ok, info]); console.log(`${ok ? "PASS" : "FAIL"} ${name}${info ? " — " + info : ""}`); };
 const stub = await startStub(30999);
@@ -385,8 +412,87 @@ try {
   r = await call("foundry_status"); check("foundry_status shows the API worker", r.ok && r.data.api?.key === true && typeof r.data.api?.callsLastHour === "number" && r.data.api?.notion === true && !JSON.stringify(r.data).includes(KEY) && !JSON.stringify(r.data).includes(NKEY), JSON.stringify(r.data.api));
   const hl = await (await fetch(PUB + "/health")).json(); check("health says whether the API is on, nothing more", ["listening", "ready", "stopped"].includes(hl.api) && !JSON.stringify(hl).includes(KEY), JSON.stringify(hl));
 
+
+  /* ---- the admin tools (0.5.0): module_swap and world_switch ---- */
+  check("admin: the zip reader reads stored and deflated zips and refuses unsafe names", (() => {
+    const a = readZip(makeZip([{ name: "x/module.json", data: "{}" }, { name: "x/a/b.txt", data: "hello".repeat(50) }])), b = readZip(makeZip([{ name: "module.json", data: "{}" }], false));
+    let unsafe = false; try { readZip(makeZip([{ name: "../evil.txt", data: "x" }])); } catch (e) { unsafe = /unsafe/.test(e.message); }
+    let bad = false; const z = makeZip([{ name: "module.json", data: "{}" }], false); z[z.indexOf("{}")] = 0x5b; try { readZip(z); } catch (e) { bad = /damaged/.test(e.message); }
+    return a.length === 2 && a[1].data.toString() === "hello".repeat(50) && moduleRoot(a) === "x/" && moduleRoot(b) === "" && unsafe && bad;
+  })());
+  check("admin: sources are judged on the address fetch will use", allowedSource("https://raw.githubusercontent.com/me/mod/main/module.json", ["https://raw.githubusercontent.com/me/"])
+    && !allowedSource("https://raw.githubusercontent.com/me/../evil/x/module.json", ["https://raw.githubusercontent.com/me/"]) && !allowedSource("https://raw.githubusercontent.com/me/%2e%2e/evil/module.json", ["https://raw.githubusercontent.com/me/"])
+    && !allowedSource("https://raw.githubusercontent.com/meevil/x.zip", ["https://raw.githubusercontent.com/me"]) && allowedSource("https://raw.githubusercontent.com/me/x.zip", ["https://raw.githubusercontent.com/me"]) && !allowedSource("file:///etc/passwd", ["file:///"]) && !allowedSource("nonsense", ["https://a/"]));
+  check("admin: the password only goes to this machine", loopback("http://localhost:30000") && loopback("http://127.0.0.1:30000") && loopback("http://[::1]:30000") && !loopback("https://foundry.example.com") && !loopback("http://192.168.1.5:30000"));
+  { const f = path.join(ROOT, "test", ".data", "pw-test.txt"), rd = b => { fs.writeFileSync(f, b); try { return readAdminPassword({ adminPasswordFile: f }); } catch (e) { return "ERR " + e.message; } };
+    const be = Buffer.from("péw\r\n", "utf16le"); be.swap16();
+    check("admin: the password file is read as Windows saves it", rd(Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from("péw\r\n")])) === "péw" && rd(Buffer.concat([Buffer.from([0xFE, 0xFF]), be])) === "péw" && rd(Buffer.from("p w ")) === "p w "
+      && /save it again as UTF-8/.test(rd(Buffer.from([0x70, 0xE9, 0x77]))) && /empty/.test(rd(Buffer.from("\r\n")))); }
+  check("admin: version compare and the secret scrub", newer("14.371", "13.351") && !newer("14.369", "14.369") && newer("14.10", "14.9") && scrub("a pw b pw", "pw") === "a [hidden] b [hidden]");
+  const adminTools = (await client.listTools()).tools.map(t => t.name);
+  check("admin tools listed with allowAdmin", adminTools.includes("module_swap") && adminTools.includes("world_switch"));
+  const rel = makeZip([{ name: "test-mod/module.json", data: JSON.stringify({ id: "test-mod", version: "0.2.0", manifest: GH + "/test-mod/module.json" }) }, { name: "test-mod/scripts/main.mjs", data: "// 0.2.0\n" }, { name: "test-mod/lang/en.json", data: "{\"a\":1}" }]);
+  const relSha = crypto.createHash("sha256").update(rel).digest("hex");
+  stub.files.set("/test-mod/module.json", JSON.stringify({ id: "test-mod", version: "0.2.0", download: GH + "/test-mod/test-mod.zip" }));
+  stub.files.set("/test-mod/test-mod.zip", rel);
+  stub.files.set("/test-mod/wrong-id.zip", makeZip([{ name: "module.json", data: JSON.stringify({ id: "other-mod", version: "9" }) }]));
+  const modFile = f => { try { return fs.readFileSync(path.join(MODDIR, ...f.split("/")), "utf8"); } catch { return null; } };
+  r = await call("module_swap", { id: "test-mod", dryRun: true });
+  check("module_swap dryRun reports and changes nothing", r.ok && r.data.changed === false && r.data.to === "0.2.0" && r.data.from === "0.1.0" && r.data.stale.includes("old.txt") && r.data.zip.sha256 === relSha && modFile("scripts/main.mjs") === "// 0.1.0\n" && !fs.existsSync(BACKUPS), r.text.slice(0, 300));
+  r = await call("module_swap", { id: "test-mod", sha256: "0".repeat(64) });
+  check("module_swap refuses a zip whose hash isn't the one asked for", !r.ok && /sha256/.test(r.text) && modFile("scripts/main.mjs") === "// 0.1.0\n", r.text);
+  r = await call("module_swap", { id: "test-mod", manifest: "http://127.0.0.1:30999/elsewhere/module.json" });
+  check("module_swap refuses a source not in swapSources", !r.ok && /allowed source/.test(r.text), r.text);
+  r = await call("module_swap", { id: "test-mod", zip: GH + "/test-mod/wrong-id.zip" });
+  check("module_swap refuses a zip for another module", !r.ok && /other-mod/.test(r.text) && modFile("old.txt") === "only in 0.1.0", r.text);
+  r = await call("module_swap", { id: "test-mod", manifest: GH + "/../elsewhere/module.json" });
+  check("module_swap refuses a source that leaves swapSources through ..", !r.ok && /allowed source/.test(r.text), r.text);
+  { const link = path.join(fdata, "Data", "modules", "linked-mod"); fs.symlinkSync(MODDIR, link, "dir");
+    r = await call("module_swap", { id: "linked-mod", zip: GH + "/test-mod/test-mod.zip" }); fs.unlinkSync(link);
+    check("module_swap refuses a module folder that is a link", !r.ok && /link/.test(r.text), r.text); }
+  r = await call("module_swap", { id: "no-such-mod" });
+  check("module_swap only replaces installed modules", !r.ok && /installed/.test(r.text), r.text);
+  r = await call("module_swap", { id: "test-mod", sha256: relSha });
+  const bdirs = fs.existsSync(BACKUPS) ? fs.readdirSync(BACKUPS) : [];
+  check("module_swap backs up, swaps, cleans and hash-checks every file", r.ok && r.data.ok && r.data.verified === 3 && r.data.files === 3 && r.data.removed.includes("old.txt") && !r.data.mismatched.length
+    && modFile("scripts/main.mjs") === "// 0.2.0\n" && modFile("lang/en.json") === "{\"a\":1}" && modFile("old.txt") === null && JSON.parse(modFile("module.json")).version === "0.2.0", r.text.slice(0, 400));
+  check("module_swap's backup holds the old folder whole", bdirs.length === 1 && /-test-mod-0\.1\.0$/.test(bdirs[0]) && fs.readFileSync(path.join(BACKUPS, bdirs[0], "old.txt"), "utf8") === "only in 0.1.0" && fs.readFileSync(path.join(BACKUPS, bdirs[0], "scripts", "main.mjs"), "utf8") === "// 0.1.0\n", bdirs.join(","));
+  r = await call("module_swap", { id: "test-mod", clean: false, zip: GH + "/test-mod/test-mod.zip" });
+  check("module_swap again (same release, by zip) is clean", r.ok && r.data.ok && r.data.from === "0.2.0" && fs.readdirSync(BACKUPS).length === 2, r.text.slice(0, 200));
+
+  r = await call("world_switch", {});
+  check("world_switch lists the worlds and which runs", r.ok && r.data.running === "pf2-test" && r.data.worlds.length === 4 && r.data.worlds.some(w => w.id === "other-world" && w.title === "Other World"), r.text.slice(0, 300));
+  r = await call("world_switch", { world: "PF2 Test" });
+  check("world_switch leaves the running world alone without relaunch", r.ok && r.data.changed === false, r.text);
+  r = await call("world_switch", { world: "nowhere" });
+  check("world_switch refuses an unknown world", !r.ok && /No world/.test(r.text), r.text);
+  r = await call("world_switch", { world: "old-world" });
+  check("world_switch refuses to migrate a world without migrate: true", !r.ok && /migrate/.test(r.text), r.text);
+  r = await call("world_switch", { world: "other-world" });
+  check("world_switch refuses while someone else is online", !r.ok && /Gamemaster is online/.test(r.text) && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).id === "pf2-test", r.text);
+  await fetch("http://127.0.0.1:30999/stub/gm?on=0", { method: "POST" }); await new Promise(x => setTimeout(x, 1200));
+  r = await call("world_switch", { world: "other-world" });
+  check("world_switch with no admin password file says so", !r.ok && /can't be read/.test(r.text), r.text);
+  put(secretFile, "wrong password\r\n");
+  r = await call("world_switch", { world: "other-world" });
+  check("world_switch with a wrong admin password stops before anything changes", !r.ok && /setup screen/.test(r.text) && !r.text.includes("wrong password") && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).active === true, r.text);
+  put(secretFile, Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(stub.adminPassword + "\r\n", "utf16le")]));   /* as Windows PowerShell's Out-File saves it */
+  r = await call("world_switch", { world: "other-world" });
+  check("world_switch switches worlds and the bridge joins the new one", r.ok && r.data.changed && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.length >= 3, r.text.slice(0, 400));
+  r = await call("foundry_status"); check("foundry_status shows the new world", r.ok && r.data.worldId === "other-world", r.text.slice(0, 120));
+  r = await call("world_switch", { world: "ghost-world" });
+  check("world_switch says why Foundry wouldn't launch a world", !r.ok && /couldn't launch ghost-world: The world ghost-world does not exist/.test(r.text) && /Other World shut down|other-world shut down/.test(r.text), r.text);
+  put(secretFile, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(stub.adminPassword)]));
+  r = await call("world_switch", {}); check("world_switch lists nothing running at the setup screen", r.ok && r.data.running === null, r.text.slice(0, 80));
+  r = await call("world_switch", { world: "pf2-test" });
+  check("world_switch launches from the setup screen (UTF-8 password file with a BOM, no line end)", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 300));
+  r = await call("world_switch", { world: "pf2-test", relaunch: true });
+  check("world_switch relaunch restarts the running world", r.ok && r.data.changed && r.data.from === "pf2-test" && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 300));
+  await fetch("http://127.0.0.1:30999/stub/gm?on=1", { method: "POST" });
   const audit = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   check("the API key is in no log and no audit record", !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(KEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(KEY) && !out.includes(KEY) && audit.some(a => a.tool === "api-worker"));
+  const logs = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8") + fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8") + out;
+  check("the admin password is in no log, audit record or output", !logs.includes(stub.adminPassword) && !logs.includes("wrong password") && audit.some(a => a.tool === "world_switch" && a.ok));
   check("audit log has every call", audit.length >= 24 && audit.every(a => a.tool && a.time), `${audit.length} entries`);
   check("audit records never hold an image", !audit.some(a => JSON.stringify(a).length > 5000), `longest ${Math.max(...audit.map(a => JSON.stringify(a).length))} chars`);
   await client.close();
@@ -400,7 +506,7 @@ try {
   const client2 = new Client({ name: "test", version: "1" });
   await client2.connect(new StreamableHTTPClientTransport(new URL(PUB + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + ref.access_token } } }));
   const tools2 = (await client2.listTools()).tools.map(t => t.name);
-  check("ui tools absent when allowUi is off", !tools2.some(t => /^ui_|^session$|^client_tools$/.test(t)) && tools2.includes("run_script"), tools2.join(","));
+  check("ui and admin tools absent when allowUi and allowAdmin are off", !tools2.some(t => /^ui_|^session$|^client_tools$|^module_swap$|^world_switch$/.test(t)) && tools2.includes("run_script"), tools2.join(","));
   check("fight tools stay when allowUi is off", tools2.includes("fight_wait") && tools2.includes("fight_plan"), tools2.join(","));
   const r2 = await client2.callTool({ name: "run_script", arguments: { code: "return 1", target: "gm" } });
   check("run_script on a session is refused when ui is off", r2.isError && /allowUi/.test(r2.content[0].text), r2.content[0].text);

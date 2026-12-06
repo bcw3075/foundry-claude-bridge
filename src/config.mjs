@@ -70,7 +70,22 @@ const DEFAULTS = {
   /* the Notion API, for Ask Angel's two Notion tools; on only when the owner adds "notionApiKey" here by hand: a read-only internal integration's
      key (Notion: Settings, Connections, Develop or manage integrations; capabilities "Read content" only), with only the campaign pages she shares
      with it. Never logged, audited or sent anywhere but Notion. Tests point the address at a stand-in. */
-  notionUrl: "https://api.notion.com/v1"
+  notionUrl: "https://api.notion.com/v1",
+  /* ---- the admin tools (0.5.0): module_swap and world_switch. Off unless the owner turns them on here. ---- */
+  allowAdmin: false,
+  /* Foundry's user data folder's Data (the one holding modules/ and worlds/); the desktop app's default on Windows */
+  foundryDataPath: path.join(process.env.LOCALAPPDATA || path.join(process.env.HOME || ".", ".local", "share"), "FoundryVTT", "Data"),
+  /* where module_swap keeps the folder it replaces; default: module-backups beside Data */
+  moduleBackupDir: null,
+  /* module_swap only downloads manifests and zips whose address starts with one of these (e.g. "https://raw.githubusercontent.com/<you>/") */
+  swapSources: [],
+  /* the file holding Foundry's setup-screen admin password, relative to the bridge's folder. Read only at the moment of use: never logged,
+     audited, returned or sent anywhere but Foundry on this machine. */
+  adminPasswordFile: "secrets/foundry-admin.txt",
+  /* accounts besides the bridge's own and uiAccounts that world_switch counts as the owner's helpers, not people (who may be logged out) */
+  ownAccounts: [],
+  /* how long world_switch may take in all, in seconds (a client cuts a call at about 230 s) */
+  worldSwitchS: 170
 };
 
 export function loadConfig() {
@@ -80,6 +95,8 @@ export function loadConfig() {
   cfg.dataDir = path.resolve(ROOT, cfg.dataDir);
   fs.mkdirSync(cfg.dataDir, { recursive: true });
   cfg.publicUrl = cfg.publicUrl.replace(/\/+$/, "");
+  cfg.foundryDataPath = path.resolve(ROOT, cfg.foundryDataPath);
+  cfg.moduleBackupDir = path.resolve(ROOT, cfg.moduleBackupDir || path.join(cfg.foundryDataPath, "..", "module-backups"));
   return cfg;
 }
 

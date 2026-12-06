@@ -3,3 +3,6 @@ config.json
 data/
 test/.data/
 api-test-results/
+test/.foundry/
+test/.secrets/
+secrets/

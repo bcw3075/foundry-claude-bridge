@@ -1,7 +1,8 @@
 /* The tools Claude gets. Each one runs a self-contained function inside the Foundry page.
-   Reads are free; writes are the few the GM asked for; nothing here deletes documents. */
+   Reads are free; writes are the few the GM asked for; nothing here deletes documents. The admin tools (allowAdmin) replace module files and stop and start worlds; see src/admin.mjs. */
 import { z } from "zod";
 import * as ui from "./ui.mjs";
+import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within } from "./admin.mjs";
 
 const json = v => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 1) }] });
 /* an image plus a short JSON note; the image is returned to the caller and never written anywhere */
@@ -9,6 +10,7 @@ const picture = (img, note) => ({ content: [{ type: "image", data: img.data, mim
 const fail = msg => ({ isError: true, content: [{ type: "text", text: msg }] });
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const ADMIN = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
 /* ---------- in-page helpers, duplicated in each function that needs them (functions must be self-contained) ---------- */
 
@@ -293,6 +295,88 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     description: "Lythara Survey Sheet: apply {seed?, pins?, lines?, paint?} from the Survey Sheet artifact to the world and redraw affected sheets. Runs as a job.",
     inputSchema: { data: z.record(z.any()), sceneId: z.string().optional().describe("Only this sheet; default all sheets") }, annotations: WRITE
   }, async ({ data, sceneId }) => json(await foundry.eval(new Function("a", `${mapApi} const s = a.sceneId ? game.scenes.get(a.sceneId) : undefined; return { job: __bridge.startJob("map_sheet_apply", api.applySheet(a.data, s)) };`), { data, sceneId })));
+
+  /* ---------- admin (0.5.0): swap a module release in, switch the running world. Only with allowAdmin; the admin password is read from
+     its file at the moment of use and never returned, logged or audited. ---------- */
+  if (cfg.allowAdmin) {
+    const log = (area, msg) => foundry.log?.(area, msg);
+    tool("module_swap", {
+      title: "Swap in a module release",
+      description: "Replace an installed module's folder with a release: downloads the module's manifest (default: the manifest URL in its installed module.json) or a zip, only from the sources in config.json; backs the old folder up beside Foundry's Data folder; writes every file over the old one; removes files the release no longer has (clean: false keeps them); reads every file back and compares it with the zip by sha256. sha256: refuse unless the zip has that hash. dryRun: check and report, change nothing. Pages run the new files once they reload; Foundry lists the new version after a world relaunch (world_switch with relaunch: true).",
+      inputSchema: {
+        id: z.string().min(1).max(100).describe("The module's id, e.g. angel-conditions-manager"),
+        manifest: z.string().url().max(500).optional().describe("A manifest URL to use instead of the installed one's"),
+        zip: z.string().url().max(500).optional().describe("A zip URL to use instead of the manifest's download"),
+        sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(), clean: z.boolean().default(true), dryRun: z.boolean().default(false)
+      }, annotations: ADMIN
+    }, async args => {
+      if (args.manifest && args.zip) throw new Error("Give manifest or zip, not both.");
+      return json(await swapModule(cfg, args, log));
+    });
+
+    tool("world_switch", {
+      title: "Switch or relaunch the world",
+      description: "Return Foundry to its setup screen and launch a world (by id or title), then wait until the bridge has joined it again. With no world: lists the installed worlds and which one runs. The world already running: refused unless relaunch: true (a relaunch makes Foundry list modules swapped in since). Refused while anyone but the bridge and the owner's own test accounts is online, or while an Encounter Builder monster turn is busy, unless force: true; refused for a world made in an older Foundry (it would be migrated) unless migrate: true. Ends live test sessions first. Takes up to about three minutes.",
+      inputSchema: {
+        world: z.string().min(1).max(120).optional(), relaunch: z.boolean().default(false),
+        force: z.boolean().default(false).describe("Switch even with other people online or a monster turn busy: they are disconnected"),
+        migrate: z.boolean().default(false).describe("Allow launching a world made in an older Foundry, which migrates it (make a backup first)")
+      }, annotations: ADMIN
+    }, async ({ world, relaunch, force, migrate }) => {
+      if (switching) throw new Error("Another world switch is running; try again when it ends.");
+      if (!loopback(cfg.foundryUrl)) throw new Error(`foundryUrl (${cfg.foundryUrl}) isn't on this machine, so the admin password won't be sent to it.`);
+      switching = true;
+      try { return json(await switchWorld({ world, relaunch, force, migrate })); } finally { switching = false; }
+    });
+
+    let switching = false;
+    /* every step takes its time from one budget (worldSwitchS), so the call answers before a client gives up on it */
+    const switchWorld = async ({ world, relaunch, force, migrate }) => {
+      const admin = new FoundryAdmin(cfg), t0 = Date.now(), left = () => cfg.worldSwitchS * 1000 - (Date.now() - t0);
+      const st = await admin.status().catch(e => { throw new Error(`Foundry can't be reached at ${cfg.foundryUrl}: ${e.message}`); });
+      const worlds = admin.worlds();
+      if (!world) return { running: st.active ? st.world : null, core: st.version ?? null, worlds };
+      const w = admin.find(world);
+      if (!w) throw new Error(`No world "${world}" is installed. Worlds: ${worlds.map(x => `${x.id} (${x.title})`).join(", ")}.`);
+      if (st.active && st.world === w.id && !relaunch) return { changed: false, running: w.id, note: "That world is already running; relaunch: true restarts it." };
+      if (w.coreVersion && st.version && newer(st.version, w.coreVersion) && !migrate)
+        throw new Error(`${w.title} was last saved by Foundry ${w.coreVersion} and this is ${st.version}: launching it would migrate it. Make a backup, then call again with migrate: true.`);
+      let online = null;
+      if (st.active) {
+        const own = new Set([cfg.foundryUser, ...Object.values(cfg.uiAccounts ?? {}), ...(cfg.ownAccounts ?? [])]);
+        if (foundry.state === "ready") {
+          online = await foundry.eval(() => game.users.filter(u => u.active).map(u => u.name), undefined, { timeout: 10000 });
+          const people = online.filter(n => !own.has(n)), busy = await foundry.eval(fightBusy, undefined, { timeout: 10000 });
+          if (people.length && !force) throw new Error(`Not switching: ${people.join(", ")} ${people.length > 1 ? "are" : "is"} online in ${st.world}. force: true would disconnect them.`);
+          if (busy.busy && !force) throw new Error("Not switching: an Encounter Builder monster turn is busy. Wait for it, or force: true.");
+        } else if (!force) throw new Error(`The bridge isn't joined to ${st.world} (${foundry.state}), so it can't see who is online. force: true switches anyway.`);
+      }
+      const pw = readAdminPassword(cfg), steps = [];
+      const mark = what => steps.push({ step: what, s: Math.round((Date.now() - t0) / 100) / 10 });
+      try {
+        if (st.active) {
+          await admin.shutdown(pw, Math.min(30000, left() - 60000)); mark(`${st.world} shut down`);
+          if (sessions) { await within(sessions.stopAll().catch(() => {}), 10000); mark("test sessions ended"); }
+        }
+        await admin.auth(pw); mark("signed in to setup");
+        if (left() < 30000) throw new Error("Out of time before the launch.");
+        await admin.launch(w.id, left() - 25000); mark(`${w.id} running`);
+        /* joined means the bridge's page is live in the new world: socket connected, on /game, that world's id */
+        const live = () => foundry.eval(() => ({ id: game.world.id, live: !!(game.socket?.connected && location.pathname.endsWith("/game")) }), undefined, { timeout: 5000 }).catch(() => null);
+        const joined = await admin.until(async () => {
+          const now = foundry.state === "ready" ? await live() : null;
+          if (now?.live && now.id === w.id) return true;
+          await within(foundry.check(), Math.max(0, left() - 5000));
+          const again = foundry.state === "ready" ? await live() : null;
+          return !!(again?.live && again.id === w.id);
+        }, Math.max(0, left() - 5000));
+        if (joined) mark("bridge joined");
+        log("admin", `world_switch: ${st.active ? st.world : "setup"} -> ${w.id}${joined ? "" : " (bridge not joined yet)"}`);
+        return { changed: true, from: st.active ? st.world : null, to: w.id, title: w.title, bridge: joined ? "joined" : foundry.state, seconds: Math.round((Date.now() - t0) / 1000), steps,
+          ...(online ? { onlineBefore: online } : {}), ...(joined ? {} : { note: "Foundry is up; the bridge's watchdog joins within about 15 s." }) };
+      } catch (e) { throw new Error(scrub(e.message, pw) + (steps.length ? ` (done before that: ${steps.map(s => s.step).join(", ")})` : "")); }
+    };
+  }
 
   /* ---------- which hidden page a call acts on ---------- */
   const TARGET = z.enum(["bridge", "gm", "player", "runner"]);

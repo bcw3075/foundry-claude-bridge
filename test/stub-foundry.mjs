@@ -8,7 +8,10 @@ export function startStub(port = 30999) {
   const app = express();
   app.use(express.urlencoded({ extended: false }));
   app.use(express.text({ type: "*/*" }));
-  let world = { active: true };
+  const WORLDS = { "pf2-test": "PF2 Test", "other-world": "Other World", "old-world": "Old World" }, ADMIN_PW = "stub admin é pw";
+  let world = { active: true, id: "pf2-test", title: "PF2 Test" }, gmOnline = true;
+  const files = new Map();   /* the GitHub stand-in's files (path -> Buffer or string), filled by the test */
+  const cookies = req => Object.fromEntries((req.headers.cookie ?? "").split(";").map(c => c.trim().split("=")).filter(c => c[0]));
   const online = new Set();
   const userNames = { u1: "Gamemaster", u2: "Angel Bridge", u3: "Test Player", u4: "Angel" };
   app.get("/join", (req, res) => {
@@ -27,7 +30,7 @@ export function startStub(port = 30999) {
       <div id="apps"></div>
       <script>
       console.error("stub error line");
-      const users=[{id:"u1",name:"Gamemaster",role:4,isGM:true,active:true},{id:"u2",name:"Angel Bridge",role:4,isGM:true,active:true},{id:"u3",name:"Test Player",role:1,isGM:false,active:false},{id:"u4",name:"Angel",role:4,isGM:true,active:false}];
+      const users=[{id:"u1",name:"Gamemaster",role:4,isGM:true,active:${gmOnline}},{id:"u2",name:"Angel Bridge",role:4,isGM:true,active:true},{id:"u3",name:"Test Player",role:1,isGM:false,active:false},{id:"u4",name:"Angel",role:4,isGM:true,active:false}];
       const coll=arr=>({contents:arr,get:id=>arr.find(x=>x.id===id),getName:n=>arr.find(x=>x.name===n),find:f=>arr.find(f),filter:f=>arr.filter(f),map:f=>arr.map(f),get size(){return arr.length},[Symbol.iterator]:()=>arr[Symbol.iterator]()});
       const hp=(v,m)=>({value:v,max:m,temp:0});
       const mkActor=(id,name,type,level,v,m,items=[])=>({id,name,type,folder:null,system:{details:{level:{value:level},xp:{value:0}},attributes:{hp:hp(v,m),ac:{value:16},speed:{value:25}},saves:{fortitude:{value:5},reflex:{value:7},will:{value:4}},perception:{value:6},resources:{heroPoints:{value:1}},actions:[{label:"Dagger",totalModifier:7}]},items:coll(items.map((n,i)=>({id:"i"+i,name:n,type:n==="Frightened"?"condition":"weapon",value:n==="Frightened"?2:null}))),itemTypes:{condition:items.filter(n=>n==="Frightened").map(n=>({name:n,value:2}))}});
@@ -69,7 +72,7 @@ export function startStub(port = 30999) {
         handOff:async(c,id,reason,meta)=>{window.__stubApi.handoffs.push({combat:c.id,id,reason,meta});return {state:"requested",handedOff:true}},
         route:{wanted:()=>({ok:true,want:window.__stubApi.want,wake:window.__stubApi.wake,launch:window.__stubApi.launch}),note:async n=>{window.__stubApi.notes.push(n);return n},
           alive:async g=>{window.__stubApi.alives++;return {ok:true}},spend:async(c,u)=>{window.__stubApi.spends.push({combat:c.id,...u});return true}}}}};
-      window.game={ready:true,version:"14.369",paused:false,world:{id:"pf2-test",title:"PF2 Test"},system:{id:"pf2e",version:"8.6.1"},
+      window.game={ready:true,version:"14.369",paused:false,world:${JSON.stringify({ id: world.id, title: world.title })},system:{id:"pf2e",version:"8.6.1"},
         user:Object.assign(users.find(u=>u.id==="${uid}"),{targets:new Set()}),users:Object.assign(coll(users),{activeGM:users[1]}),
         time:{worldTime:12345},modules:Object.assign([{id:"lythara-survey-sheet",version:"0.2.2",active:true,api:{createSheet:async a=>{await new Promise(r=>setTimeout(r,300));return {name:a.name||"Sheet",scene:"s9"}},renderSheet:async(s,o)=>({map:{bytes:1000,fingerprint:1}}),syncExploration:async()=>({harvested:1,restored:[["Village sheet",5]]}),exploredArea:()=>66.29,exportSheet:s=>({ok:true,scene:s.id,fingerprint:-356423167}),applySheet:async d=>({ok:true,sheets:[]})}},encounterBuilder],{get(id){return this.find(m=>m.id===id)}}),
         settings:{get:(ns,k)=>window.__stubSettings[k]},
@@ -97,7 +100,7 @@ export function startStub(port = 30999) {
       const note=(type,text)=>{const li=document.createElement("li");li.className="notification "+type;li.textContent=text;document.getElementById("notifications").appendChild(li);setTimeout(()=>li.remove(),4000)};
       window.openDialog=()=>{const el=document.createElement("div");el.className="application dialog";el.style.cssText="position:absolute;left:300px;top:100px;width:300px;background:#eee;padding:8px";el.innerHTML='<h1 class="window-title">Confirm</h1><p>Are you sure?</p><input name="note" value="x"><button data-action="yes">Yes</button><button data-action="no">No</button>';document.getElementById("apps").appendChild(el);const d=new foundry.applications.api.DialogV2();d.id="dlg1";d.title="Confirm";d.element=el;foundry.applications.instances.set(d.id,d);el.querySelectorAll("button").forEach(b=>b.addEventListener("click",ev=>{window.__stub.answered=b.dataset.action;foundry.applications.instances.delete(d.id);el.remove()}));ui.notifications.info("Dialog opened");return d};
       document.getElementById("open-dialog").addEventListener("click",()=>openDialog());
-      setInterval(async()=>{ try{ const a=await (await fetch("/stub/alive")).json(); if(!a.alive) location.href="/join"; users.forEach(u=>{u.active=a.online.includes(u.name)}); }catch(e){} },500);
+      setInterval(async()=>{ try{ const a=await (await fetch("/stub/alive")).json(); if(!a.alive){ window.game.socket.connected=false; return; } users.forEach(u=>{u.active=a.online.includes(u.name)}); }catch(e){} },500);
       window.game.socket.disconnect=()=>{navigator.sendBeacon("/stub/logout?user=${uid}")};
       window.__stubActivity=[]; game.user.broadcastActivity=(d)=>{window.__stubActivity.push(d)};
     </script></body></html>`);
@@ -129,9 +132,33 @@ export function startStub(port = 30999) {
   app.get("/stub/notion/v1/blocks/:id/children", (req, res) => { notion.calls.push({ path: `blocks/${req.params.id}`, auth: /^Bearer secret_/.test(req.headers.authorization ?? ""), version: req.headers["notion-version"] ?? null });
     if (req.params.id === "tg1") return res.json({ results: [{ id: "b9", type: "bulleted_list_item", bulleted_list_item: { rich_text: [{ plain_text: "a den by the ford" }] }, has_children: false }], has_more: false });
     res.json({ results: [{ id: "b1", type: "heading_2", heading_2: { rich_text: [{ plain_text: "The road" }] }, has_children: false }, { id: "b2", type: "paragraph", paragraph: { rich_text: [{ plain_text: "Wolves hunt here at night." }] }, has_children: false }, { id: "tg1", type: "toggle", toggle: { rich_text: [{ plain_text: "Lairs" }] }, has_children: true }], has_more: false }); });
-  app.get("/stub/alive", (req, res) => res.json({ alive: world.active, online: [...online].map(id => userNames[id]) }));
+  app.get("/stub/alive", (req, res) => res.json({ alive: world.active, online: [...online].map(id => userNames[id]).concat(world.active && gmOnline ? ["Gamemaster"] : []) }));
+  /* Foundry's status and setup routes as the admin tools use them (0.5.0) */
+  app.get("/api/status", (req, res) => res.json(world.active ? { active: true, version: "14.369", world: world.id, system: "pf2e", users: online.size } : { active: false, version: "14.369" }));
+  app.get("/auth", (req, res) => { if (world.active) return res.redirect("/join"); if (!cookies(req).session) res.setHeader("Set-Cookie", "session=s" + Date.now() + "; Path=/"); res.send("<form method=post><input name=adminPassword></form>"); });
+  app.post("/auth", (req, res) => { if (!cookies(req).session) return res.status(400).send("no session"); if (req.body.adminPassword === ADMIN_PW) { res.setHeader("Set-Cookie", "admin=yes; Path=/"); return res.redirect("/setup"); } res.redirect("/auth"); });
+  app.get("/setup", (req, res) => { if (world.active) return res.redirect("/join"); if (cookies(req).admin !== "yes") return res.redirect("/auth"); res.send("<html>setup</html>"); });
+  app.post("/setup", (req, res) => {
+    let body = req.body; if (typeof body === "string") { try { body = JSON.parse(body); } catch { body = {}; } }
+    if (body.action === "worldShutdown") {
+      if (body.adminPassword !== ADMIN_PW) return res.redirect("/join");
+      world.active = false; online.clear(); return res.redirect("/");
+    }
+    if (body.action === "launchWorld") {
+      if (cookies(req).admin !== "yes") return res.status(401).json({ error: "You must be authenticated as an administrator." });
+      if (world.active) return res.json({ error: "A world is already active." });
+      if (!WORLDS[body.world]) return res.json({ error: `The world ${body.world} does not exist.` });
+      world = { active: false, id: body.world, title: WORLDS[body.world] };
+      setTimeout(() => { world.active = true; }, 1500);
+      return res.json({});
+    }
+    res.status(400).json({ error: "unknown action" });
+  });
+  app.post("/stub/gm", (req, res) => { gmOnline = req.query.on === "1"; res.json({ gmOnline }); });
+  app.get("/stub/world", (req, res) => res.json(world));
+  app.use("/stub/gh", (req, res) => { const f = files.get(req.path); if (f === undefined) return res.status(404).send("not found"); res.send(f); });
   app.post("/stub/restart", (req, res) => { world.active = false; online.clear(); setTimeout(() => { world.active = true; }, 5000); res.json({ ok: true }); });
-  return new Promise(resolve => { const s = app.listen(port, "127.0.0.1", () => resolve({ port, close: () => s.close() })); });
+  return new Promise(resolve => { const s = app.listen(port, "127.0.0.1", () => resolve({ port, files, adminPassword: ADMIN_PW, close: () => s.close() })); });
 }
 
 if (process.argv[1]?.endsWith("stub-foundry.mjs")) startStub().then(s => console.log("stub foundry on", s.port));
