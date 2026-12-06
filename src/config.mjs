@@ -89,6 +89,8 @@ const DEFAULTS = {
   /* arguments put before --world=<id> when the app is started, and a command that closes the app instead of taskkill (both for tests) */
   foundryExeArgs: [],
   foundryCloseCommand: null,
+  /* how long a world_switch call waits before it answers "in progress" (the switch goes on; a client may cut a call at 60 s) */
+  worldSwitchAnswerS: 45,
   /* how long world_switch may take in all, in seconds (a client cuts a call at about 230 s) */
   worldSwitchS: 170
 };

@@ -238,7 +238,8 @@ export class FoundryAdmin {
     return r;
   }
 
-  async until(f, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { /* each try may run past ms by its own time limit */ try { const v = await f(); if (v) return v; } catch (e) { if (e.foundry) throw e; /* else Foundry between states */ } await new Promise(r => setTimeout(r, 1000)); } return null; }
+  /** Try f about once a second until it answers something truthy or ms have passed; it always tries at least once. */
+  async until(f, ms) { const t0 = Date.now(); do { /* each try may run past ms by its own time limit */ try { const v = await f(); if (v) return v; } catch (e) { if (e.foundry) throw e; /* else Foundry between states */ } if (Date.now() - t0 >= ms) break; await new Promise(r => setTimeout(r, 1000)); } while (Date.now() - t0 < ms); return null; }
 
   /** Return Foundry to its setup screen (the join page's Return to Setup, with the admin password). */
   async shutdown(pw, ms = 30000) {
@@ -283,30 +284,71 @@ export function foundryExe(cfg) {
   try { const exe = fs.readdirSync(dir).find(f => /\.exe$/i.test(f) && !/^unins/i.test(f)); return exe ? path.join(dir, exe) : null; } catch { return null; }
 }
 
-const run = (file, args) => new Promise(res => execFile(file, args, { windowsHide: true, timeout: 20000 }, (err, stdout, stderr) => res({ code: err?.code ?? 0, out: String(stdout) + String(stderr) })));
+const run = (file, args, ms = 20000) => new Promise(res => execFile(file, args, { windowsHide: true, timeout: Math.max(3000, Math.min(20000, ms)) }, (err, stdout, stderr) => res({ code: err?.code ?? 0, out: (String(stdout) + String(stderr)).trim().slice(0, 300) })));
 
-/** Close the app (a polite close first, as when its window is closed; forced after closeS seconds), then start it with --world=<id>. */
-export async function restartApp(cfg, admin, worldId, ms, log = () => {}) {
+/** The process ids of the app (Windows: every process started from exactly that .exe; elsewhere none are known). */
+async function appPids(cfg, exe, ms) {
+  if (cfg.foundryCloseCommand || process.platform !== "win32") return null;
+  const q = exe.replace(/'/g, "''");
+  const r = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process | Where-Object { $_.Path -eq '${q}' }).Id -join ','`], ms);
+  return r.out.split(/[,\s]+/).filter(x => /^\d+$/.test(x));
+}
+
+/**
+ * Close the app and start it with --world=<id>. The close is polite (as when its window is closed), by process id; it is forced only when no
+ * world is running (then nothing can be half-written). Steps go through mark(), so an error after the close says Foundry is closed.
+ * Answers the new status, or { starting: true } if the world wasn't up within the time left.
+ */
+export async function restartApp(cfg, admin, worldId, ms, { log = () => {}, mark = () => {} } = {}) {
   const exe = foundryExe(cfg);
   if (!exe) throw new Error("The Foundry app's program wasn't found: set foundryExe in config.json.");
+  if (!cfg.foundryCloseCommand && /^node(\.exe)?$/i.test(path.basename(exe))) throw new Error("foundryExe is node itself; the bridge won't close that.");
   const t0 = Date.now(), left = () => ms - (Date.now() - t0);
-  const up = async () => { try { await admin.status(3000); return true; } catch { return false; } };
-  if (await up()) {
-    const close = async force => cfg.foundryCloseCommand ? run(cfg.foundryCloseCommand[0], cfg.foundryCloseCommand.slice(1).concat(force ? ["--force"] : []))
-      : run("taskkill", ["/IM", path.basename(exe), "/T", ...(force ? ["/F"] : [])]);
-    await close(false);
-    let gone = await admin.until(async () => !(await up()), Math.min(15000, left() - 20000));
-    if (!gone) { await close(true); gone = await admin.until(async () => !(await up()), Math.min(15000, left() - 15000)); }
-    if (!gone) throw new Error("The Foundry app didn't close.");
+  if (left() < 60000) throw new Error("Not enough time left to restart the Foundry app; nothing was closed. Call again.");
+  const state = async () => { try { return await admin.status(3000); } catch { return null; } };
+  const pids = await appPids(cfg, exe, 10000);
+  let st = await state();
+  if (!st && pids?.length) throw new Error("The Foundry app is running but not answering, so the bridge won't close it: close Foundry yourself, then call again.");
+  if (st) {
+    const close = force => cfg.foundryCloseCommand ? run(cfg.foundryCloseCommand[0], cfg.foundryCloseCommand.slice(1).concat(force ? ["--force"] : []), left())
+      : run("taskkill", [...(pids ?? []).flatMap(p => ["/PID", p]), "/T", ...(force ? ["/F"] : [])], left());
+    if (pids && !pids.length) throw new Error(`Foundry answers, but no process runs from ${exe}: set foundryExe in config.json.`);
+    const r1 = await close(false);
+    let gone = await admin.until(async () => !(await state()), 15000);
+    if (!gone) {
+      st = await state();
+      if (st?.active) throw new Error(`The Foundry app didn't close (${r1.out || "no answer"}) and ${st.world} is still running, so it wasn't forced: close Foundry yourself, then call again.`);
+      const r2 = await close(true);
+      gone = await admin.until(async () => !(await state()), 10000);
+      if (!gone) throw new Error(`The Foundry app didn't close, even forced (${r2.out || r1.out || "no answer"}).`);
+    }
+    /* the server stops answering before the app's processes are gone; a new start while they live hits Electron's one-instance lock and quits
+       (seen live 2026-12-05 with 0.5.1), so wait for them, and force what is left only now that no world runs */
+    if (pids) {
+      let left2 = await admin.until(async () => (await appPids(cfg, exe, 10000))?.length ? null : true, 20000);
+      if (!left2) { await run("taskkill", [...((await appPids(cfg, exe, 10000)) ?? []).flatMap(p => ["/PID", p]), "/T", "/F"], left()); left2 = await admin.until(async () => (await appPids(cfg, exe, 10000))?.length ? null : true, 10000); }
+      if (!left2) throw new Error("The Foundry app's processes didn't end.");
+    }
     await new Promise(r => setTimeout(r, 1500));   /* let it let go of its port and files */
-    log("admin", "world_switch: the Foundry app closed");
+    mark("the Foundry app closed"); log("admin", "world_switch: the Foundry app closed");
   }
-  const child = spawn(exe, [...(cfg.foundryExeArgs ?? []), `--world=${worldId}`], { detached: true, stdio: "ignore", windowsHide: false, cwd: path.dirname(exe) });
-  child.on("error", () => {}); child.unref();
-  log("admin", `world_switch: started the Foundry app with --world=${worldId}`);
-  const s = await admin.until(async () => { const st = await admin.status(3000); return st.active && st.world === worldId ? st : null; }, Math.max(5000, left()));
-  if (!s) throw new Error(`The Foundry app started, but ${worldId} wasn't running within ${Math.round(Math.max(5000, left()) / 1000)} s.`);
-  return s;
+  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE; delete env.NODE_OPTIONS;
+  const start = async () => {
+    const child = spawn(exe, [...(cfg.foundryExeArgs ?? []), `--world=${worldId}`], { detached: true, stdio: "ignore", windowsHide: false, cwd: path.dirname(exe), env });
+    const failed = await new Promise(res => { child.once("spawn", () => res(null)); child.once("error", e => res(e)); });
+    if (failed) throw new Error(`Foundry is closed and could not be started (${failed.code || failed.message}): start it yourself.`);
+    child.unref();
+  };
+  await start();
+  mark(`the Foundry app started with --world=${worldId}`); log("admin", `world_switch: started the Foundry app with --world=${worldId}`);
+  const ready = async () => { const x = await admin.status(3000); return x.active && x.world === worldId ? x : null; };
+  let s = await admin.until(ready, Math.min(25000, left()));
+  if (!s && pids && !(await appPids(cfg, exe, 10000))?.length && !(await state())) {
+    /* it quit at once: start it once more */
+    await start(); mark("the Foundry app started again (the first start quit)"); log("admin", "world_switch: the first start quit; started the Foundry app again");
+  }
+  if (!s) s = await admin.until(ready, left());
+  return s ?? { starting: true };
 }
 
 /** Foundry must be on this machine: the admin password goes nowhere else. */

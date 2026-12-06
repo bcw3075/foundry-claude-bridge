@@ -18,7 +18,7 @@ const dataDir = path.join(ROOT, "test", ".data"); fs.rmSync(dataDir, { recursive
 const cfgPath = path.join(ROOT, "config.json"), hadCfg = fs.existsSync(cfgPath), savedCfg = hadCfg ? fs.readFileSync(cfgPath) : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
-  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90,
+  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"] }));
 
 /* ---- a pretend Foundry data folder for the admin tools (0.5.0) ---- */
@@ -461,34 +461,44 @@ try {
   r = await call("module_swap", { id: "test-mod", clean: false, zip: GH + "/test-mod/test-mod.zip" });
   check("module_swap again (same release, by zip) is clean", r.ok && r.data.ok && r.data.from === "0.2.0" && fs.readdirSync(BACKUPS).length === 2, r.text.slice(0, 200));
 
+  /* a switch answers "in progress" after worldSwitchAnswerS (2 s here) and goes on; world_switch with no world follows it */
+  let sawProgress = false;
+  const sw = async args => {
+    let x = await call("world_switch", args);
+    if (!(x.ok && x.data?.inProgress)) return x;
+    sawProgress = true;
+    for (let i = 0; i < 120; i++) { await new Promise(z => setTimeout(z, 1000)); const l = await call("world_switch", {}); const ls = l.data?.lastSwitch; if (ls?.done) return ls.error ? { ok: false, text: ls.error, data: ls.error } : { ok: true, text: JSON.stringify(ls.result), data: ls.result }; }
+    return { ok: false, text: "never finished", data: null };
+  };
   r = await call("world_switch", {});
   check("world_switch lists the worlds and which runs", r.ok && r.data.running === "pf2-test" && r.data.worlds.length === 4 && r.data.worlds.some(w => w.id === "other-world" && w.title === "Other World"), r.text.slice(0, 300));
-  r = await call("world_switch", { world: "PF2 Test" });
+  r = await sw({ world: "PF2 Test" });
   check("world_switch leaves the running world alone without relaunch", r.ok && r.data.changed === false, r.text);
-  r = await call("world_switch", { world: "nowhere" });
+  r = await sw({ world: "nowhere" });
   check("world_switch refuses an unknown world", !r.ok && /No world/.test(r.text), r.text);
-  r = await call("world_switch", { world: "old-world" });
+  r = await sw({ world: "old-world" });
   check("world_switch refuses to migrate a world without migrate: true", !r.ok && /migrate/.test(r.text), r.text);
-  r = await call("world_switch", { world: "other-world" });
+  r = await sw({ world: "other-world" });
   check("world_switch refuses while someone else is online", !r.ok && /Gamemaster is online/.test(r.text) && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).id === "pf2-test", r.text);
   await fetch("http://127.0.0.1:30999/stub/gm?on=0", { method: "POST" }); await new Promise(x => setTimeout(x, 1200));
-  r = await call("world_switch", { world: "other-world" });
+  r = await sw({ world: "other-world" });
   check("world_switch with no admin password file: shuts down as GM and restarts the app on the new world", r.ok && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.some(x => /by the bridge as GM/.test(x.step)) && r.data.steps.some(x => /app restarted on other-world/.test(x.step)) && /No admin password file/.test(r.data.notes?.[0] ?? ""), r.text.slice(0, 500));
   put(secretFile, "wrong password\r\n");
-  r = await call("world_switch", { world: "pf2-test" });
+  r = await sw({ world: "pf2-test" });
   check("world_switch with a refused admin password restarts the app instead, and never shows the password", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined" && /refused the admin password/.test(r.data.notes?.[0] ?? "") && !r.text.includes("wrong password"), r.text.slice(0, 500));
   put(secretFile, Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(stub.adminPassword + "\r\n", "utf16le")]));   /* as Windows PowerShell's Out-File saves it */
-  r = await call("world_switch", { world: "other-world" });
+  r = await sw({ world: "other-world" });
   check("world_switch switches worlds through setup with the admin password and the bridge joins", r.ok && r.data.changed && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app restarted/.test(x.step)), r.text.slice(0, 400));
   r = await call("foundry_status"); check("foundry_status shows the new world", r.ok && r.data.worldId === "other-world", r.text.slice(0, 120));
-  r = await call("world_switch", { world: "ghost-world" });
+  r = await sw({ world: "ghost-world" });
   check("world_switch says why Foundry wouldn't launch a world", !r.ok && /couldn't launch ghost-world: The world ghost-world does not exist/.test(r.text) && /other-world shut down/.test(r.text), r.text);
   put(secretFile, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(stub.adminPassword)]));
   r = await call("world_switch", {}); check("world_switch lists nothing running at the setup screen", r.ok && r.data.running === null, r.text.slice(0, 80));
-  r = await call("world_switch", { world: "pf2-test" });
+  r = await sw({ world: "pf2-test" });
   check("world_switch launches from the setup screen (UTF-8 password file with a BOM, no line end)", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 300));
-  r = await call("world_switch", { world: "pf2-test", relaunch: true });
+  r = await sw({ world: "pf2-test", relaunch: true });
   check("world_switch relaunch restarts the running world", r.ok && r.data.changed && r.data.from === "pf2-test" && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 300));
+  check("world_switch answered \"in progress\" and lastSwitch carried the result", sawProgress);
   await fetch("http://127.0.0.1:30999/stub/gm?on=1", { method: "POST" });
   const audit = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   check("the API key is in no log and no audit record", !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(KEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(KEY) && !out.includes(KEY) && audit.some(a => a.tool === "api-worker"));
