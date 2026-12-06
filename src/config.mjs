@@ -123,9 +123,9 @@ const DEFAULTS = {
      page (read 2026-12-06); at most lookMaxPerHour looks an hour (counted in memory: a restart starts the count again). ---- */
   lookModel: "gemini-3.8-flash",
   lookPrices: { "gemini-3.8-flash": { in: 0.75, out: 3.75 }, "gemini-3.6-flash": { in: 0.75, out: 3.75 }, "gemini-3.5-flash-lite": { in: 0.3, out: 2.5 }, "gemini-4-argon": { in: 2, out: 10 } },
-  lookThinking: "medium",
+  lookThinking: "low",
   lookMaxPerHour: 60,
-  lookTimeoutS: 120,
+  lookTimeoutS: 240,
   paintPollS: 5,
   paintTimeoutS: 150,
   paintRetryMs: 5000

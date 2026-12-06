@@ -500,7 +500,7 @@ try {
     a = await answers(); let lc = (await pcalls()).slice(nCalls);
     check("painter: an ask with a look is painted, then the photograph and the painting go to the vision model with the look's words, and the look comes back with the painting",
       a[0]?.res?.path === `${DIR}/sMap1-ground-paint-612.png` && /washstand/.test(a[0]?.res?.look?.text ?? "") && a[0].res.look.model === "gemini-3.8-flash" && Math.abs(a[0].res.look.cost - (4000 * 0.75 + 1000 * 3.75) / 1e6) < 1e-9
-      && lc.length === 2 && lc[1].model === "gemini-3.8-flash" && lc[1].images === 2 && lc[1].photoSame && lc[1].text === "Compare the two pictures." && lc[1].thinking === "medium" && !lc[1].format && lc[1].hasKey,
+      && lc.length === 2 && lc[1].model === "gemini-3.8-flash" && lc[1].images === 2 && lc[1].photoSame && lc[1].text === "Compare the two pictures." && lc[1].thinking === "low" && !lc[1].format && lc[1].hasKey,
       JSON.stringify({ res: a[0]?.res, lc }).slice(0, 500));
     nCalls = (await pcalls()).length;
     await call("run_script", { code: `window.__stubPaint.ask = { kind: 'look', sceneId: 'sMap1', seq: 613, floor: 'ground', src: '${DIR}/sMap1-ground-model-x.jpg', painted: '${DIR}/sMap1-ground-paint-612.png', prompt: 'Look again.', world: 'pf2-test', dir: '${DIR}' }; return 1` });
