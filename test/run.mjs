@@ -499,6 +499,11 @@ try {
   r = await sw({ world: "pf2-test", relaunch: true });
   check("world_switch relaunch restarts the running world", r.ok && r.data.changed && r.data.from === "pf2-test" && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 300));
   check("world_switch answered \"in progress\" and lastSwitch carried the result", sawProgress);
+  await fetch("http://127.0.0.1:30999/stub/app/quit", { method: "POST" });
+  r = await call("world_switch", {});
+  check("world_switch with no world still answers while Foundry is down, with lastSwitch", r.ok && r.data.foundry === "unreachable" && r.data.lastSwitch?.done && r.data.worlds.length === 4, r.text.slice(0, 200));
+  await fetch("http://127.0.0.1:30999/stub/app/launch?world=pf2-test", { method: "POST" });
+  for (let i = 0; i < 60; i++) { await new Promise(z => setTimeout(z, 1000)); const st = await call("foundry_status", {}); if (st.ok && st.data?.connected && st.data?.worldId === "pf2-test") break; }
   await fetch("http://127.0.0.1:30999/stub/gm?on=1", { method: "POST" });
   const audit = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   check("the API key is in no log and no audit record", !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(KEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(KEY) && !out.includes(KEY) && audit.some(a => a.tool === "api-worker"));

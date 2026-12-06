@@ -327,7 +327,11 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       }, annotations: ADMIN
     }, async ({ world, relaunch, force, migrate }) => {
       const busy = switching && !switching.done;
-      if (!world) return json({ ...(await switchWorld({})), ...(switching ? { lastSwitch: { ...switching } } : {}) });
+      if (!world) {
+        /* while the app restarts Foundry can't be reached: still answer, so a caller following lastSwitch sees it */
+        const list = await switchWorld({}).catch(e => ({ running: null, foundry: "unreachable", error: e.message, worlds: new FoundryAdmin(cfg).worlds() }));
+        return json({ ...list, ...(switching ? { lastSwitch: { ...switching } } : {}) });
+      }
       if (busy) throw new Error(`A world switch to ${switching.to} is still running (${switching.steps.map(x => x.step).join(", ") || "starting"}). Call world_switch with no world to follow it.`);
       if (!loopback(cfg.foundryUrl)) throw new Error(`foundryUrl (${cfg.foundryUrl}) isn't on this machine, so the admin password won't be sent to it.`);
       /* a client may cut a call at 60 s, so the switch runs on by itself and the call answers after worldSwitchAnswerS with what is done so far */
