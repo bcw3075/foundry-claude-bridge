@@ -13,6 +13,7 @@ import { FoundryClient } from "./foundry.mjs";
 import { registerTools } from "./tools.mjs";
 import { SessionManager } from "./sessions.mjs";
 import { ApiWorker } from "./worker.mjs";
+import { Painter } from "./painter.mjs";
 
 const cfg = loadConfig();
 if (!cfg.passphrase) { console.error("No approval passphrase set. Run: npm run setup"); process.exit(1); }
@@ -30,6 +31,8 @@ const foundry = new FoundryClient(cfg, log);
 const sessions = cfg.allowUi ? new SessionManager(cfg, log) : null;
 /* the API worker (0.4.0): thinks for Encounter Builder's monsters through the Claude API when "anthropicApiKey" is in config.json */
 const worker = new ApiWorker(cfg, foundry, log, audit);
+/* the painter (0.6.0): paints Angel's Map Generator's floors with the owner's Google image key, when its key file is there */
+const painter = new Painter(cfg, foundry, log, audit);
 
 /* ---- HTTP ---- */
 const app = express();
@@ -46,16 +49,16 @@ app.use(mcpAuthRouter({
 app.post("/approve", express.urlencoded({ extended: false }), (req, res) => provider.handleApprove(req, res));
 
 app.get("/", (req, res) => res.type("text").send(`Foundry Claude Bridge\nAdd ${mcpUrl.href} as a custom connector in Claude.\nFoundry: ${foundry.state}${foundry.lastError ? " (" + foundry.lastError + ")" : ""}\n`));
-app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, error: foundry.lastError, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready" }));
+app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, error: foundry.lastError, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key" }));
 
 const bearer = requireBearerAuth({ verifier: provider, resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl), expectedResource: mcpUrl });
 app.all("/mcp", bearer, express.json({ limit: "4mb" }), async (req, res) => {
   /* stateless: a fresh MCP server per request, so no session table and nothing to leak between calls */
-  const server = new McpServer({ name: "foundry-claude-bridge", version: "0.5.3" }, { instructions:
+  const server = new McpServer({ name: "foundry-claude-bridge", version: "0.6.0" }, { instructions:
     "Tools that act inside the owner's Foundry VTT world as the bridge's GM user. Reads are safe; writes change the live game. Long map jobs return a job id for job_status. fight_wait and fight_plan let a chat think for Encounter Builder's monsters: wait for a turn, hand in a plan, wait again. "
     + (cfg.allowUi ? "The session, ui_* and client_tools tools act on hidden test sessions (gm, player) with real input; the runner's page is left alone unless forced. " : "")
     + (cfg.allowAdmin ? "module_swap puts a module release in place (backup and hash check); world_switch relaunches or changes the running world, refusing while other people are online unless forced." : "") });
-  registerTools(server, foundry, cfg, audit, sessions, worker);
+  registerTools(server, foundry, cfg, audit, sessions, worker, painter);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on("close", () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
   try { await server.connect(transport); await transport.handleRequest(req, res, req.body); }
@@ -69,8 +72,9 @@ const servers = [];
 const listen = (host) => new Promise(res => { const s = app.listen(cfg.port, host, () => { log("http", `listening on http://${host.includes(":") ? "[" + host + "]" : host}:${cfg.port}`); res(s); }); s.on("error", e => { log("http", `can't listen on ${host}: ${e.message}`); res(null); }); });
 for (const h of ["127.0.0.1", "::1"]) { const s = await listen(h); if (s) servers.push(s); }
 if (!servers.length) { console.error("Could not open the port."); process.exit(1); }
-log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "off"}, ui ${cfg.allowUi ? "ALLOWED (" + cfg.uiWorlds.join(", ") + ")" : "off"}, api ${worker.on ? "on (Encounter Builder's API route)" : "off (no anthropicApiKey)"}, admin ${cfg.allowAdmin ? "ALLOWED (module_swap, world_switch)" : "off"}`);
+log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "off"}, ui ${cfg.allowUi ? "ALLOWED (" + cfg.uiWorlds.join(", ") + ")" : "off"}, api ${worker.on ? "on (Encounter Builder's API route)" : "off (no anthropicApiKey)"}, admin ${cfg.allowAdmin ? "ALLOWED (module_swap, world_switch)" : "off"}, paint ${painter.hasKey ? "on (" + cfg.paintModel + ")" : "off (no key file)"}`);
 foundry.start();
+painter.start();   /* with no key file it answers each ask "no key" */
 worker.start();   /* with no key it only answers a Wake Angel press with "no key" on the GM's card */
-const shutdown = async () => { log("http", "stopping"); worker.stop(); for (const s of servers) s.close(); await sessions?.stopAll(); await foundry.stop(); process.exit(0); };
+const shutdown = async () => { log("http", "stopping"); worker.stop(); painter.stop(); for (const s of servers) s.close(); await sessions?.stopAll(); await foundry.stop(); process.exit(0); };
 process.on("SIGINT", shutdown); process.on("SIGTERM", shutdown);

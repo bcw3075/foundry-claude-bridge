@@ -64,7 +64,7 @@ async function fightPlanOnce({ combatId, requestId, plan, generation, model, che
 /* the MCP server is built fresh for every request, so the running world switch is kept here, once per process */
 let switching = null;
 
-export function registerTools(server, foundry, cfg, audit, sessions = null, worker = null) {
+export function registerTools(server, foundry, cfg, audit, sessions = null, worker = null, painter = null) {
   const tool = (name, def, run) => server.registerTool(name, def, async (args, extra) => {
     const t0 = Date.now();
     try {
@@ -84,8 +84,8 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     description: "Whether the bridge is connected to Foundry, which world and scene are active, who is online, and the module list.",
     inputSchema: {}, annotations: READ
   }, async () => {
-    const s = foundry.status(), api = worker ? worker.status() : null;   /* the API worker (0.4.0): whether it has a key, listens, stopped and why, calls this hour */
-    if (s.state !== "ready") return json({ connected: false, ...s, ...(api ? { api } : {}) });
+    const s = foundry.status(), api = worker ? worker.status() : null, paint = painter ? painter.status() : null;   /* the API worker (0.4.0): whether it has a key, listens, stopped and why, calls this hour */
+    if (s.state !== "ready") return json({ connected: false, ...s, ...(api ? { api } : {}), ...(paint ? { paint } : {}) });
     const info = await foundry.eval(() => ({
       world: game.world.title, worldId: game.world.id, core: game.version, system: `${game.system.id} ${game.system.version}`,
       user: game.user.name, role: game.user.role, paused: game.paused,
@@ -95,7 +95,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       worldTime: game.time.worldTime,
       modules: [...game.modules].filter(m => m.active).map(m => `${m.id} ${m.version}`)
     }));
-    return json({ connected: true, since: s.since, ...info, ui: cfg.allowUi ? { enabled: true, worlds: cfg.uiWorlds, ...(sessions?.status() ?? {}) } : { enabled: false }, ...(api ? { api } : {}) });
+    return json({ connected: true, since: s.since, ...info, ui: cfg.allowUi ? { enabled: true, worlds: cfg.uiWorlds, ...(sessions?.status() ?? {}) } : { enabled: false }, ...(api ? { api } : {}), ...(paint ? { paint } : {}) });
   });
 
   /* ---------- chat ---------- */

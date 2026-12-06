@@ -9,17 +9,19 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase } from "../src/auth.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf } from "../src/worker.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl } from "../src/painter.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const PORT = 8790, PUB = `http://127.0.0.1:${PORT}`, PASS = "open sesame 2026", KEY = "sk-ant-test-" + crypto.randomBytes(8).toString("hex"), NKEY = "secret_test" + crypto.randomBytes(8).toString("hex");
+const PORT = 8790, PUB = `http://127.0.0.1:${PORT}`, PASS = "open sesame 2026", KEY = "sk-ant-test-" + crypto.randomBytes(8).toString("hex"), NKEY = "secret_test" + crypto.randomBytes(8).toString("hex"), GKEY = "AIzaTest" + crypto.randomBytes(12).toString("hex");
 const dataDir = path.join(ROOT, "test", ".data"); fs.rmSync(dataDir, { recursive: true, force: true }); fs.mkdirSync(dataDir, { recursive: true });
 const cfgPath = path.join(ROOT, "config.json"), hadCfg = fs.existsSync(cfgPath), savedCfg = hadCfg ? fs.readFileSync(cfgPath) : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
-  foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"] }));
+  foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
+  paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 7 }));
 
 /* ---- a pretend Foundry data folder for the admin tools (0.5.0) ---- */
 const fdata = path.join(ROOT, "test", ".foundry"); fs.rmSync(fdata, { recursive: true, force: true });
@@ -414,6 +416,55 @@ try {
   const hl = await (await fetch(PUB + "/health")).json(); check("health says whether the API is on, nothing more", ["listening", "ready", "stopped"].includes(hl.api) && !JSON.stringify(hl).includes(KEY), JSON.stringify(hl));
 
 
+  /* ---- the painter (0.6.0): Angel's Map Generator's paintings through a stand-in for Google's image API ---- */
+  {
+    const keyFile = path.join(ROOT, "test", ".secrets", "google-image-key.txt"); fs.rmSync(keyFile, { force: true });
+    const DIR = "worlds/pf2-test/angel-map-generator";
+    const ask = (seq, extra = "") => call("run_script", { code: `window.__stubPaint.ask = { kind: 'paint', sceneId: 'sMap1', seq: ${seq}, floor: 'ground', src: '${DIR}/sMap1-ground-model-x.jpg', prompt: 'Repaint this. No black ink outlines.', aspect: '5:4', size: '1K', world: 'pf2-test', dir: '${DIR}' ${extra} }; return 1` });
+    const answers = async () => (await call("run_script", { code: "return JSON.parse(JSON.stringify(window.__stubPaint.answers))" })).data;
+    const pcalls = async () => (await fetch("http://127.0.0.1:30999/stub/paint/calls")).json();
+    const pmode = m => fetch(`http://127.0.0.1:30999/stub/paint/mode?m=${m}`, { method: "POST" });
+    await ask(601); await waitFor(async () => (await answers()).length > 0);
+    let a = await answers();
+    check("painter: with no key file an ask is answered failed, in words, and Google isn't called", a.length === 1 && a[0].seq === 601 && /no Google image key/.test(a[0].res?.failed ?? "") && (await pcalls()).length === 0, JSON.stringify(a).slice(0, 200));
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true }); fs.writeFileSync(keyFile, GKEY + "\n");
+    await ask(602); await waitFor(async () => (await answers()).length > 1);
+    a = await answers(); const pc = (await pcalls())[0], got = a[1]?.res, file = path.join(ROOT, "test", ".foundry", "Data", ...(got?.path ?? "x").split("/"));
+    check("painter: an ask is painted: the photograph and prompt go to Google with the key, the model, aspect and size; the picture is saved in the world's module folder and its path handed back",
+      got?.path === `${DIR}/sMap1-ground-paint-602.png` && fs.existsSync(file) && fs.readFileSync(file).equals(stub.painted) && pc?.hasKey && pc.revision === "2026-05-20" && pc.model === "gemini-nano-banana-2.1"
+      && pc.photoSame && pc.mime === "image/jpeg" && pc.format?.aspect_ratio === "5:4" && pc.format?.image_size === "1K" && pc.format?.type === "image" && /No black ink/.test(pc.text) && Math.abs(got.cost - 0.0336) < 1e-9 && got.model === "gemini-nano-banana-2.1",
+      JSON.stringify({ got, pc }).slice(0, 400));
+    await new Promise(x => setTimeout(x, 2500));
+    check("painter: an ask is painted once", (await answers()).length === 2 && (await pcalls()).length === 1);
+    await pmode("401"); await ask(603); await waitFor(async () => (await answers()).length > 2);
+    a = await answers();
+    check("painter: a refused key is answered failed with Google's words", /Google answered 400: API key not valid/.test(a[2]?.res?.failed ?? "") && !(a[2]?.res?.failed ?? "").includes(GKEY), a[2]?.res?.failed);
+    await pmode("500"); await ask(604); await waitFor(async () => (await answers()).length > 3, 60);
+    a = await answers(); const n500 = (await pcalls()).filter(c => c.mode === "500").length;
+    check("painter: a failing API is tried three times, then answered failed", /Google answered 500/.test(a[3]?.res?.failed ?? "") && n500 === 3, `${n500} tries; ${a[3]?.res?.failed}`);
+    await pmode("noimage"); await ask(605); await waitFor(async () => (await answers()).length > 4);
+    a = await answers();
+    check("painter: an answer with no picture is answered failed", /no picture/.test(a[4]?.res?.failed ?? ""), a[4]?.res?.failed);
+    await pmode("ok"); const before = (await pcalls()).length;
+    await ask(606, ", dir: 'worlds/pf2-test/elsewhere'"); await waitFor(async () => (await answers()).length > 5);
+    a = await answers();
+    check("painter: an ask whose photograph is outside the module's folder is refused without calling Google", /module's folder/.test(a[5]?.res?.failed ?? "") && (await pcalls()).length === before, a[5]?.res?.failed);
+    await ask(607); await waitFor(async () => (await answers()).length > 6);
+    await ask(608); await waitFor(async () => (await answers()).length > 7);
+    a = await answers();
+    check("painter: past paintMaxPerHour requests it refuses, in words", a[6]?.res?.path && /limit of 7 paintings an hour/.test(a[7]?.res?.failed ?? ""), a[7]?.res?.failed);
+    const st = await call("foundry_status", {});
+    check("painter: foundry_status shows the painter (key there, model, paintings this hour, spent) and never the key", st.data?.paint?.key === true && st.data.paint.model === "gemini-nano-banana-2.1" && st.data.paint.paintsLastHour >= 7 && st.data.paint.spent > 0 && !st.text.includes(GKEY), JSON.stringify(st.data?.paint));
+    const h = await (await fetch(PUB + "/health")).json();
+    check("painter: /health says whether it can paint", h.paint === "ready", JSON.stringify(h));
+    check("painter: the helpers", imageOf({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "x".repeat(200) } }] } }] })?.mime === "image/png" && imageOf({ steps: [{ type: "thought", summary: [{ type: "image", data: "y".repeat(200) }] }] }) === null
+      && errorWords(403, { error: { message: "bad AIzaSyAbcdefghijklmnopqrstuvwx" } }).includes("[key]") && paintCost({ m: { "1K": 0.03, "2K": 0.05 } }, "m", "2K") === 0.05
+      && (() => { try { paintTarget("/d", { dir: "worlds/w/angel-map-generator", world: "w", sceneId: "../x", floor: "g", seq: 1 }, "png"); return false; } catch { return true; } })()
+      && (() => { try { photoUrl("http://f", { dir: "worlds/w/angel-map-generator", src: "worlds/w/angel-map-generator/../../x" }); return false; } catch { return true; } })()
+      && photoUrl("http://f/", { dir: "worlds/w/angel-map-generator", src: "worlds/w/angel-map-generator/a b.jpg?v=1" }) === "http://f/worlds/w/angel-map-generator/a%20b.jpg");
+    await call("run_script", { code: "window.__stubPaint.ask = null; return 1" });
+  }
+
   /* ---- the admin tools (0.5.0): module_swap and world_switch ---- */
   check("admin: the zip reader reads stored and deflated zips and refuses unsafe names", (() => {
     const a = readZip(makeZip([{ name: "x/module.json", data: "{}" }, { name: "x/a/b.txt", data: "hello".repeat(50) }])), b = readZip(makeZip([{ name: "module.json", data: "{}" }], false));
@@ -508,6 +559,7 @@ try {
   const audit = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   check("the API key is in no log and no audit record", !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(NKEY) && !fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").includes(KEY) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(KEY) && !out.includes(KEY) && audit.some(a => a.tool === "api-worker"));
   const logs = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8") + fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8") + out;
+  check("the Google image key is in no log, audit record or output", !logs.includes(GKEY) && audit.some(a => a.tool === "painter" && a.ok && a.cost > 0));
   check("the admin password is in no log, audit record or output", !logs.includes(stub.adminPassword) && !logs.includes("wrong password") && audit.some(a => a.tool === "world_switch" && a.ok));
   check("audit log has every call", audit.length >= 24 && audit.every(a => a.tool && a.time), `${audit.length} entries`);
   check("audit records never hold an image", !audit.some(a => JSON.stringify(a).length > 5000), `longest ${Math.max(...audit.map(a => JSON.stringify(a).length))} chars`);

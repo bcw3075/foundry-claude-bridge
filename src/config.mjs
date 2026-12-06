@@ -92,7 +92,24 @@ const DEFAULTS = {
   /* how long a world_switch call waits before it answers "in progress" (the switch goes on; a client may cut a call at 60 s) */
   worldSwitchAnswerS: 45,
   /* how long world_switch may take in all, in seconds (a client cuts a call at about 230 s) */
-  worldSwitchS: 170
+  worldSwitchS: 170,
+  /* ---- the painter (0.6.0): paints floors for Angel's Map Generator with the owner's Google image key. It paints only when the key file exists
+     (one line, the key; in secrets/ like the admin password). Read only at the moment of a call: never logged, audited, returned or sent anywhere
+     but paintUrl. ---- */
+  paintKeyFile: "secrets/google-image-key.txt",
+  /* Google's Interactions API, and the API revision its documents use (2026-10); tests point the address at a stand-in */
+  paintUrl: "https://generativelanguage.googleapis.com/v1beta/interactions",
+  paintApiRevision: "2026-05-20",
+  /* the image model (Google's recommended one in 2026-10); change it here when a newer one comes, no code change needed */
+  paintModel: "gemini-nano-banana-2.1",
+  /* dollars per picture by size, from Google's pricing page (read 2026-12-06), for the cost the module shows */
+  paintPrices: { "gemini-nano-banana-2.1": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 }, "gemini-3.1-flash-image": { "1K": 0.067, "2K": 0.101, "4K": 0.151 }, "gemini-3-pro-image": { "1K": 0.134, "2K": 0.134, "4K": 0.24 } },
+  /* a guard against a fault that loops: at most this many requests an hour (about $1 at 1K) */
+  paintMaxPerHour: 30,
+  /* how often it looks for an ask (a read that writes nothing), how long one request may take, and the wait before a retry (then twice as long) */
+  paintPollS: 5,
+  paintTimeoutS: 150,
+  paintRetryMs: 5000
 };
 
 export function loadConfig() {

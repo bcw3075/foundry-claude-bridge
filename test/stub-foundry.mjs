@@ -68,13 +68,17 @@ export function startStub(port = 30999) {
       const ask={pending:async skip=>{const r=window.__stubAsk;r.skips=skip;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(r.ask.sceneId+"|"+r.ask.seq)?r.ask:null},
         tool:async(sid,name,input)=>{window.__stubAsk.tools.push({sid,name,input});return name==="find_creatures"?{creatures:[{uuid:"Actor.w1",name:"Wolf",level:1}]}:{error:"stub: no "+name}},
         answer:async(sid,seq,a,meta)=>{window.__stubAsk.answers.push({sid,seq,a,meta});return meta?.failed?{state:"refused",error:meta.failed}:{state:"answered"}}};
+      /* Angel's Map Generator (bridge 0.6.0): set __stubPaint.ask to a pending ask; answer records what the painter hands back */
+      window.__stubPaint={ask:null,answers:[]};
+      const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:()=>{const r=window.__stubPaint;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)?r.ask:null},
+        answer:async(sid,seq,res)=>{window.__stubPaint.answers.push({sid,seq,res});return res?.failed?{state:"failed"}:{state:"painted"}}}}};
       const encounterBuilder={id:"lythara-encounter-builder",version:"0.3.3",active:true,api:{room,ask,fight:{current:c=>window.__stubFight,waitForEvent:brainWait,submitPlan:brainCall("submit"),checkPlan:brainCall("check"),reportFailure:brainCall("giveUp"),
         handOff:async(c,id,reason,meta)=>{window.__stubApi.handoffs.push({combat:c.id,id,reason,meta});return {state:"requested",handedOff:true}},
         route:{wanted:()=>({ok:true,want:window.__stubApi.want,wake:window.__stubApi.wake,launch:window.__stubApi.launch}),note:async n=>{window.__stubApi.notes.push(n);return n},
           alive:async g=>{window.__stubApi.alives++;return {ok:true}},spend:async(c,u)=>{window.__stubApi.spends.push({combat:c.id,...u});return true}}}}};
       window.game={ready:true,version:"14.369",paused:false,world:${JSON.stringify({ id: world.id, title: world.title })},system:{id:"pf2e",version:"8.6.1"},
         user:Object.assign(users.find(u=>u.id==="${uid}"),{targets:new Set()}),users:Object.assign(coll(users),{activeGM:users[1]}),
-        time:{worldTime:12345},modules:Object.assign([{id:"lythara-survey-sheet",version:"0.2.2",active:true,api:{createSheet:async a=>{await new Promise(r=>setTimeout(r,300));return {name:a.name||"Sheet",scene:"s9"}},renderSheet:async(s,o)=>({map:{bytes:1000,fingerprint:1}}),syncExploration:async()=>({harvested:1,restored:[["Village sheet",5]]}),exploredArea:()=>66.29,exportSheet:s=>({ok:true,scene:s.id,fingerprint:-356423167}),applySheet:async d=>({ok:true,sheets:[]})}},encounterBuilder],{get(id){return this.find(m=>m.id===id)}}),
+        time:{worldTime:12345},modules:Object.assign([{id:"lythara-survey-sheet",version:"0.2.2",active:true,api:{createSheet:async a=>{await new Promise(r=>setTimeout(r,300));return {name:a.name||"Sheet",scene:"s9"}},renderSheet:async(s,o)=>({map:{bytes:1000,fingerprint:1}}),syncExploration:async()=>({harvested:1,restored:[["Village sheet",5]]}),exploredArea:()=>66.29,exportSheet:s=>({ok:true,scene:s.id,fingerprint:-356423167}),applySheet:async d=>({ok:true,sheets:[]})}},encounterBuilder,mapGenerator],{get(id){return this.find(m=>m.id===id)}}),
         settings:{get:(ns,k)=>window.__stubSettings[k]},
         actors:coll(actors),scenes:Object.assign(coll(scenes),{get active(){return scenes.find(s=>s.active)}}),
         messages:coll(messages),combat:{started:true,round:2,turn:0,combatant:{name:"Test Hero"},turns:[{id:"c1",name:"Test Hero",initiative:18,defeated:false,hidden:false,actor:actors[0]},{id:"c2",name:"Goblin Warrior",initiative:12,defeated:false,hidden:false,actor:actors[1]}]},
@@ -124,6 +128,21 @@ export function startStub(port = 30999) {
     res.json({ content: [{ type: "text", text: '```json\n{ "requestId": "r1", "reason": "Bite the nearest.", "steps": [{ "do": "strike", "item": "jaws", "target": "E1" }] }\n```' }],
       usage: { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 0, output_tokens: 200 }, stop_reason: "end_turn" });
   });
+  /* a stand-in for Google's image API (0.6.0): records each call (whether a key came, never the key) and answers by its mode; a photograph to fetch */
+  const paint = { mode: "ok", calls: [] };
+  const PHOTO = Buffer.from("ffd8ffe0" + "00".repeat(300) + "ffd9", "hex"), PAINTED = Buffer.from("89504e47" + "11".repeat(400), "hex");
+  app.get("/worlds/pf2-test/angel-map-generator/:f", (req, res) => { res.type("image/jpeg").send(PHOTO); });
+  app.post("/stub/paint/mode", (req, res) => { paint.mode = String(req.query.m ?? "ok"); res.json({ ok: true }); });
+  app.get("/stub/paint/calls", (req, res) => res.json(paint.calls));
+  app.post("/stub/paint/v1beta/interactions", (req, res) => {
+    let body = null; try { body = JSON.parse(req.body); } catch {}
+    const img = body?.input?.find(x => x.type === "image");
+    paint.calls.push({ hasKey: /^AIza/.test(req.headers["x-goog-api-key"] ?? ""), revision: req.headers["api-revision"] ?? null, model: body?.model, text: body?.input?.[0]?.text, mime: img?.mime_type, photoSame: img?.data === PHOTO.toString("base64"), format: body?.response_format, mode: paint.mode });
+    if (paint.mode === "401") return res.status(400).json({ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT" } });
+    if (paint.mode === "500") return res.status(500).json({ error: { code: 500, message: "Internal error" } });
+    if (paint.mode === "noimage") return res.json({ id: "i1", steps: [{ type: "model_output", content: [{ type: "text", text: "I can't." }] }] });
+    res.json({ id: "i1", status: "completed", steps: [{ type: "thought", summary: [] }, { type: "model_output", content: [{ type: "image", mime_type: "image/png", data: PAINTED.toString("base64") }] }] });
+  });
   /* a stand-in for the Notion API (0.4.4): search and blocks, recording whether a key and the version came (never the key) */
   const notion = { calls: [] };
   app.get("/stub/notion/calls", (req, res) => res.json(notion.calls));
@@ -162,7 +181,7 @@ export function startStub(port = 30999) {
   app.get("/stub/world", (req, res) => res.json(world));
   app.use("/stub/gh", (req, res) => { const f = files.get(req.path); if (f === undefined) return res.status(404).send("not found"); res.send(f); });
   app.post("/stub/restart", (req, res) => { world.active = false; online.clear(); setTimeout(() => { world.active = true; }, 5000); res.json({ ok: true }); });
-  return new Promise(resolve => { const s = app.listen(port, "127.0.0.1", () => resolve({ port, files, adminPassword: ADMIN_PW, close: () => s.close() })); });
+  return new Promise(resolve => { const s = app.listen(port, "127.0.0.1", () => resolve({ port, files, adminPassword: ADMIN_PW, painted: PAINTED, close: () => s.close() })); });
 }
 
 if (process.argv[1]?.endsWith("stub-foundry.mjs")) startStub().then(s => console.log("stub foundry on", s.port));
