@@ -517,6 +517,12 @@ try {
     await ask(615, ", grant: { id: 'g2', extra: 5 }, look: 'Compare.'"); await waitFor(async () => (await answers()).length > 3, 60);
     a = await answers(); lc = (await pcalls()).slice(nCalls); await pmode("ok");
     check("painter: a failed look never fails the painting: the painting comes back with the look's failure in words, the look tried twice", a[3]?.res?.path === `${DIR}/sMap1-ground-paint-615.png` && /Google answered 500/.test(a[3].res.look?.failed ?? "") && lc.length === 3, JSON.stringify({ res: a[3]?.res, n: lc.length }));
+    /* 0.8.1: a repaint's src is the first painting; the look still compares with the photograph the module names in lookSrc */
+    nCalls = (await pcalls()).length;
+    await ask(616, `, grant: { id: 'g2', extra: 5 }, src: '${DIR}/sMap1-ground-paint-612.png', lookSrc: '${DIR}/sMap1-ground-model-x.jpg', look: 'Compare again.'`); await waitFor(async () => (await answers()).length > 4);
+    a = await answers(); lc = (await pcalls()).slice(nCalls);
+    check("painter: a repaint's look compares the photograph (lookSrc), not the first painting it edits", a[4]?.res?.path === `${DIR}/sMap1-ground-paint-616.png` && /washstand/.test(a[4].res.look?.text ?? "") && lc.length === 2 && !lc[0].photoSame && lc[1].photoSame && lc[1].images === 2,
+      JSON.stringify({ res: a[4]?.res, lc }).slice(0, 400));
     const st2 = await call("foundry_status", {});
     check("painter: foundry_status shows the look's model and looks this hour", st2.data?.paint?.lookModel === "gemini-3.8-flash" && st2.data.paint.looksLastHour >= 4, JSON.stringify(st2.data?.paint));
     check("painter: textOf and lookCost", textOf({ steps: [{ type: "thought", summary: [{ type: "text", text: "no" }] }, { type: "model_output", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }] }) === "a\nb"

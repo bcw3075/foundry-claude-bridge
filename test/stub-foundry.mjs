@@ -132,7 +132,7 @@ export function startStub(port = 30999) {
   /* a stand-in for Google's image API (0.6.0): records each call (whether a key came, never the key) and answers by its mode; a photograph to fetch */
   const paint = { mode: "ok", calls: [] };
   const PHOTO = Buffer.from("ffd8ffe0" + "00".repeat(300) + "ffd9", "hex"), PAINTED = Buffer.from("89504e47" + "11".repeat(400), "hex");
-  app.get("/worlds/pf2-test/angel-map-generator/:f", (req, res) => { res.type("image/jpeg").send(PHOTO); });
+  app.get("/worlds/pf2-test/angel-map-generator/:f", (req, res) => { res.type("image/jpeg").send(/-paint-/.test(req.params.f) ? Buffer.concat([PHOTO, Buffer.from("painted")]) : PHOTO); });
   app.post("/stub/paint/mode", (req, res) => { paint.mode = String(req.query.m ?? "ok"); res.json({ ok: true }); });
   app.get("/stub/paint/calls", (req, res) => res.json(paint.calls));
   app.post("/stub/paint/v1beta/interactions", (req, res) => {

@@ -124,7 +124,7 @@ export class Painter {
     const r = await this.foundry.eval(paintPendingIn, { skip: [...this.done] }); const ask = r?.ask;
     if (!r?.module || !ask?.sceneId || ask.seq == null) return;
     const k = `${ask.sceneId}|${ask.seq}`;
-    this.lastGrant = ask.grant ?? null;
+    if (ask.kind !== "look") this.lastGrant = ask.grant ?? null;   /* a look ask carries no grant */
     this.busy = true;
     try {
       /* an ask painted (or failed) whose answer didn't reach the module: answer it again, without painting again */
@@ -199,7 +199,16 @@ export class Painter {
     const seconds = (Date.now() - t0) / 1000;
     this.spent += cost;
     /* 0.8.0: the module may ask for a look at the new painting beside the photograph (its prompt in `look`); a failed look never fails the painting */
-    const look = typeof ask.look === "string" && ask.look ? await this.judge([photo, { mime: img.mime, data: Buffer.from(img.data, "base64") }], ask.look, key) : null;
+    let look = null;
+    if (typeof ask.look === "string" && ask.look) {
+      /* the look compares with the photograph: a repaint's `src` is the first painting, so the module names the photograph in `lookSrc` (0.8.1) */
+      try {
+        let render = photo;
+        if (ask.lookSrc && ask.lookSrc !== ask.src) { const r = await fetch(photoUrl(cfg.foundryUrl, { ...ask, src: ask.lookSrc }), { signal: AbortSignal.timeout(30000) }); if (!r.ok) throw new Error(`Foundry answered ${r.status} for the photograph`);
+          render = { mime: (r.headers.get("content-type") || "image/jpeg").split(";")[0], data: Buffer.from(await r.arrayBuffer()) }; }
+        look = await this.judge([render, { mime: img.mime, data: Buffer.from(img.data, "base64") }], ask.look, key);
+      } catch (e) { look = { failed: scrubKey(`The look couldn't be made: ${e.message}`, key), model: cfg.lookModel }; }   /* never left unanswered: that would paint again */
+    }
     const res = await this.answer(ask, { path: target.rel, model, cost, seconds, ...(look ? { look } : {}) });
     this.last = { at: new Date().toISOString(), ok: !res?.error, scene: ask.sceneId, seconds: +seconds.toFixed(1) };
     this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size }, ok: !res?.error, ms: Date.now() - t0, seconds, cost, tries, bytes: fs.statSync(target.file).size, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
@@ -213,7 +222,7 @@ export class Painter {
     const cfg = this.cfg, model = cfg.lookModel, t0 = Date.now(), hour = t0 - 3600e3;
     this.looks = this.looks.filter(t => t > hour);
     if (this.looks.length >= (+cfg.lookMaxPerHour || 0)) return { failed: `The bridge's limit of ${cfg.lookMaxPerHour} looks an hour is reached.`, model };
-    const body = { model, input: [{ type: "text", text: String(prompt).slice(0, 12000) }, ...images.map(i => ({ type: "image", mime_type: i.mime, data: i.data.toString("base64") }))],
+    const body = { model, input: [{ type: "text", text: String(prompt).slice(0, 20000) }, ...images.map(i => ({ type: "image", mime_type: i.mime, data: i.data.toString("base64") }))],
       ...(cfg.lookThinking ? { generation_config: { thinking_level: cfg.lookThinking } } : {}) };
     let last = "";
     for (let tries = 1; tries <= 2; tries++) {
