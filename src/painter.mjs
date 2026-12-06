@@ -16,7 +16,13 @@ const MODULE = "angel-map-generator";
 function paintPendingIn({ skip }) {
   const m = game.modules.get("angel-map-generator");
   if (!m?.active || typeof m.api?.paint?.pending !== "function") return { module: false };
-  return { module: true, ask: m.api.paint.pending(skip) };
+  return { module: true, ask: m.api.paint.pending(skip, { kinds: ["paint", "look"] }) };
+}
+/* 0.8.0: the look's answer (a painting judged against the photograph by a vision model) goes to the module's lookAnswer */
+async function lookAnswerIn({ sceneId, seq, result }) {
+  const p = game.modules.get("angel-map-generator")?.api?.paint;
+  if (typeof p?.lookAnswer !== "function") throw new Error("Angel's Map Generator can't take a look.");
+  return p.lookAnswer(sceneId, seq, result);
 }
 async function paintAnswerIn({ sceneId, seq, result }) {
   const p = game.modules.get("angel-map-generator")?.api?.paint;
@@ -42,6 +48,19 @@ export function imageOf(json) {
   for (const o of json?.outputs ?? []) if (o?.type === "image") take(o.data, o.mime_type);
   for (const cand of json?.candidates ?? []) for (const part of cand?.content?.parts ?? []) { const d = part.inlineData ?? part.inline_data; if (d) take(d.data, d.mimeType ?? d.mime_type); }
   return found;
+}
+/** The text of an answer from a text model (Interactions API: the model_output steps' text blocks; or the older shape), or "". */
+export function textOf(json) {
+  const out = [];
+  for (const step of json?.steps ?? []) if (step?.type === "model_output") for (const c of step.content ?? []) if (c?.type === "text" && typeof c.text === "string") out.push(c.text);
+  if (!out.length && typeof json?.output_text === "string") out.push(json.output_text);
+  for (const cand of json?.candidates ?? []) for (const part of cand?.content?.parts ?? []) if (typeof part?.text === "string" && !part.thought) out.push(part.text);
+  return out.join("\n").trim();
+}
+/** The dollars a look cost, from lookPrices (per model: dollars per million tokens in and out, thinking counted as out) and the answer's usage. */
+export function lookCost(prices, model, usage) {
+  const p = prices?.[model] ?? {}, u = usage ?? {};
+  return +(((+u.total_input_tokens || 0) * (+p.in || 0) + ((+u.total_output_tokens || 0) + (+u.total_thought_tokens || 0)) * (+p.out || 0)) / 1e6).toFixed(5);
 }
 /** Google's error words, without anything that looks like a key. */
 export function errorWords(status, json, text) {
@@ -77,7 +96,7 @@ export function photoUrl(foundryUrl, ask) {
 export class Painter {
   constructor(cfg, foundry, log, audit) {
     this.cfg = cfg; this.foundry = foundry; this.log = log; this.audit = audit;
-    this.done = new Set(); this.owed = new Map(); this.grants = new Map(); this.lastGrant = null; this.spent = 0; this.busy = false; this.timer = null; this.last = null;
+    this.done = new Set(); this.owed = new Map(); this.looks = []; this.grants = new Map(); this.lastGrant = null; this.spent = 0; this.busy = false; this.timer = null; this.last = null;
     /* every request's time and cost, kept in dataDir so a restart doesn't reset the caps */
     this.ledgerFile = path.join(cfg.dataDir, "paint-ledger.json");
     try { this.ledger = JSON.parse(fs.readFileSync(this.ledgerFile, "utf8")).filter(x => Number.isFinite(x?.t)); } catch { this.ledger = []; }
@@ -96,7 +115,7 @@ export class Painter {
   limit(grant, peek = false) { return (+this.cfg.paintMaxPerHour || 0) + grantExtra(grant, this.grants, this.cfg.paintMaxGrant, Date.now(), { peek }); }
   get hasKey() { return !!readKey(this.cfg.paintKeyFile); }
   status() { const hour = Date.now() - 3600e3, day = Date.now() - 86400e3;
-    return { key: this.hasKey, model: this.cfg.paintModel, paintsLastHour: this.ledger.filter(x => x.t > hour).length, limitThisHour: this.limit(this.lastGrant, true), spentToday: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4), spent: +this.spent.toFixed(4), last: this.last }; }
+    return { key: this.hasKey, model: this.cfg.paintModel, paintsLastHour: this.ledger.filter(x => x.t > hour).length, limitThisHour: this.limit(this.lastGrant, true), spentToday: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4), spent: +this.spent.toFixed(4), last: this.last, lookModel: this.cfg.lookModel, looksLastHour: this.looks.filter(t => t > hour).length }; }
   start() { if (this.timer) return; this.timer = setInterval(() => { this.tick().catch(e => this.log("paint", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.paintPollS) || 5) * 1000); }
   stop() { clearInterval(this.timer); this.timer = null; }
 
@@ -111,14 +130,14 @@ export class Painter {
       /* an ask painted (or failed) whose answer didn't reach the module: answer it again, without painting again */
       const owed = this.owed.get(k);
       if (owed) { await this.answer(ask, owed); return; }
-      await this.paint(ask);
+      if (ask.kind === "look") await this.lookOnly(ask); else await this.paint(ask);
     } finally { this.busy = false; }
   }
 
   /* hands a result to the module; a result that didn't land is kept to hand in again at the next look */
   async answer(ask, result) {
     const k = `${ask.sceneId}|${ask.seq}`;
-    try { const res = await this.foundry.eval(paintAnswerIn, { sceneId: ask.sceneId, seq: ask.seq, result }); this.owed.delete(k); this.done.add(k); return res; }
+    try { const res = await this.foundry.eval(ask.kind === "look" ? lookAnswerIn : paintAnswerIn, { sceneId: ask.sceneId, seq: ask.seq, result }); this.owed.delete(k); this.done.add(k); return res; }
     catch (e) { this.log("paint", `answer failed, will hand it in again: ${e.message}`); this.owed.set(k, result); return { error: e.message }; }
   }
 
@@ -179,9 +198,55 @@ export class Painter {
     catch (e) { return fail(`The painting was saved as ${target.rel} but Foundry doesn't serve it (${e.message}); check foundryDataPath.`); }
     const seconds = (Date.now() - t0) / 1000;
     this.spent += cost;
-    const res = await this.answer(ask, { path: target.rel, model, cost, seconds });
+    /* 0.8.0: the module may ask for a look at the new painting beside the photograph (its prompt in `look`); a failed look never fails the painting */
+    const look = typeof ask.look === "string" && ask.look ? await this.judge([photo, { mime: img.mime, data: Buffer.from(img.data, "base64") }], ask.look, key) : null;
+    const res = await this.answer(ask, { path: target.rel, model, cost, seconds, ...(look ? { look } : {}) });
     this.last = { at: new Date().toISOString(), ok: !res?.error, scene: ask.sceneId, seconds: +seconds.toFixed(1) };
     this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size }, ok: !res?.error, ms: Date.now() - t0, seconds, cost, tries, bytes: fs.statSync(target.file).size, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
     this.log("paint", `${ask.sceneId}: painted in ${seconds.toFixed(1)} s, ${model} ${size}, about $${cost.toFixed(3)} (${target.rel})`);
+  }
+
+  /* ---------- the look (0.8.0): a vision model compares a painting with its photograph and says, in the module's words, what was added ----------
+     `images`: [{ mime, data: Buffer }] in order (the photograph, then the painting). Answers `{ text, model, cost, seconds }` or `{ failed }`.
+     lookMaxPerHour guards against a loop (looks are counted apart from paintings: a look costs about a cent, a painting three). */
+  async judge(images, prompt, key) {
+    const cfg = this.cfg, model = cfg.lookModel, t0 = Date.now(), hour = t0 - 3600e3;
+    this.looks = this.looks.filter(t => t > hour);
+    if (this.looks.length >= (+cfg.lookMaxPerHour || 0)) return { failed: `The bridge's limit of ${cfg.lookMaxPerHour} looks an hour is reached.`, model };
+    const body = { model, input: [{ type: "text", text: String(prompt).slice(0, 12000) }, ...images.map(i => ({ type: "image", mime_type: i.mime, data: i.data.toString("base64") }))],
+      ...(cfg.lookThinking ? { generation_config: { thinking_level: cfg.lookThinking } } : {}) };
+    let last = "";
+    for (let tries = 1; tries <= 2; tries++) {
+      this.looks.push(Date.now());
+      try {
+        const r = await fetch(cfg.paintUrl, { method: "POST", redirect: "error", signal: AbortSignal.timeout(cfg.lookTimeoutS * 1000),
+          headers: { "content-type": "application/json", "x-goog-api-key": key, "api-revision": cfg.paintApiRevision }, body: JSON.stringify(body) });
+        const text = await r.text(); let j = null; try { j = JSON.parse(text); } catch {}
+        if (r.ok) {
+          const words = textOf(j), cost = lookCost(cfg.lookPrices, model, j?.usage); this.spent += cost;
+          this.audit({ tool: "painter-look", args: { model }, ok: !!words, ms: Date.now() - t0, cost, tokens: j?.usage?.total_tokens ?? null });
+          return words ? { text: words.slice(0, 20000), model, cost, seconds: (Date.now() - t0) / 1000 } : { failed: "The vision model sent no words back.", model, cost };
+        }
+        last = scrubKey(errorWords(r.status, j, text), key);
+        if (!(r.status === 429 || r.status >= 500)) break;
+      } catch (e) { last = e.name === "TimeoutError" ? `The vision model gave no answer in ${cfg.lookTimeoutS} s.` : `The vision model couldn't be reached (${e.message}).`; if (e.name === "TimeoutError") break; }
+      if (tries < 2) await new Promise(r => setTimeout(r, cfg.paintRetryMs));
+    }
+    this.audit({ tool: "painter-look", args: { model }, ok: false, error: last, ms: Date.now() - t0 });
+    return { failed: last, model };
+  }
+
+  /* a look alone at a painting already made (the module's ask of kind "look": `src` the photograph, `painted` the painting, `prompt`) */
+  async lookOnly(ask) {
+    const cfg = this.cfg, fetchImg = async u => { const r = await fetch(u, { signal: AbortSignal.timeout(30000) }); if (!r.ok) throw new Error(`Foundry answered ${r.status}`);
+      const data = Buffer.from(await r.arrayBuffer()); if (data.length > 20e6) throw new Error("a picture is over 20 MB"); return { mime: (r.headers.get("content-type") || "image/jpeg").split(";")[0], data }; };
+    let imgs;
+    try { imgs = [await fetchImg(photoUrl(cfg.foundryUrl, ask)), await fetchImg(photoUrl(cfg.foundryUrl, { ...ask, src: ask.painted }))]; }
+    catch (e) { return this.answer(ask, { failed: `Couldn't read the pictures: ${e.message}` }); }
+    const key = readKey(cfg.paintKeyFile);
+    if (!key) return this.answer(ask, { failed: `The bridge has no Google key yet (${cfg.paintKeyFile} on the server, one line).` });
+    const look = await this.judge(imgs, String(ask.prompt ?? ""), key);
+    this.log("paint", `${ask.sceneId}: looked at ${String(ask.painted).split("/").pop()} (${look.failed ? "failed: " + look.failed : `${look.seconds.toFixed(1)} s, about $${look.cost.toFixed(4)}`})`);
+    return this.answer(ask, look);
   }
 }

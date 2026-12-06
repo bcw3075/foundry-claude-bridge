@@ -70,8 +70,9 @@ export function startStub(port = 30999) {
         answer:async(sid,seq,a,meta)=>{window.__stubAsk.answers.push({sid,seq,a,meta});return meta?.failed?{state:"refused",error:meta.failed}:{state:"answered"}}};
       /* Angel's Map Generator (bridge 0.6.0): set __stubPaint.ask to a pending ask; answer records what the painter hands back */
       window.__stubPaint={ask:null,answers:[],throws:0};
-      const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:skip=>{const r=window.__stubPaint;r.skips=skip;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(r.ask.sceneId+"|"+r.ask.seq)?r.ask:null},
-        answer:async(sid,seq,res)=>{const r=window.__stubPaint;if(r.throws>0){r.throws--;throw new Error("stub: the page went away")}r.answers.push({sid,seq,res});return res?.failed?{state:"failed"}:{state:"painted"}}}}};
+      const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:(skip,opts)=>{const r=window.__stubPaint;r.skips=skip;r.kinds=opts?.kinds??null;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(r.ask.sceneId+"|"+r.ask.seq)?r.ask:null},
+        answer:async(sid,seq,res)=>{const r=window.__stubPaint;if(r.throws>0){r.throws--;throw new Error("stub: the page went away")}r.answers.push({sid,seq,res});return res?.failed?{state:"failed"}:{state:"painted"}},
+        lookAnswer:async(sid,seq,res)=>{const r=window.__stubPaint;r.answers.push({sid,seq,res,kind:"look"});return {state:res?.failed?"failed":"looked"}}}}};
       const encounterBuilder={id:"lythara-encounter-builder",version:"0.3.3",active:true,api:{room,ask,fight:{current:c=>window.__stubFight,waitForEvent:brainWait,submitPlan:brainCall("submit"),checkPlan:brainCall("check"),reportFailure:brainCall("giveUp"),
         handOff:async(c,id,reason,meta)=>{window.__stubApi.handoffs.push({combat:c.id,id,reason,meta});return {state:"requested",handedOff:true}},
         route:{wanted:()=>({ok:true,want:window.__stubApi.want,wake:window.__stubApi.wake,launch:window.__stubApi.launch}),note:async n=>{window.__stubApi.notes.push(n);return n},
@@ -137,7 +138,14 @@ export function startStub(port = 30999) {
   app.post("/stub/paint/v1beta/interactions", (req, res) => {
     let body = null; try { body = JSON.parse(req.body); } catch {}
     const img = body?.input?.find(x => x.type === "image");
-    paint.calls.push({ hasKey: /^AIza/.test(req.headers["x-goog-api-key"] ?? ""), revision: req.headers["api-revision"] ?? null, model: body?.model, text: body?.input?.[0]?.text, mime: img?.mime_type, photoSame: img?.data === PHOTO.toString("base64"), format: body?.response_format, mode: paint.mode });
+    paint.calls.push({ hasKey: /^AIza/.test(req.headers["x-goog-api-key"] ?? ""), revision: req.headers["api-revision"] ?? null, model: body?.model, text: body?.input?.[0]?.text, mime: img?.mime_type, photoSame: img?.data === PHOTO.toString("base64"), format: body?.response_format, mode: paint.mode,
+      images: (body?.input ?? []).filter(x => x.type === "image").length, thinking: body?.generation_config?.thinking_level ?? null });
+    /* a look (0.8.0): no response_format, two pictures; answers words and usage */
+    if (!body?.response_format) {
+      if (paint.mode === "look500") return res.status(500).json({ error: { code: 500, message: "Internal error" } });
+      return res.json({ id: "l1", status: "completed", steps: [{ type: "thought", summary: [] }, { type: "model_output", content: [{ type: "text", text: '{"added": [{"what": "a washstand", "x": 20, "y": 60, "w": 5, "h": 4, "furniture": true}], "missing": []}' }] }],
+        usage: { total_input_tokens: 4000, total_output_tokens: 200, total_thought_tokens: 800, total_tokens: 5000 } });
+    }
     if (paint.mode === "401") return res.status(400).json({ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT" } });
     if (paint.mode === "500") return res.status(500).json({ error: { code: 500, message: "Internal error" } });
     if (paint.mode === "noimage") return res.json({ id: "i1", steps: [{ type: "model_output", content: [{ type: "text", text: "I can't." }] }] });

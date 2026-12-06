@@ -118,6 +118,14 @@ const DEFAULTS = {
   paintMaxPerHour: 30,
   paintMaxGrant: 300,
   /* how often it looks for an ask (a read that writes nothing), how long one request may take, and the wait before a retry (then twice as long) */
+  /* ---- the look (0.8.0): a vision model compares each painting with its photograph for the module's check (pieces the painter added or
+     moved). Same key and address as the painter; dollars per million tokens in and out (thinking counted as out), from Google's pricing
+     page (read 2026-12-06); at most lookMaxPerHour looks an hour. ---- */
+  lookModel: "gemini-3.8-flash",
+  lookPrices: { "gemini-3.8-flash": { in: 0.75, out: 3.75 }, "gemini-3.6-flash": { in: 0.75, out: 3.75 }, "gemini-3.5-flash-lite": { in: 0.3, out: 2.5 }, "gemini-4-argon": { in: 2, out: 10 } },
+  lookThinking: "medium",
+  lookMaxPerHour: 60,
+  lookTimeoutS: 120,
   paintPollS: 5,
   paintTimeoutS: 150,
   paintRetryMs: 5000

@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase } from "../src/auth.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf } from "../src/worker.mjs";
-import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra } from "../src/painter.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost } from "../src/painter.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
@@ -493,6 +493,35 @@ try {
       && scrubKey("bad header value: secret-key-123 here", "secret-key-123") === "bad header value: [key] here"
       && (() => { const f = path.join(ROOT, "test", ".secrets", "two-lines.txt"); fs.writeFileSync(f, "AIzaFirstLine1234567890\r\nsecond"); return readKey("test/.secrets/two-lines.txt") === null; })()
       && photoUrl("http://f/", { dir: "worlds/w/angel-map-generator", src: "worlds/w/angel-map-generator/a b.jpg?v=1" }) === "http://f/worlds/w/angel-map-generator/a%20b.jpg");
+    /* 0.8.0: the look, a vision model's comparison of the painting with its photograph, after a painting and on its own */
+    check("painter: the module is asked for paint and look asks", JSON.stringify((await call("run_script", { code: "return window.__stubPaint.kinds" })).data) === '["paint","look"]');
+    await call("run_script", { code: "window.__stubPaint.answers = []; return 1" }); let nCalls = (await pcalls()).length;
+    await ask(612, ", grant: { id: 'g2', extra: 5 }, look: 'Compare the two pictures.'"); await waitFor(async () => (await answers()).length > 0);
+    a = await answers(); let lc = (await pcalls()).slice(nCalls);
+    check("painter: an ask with a look is painted, then the photograph and the painting go to the vision model with the look's words, and the look comes back with the painting",
+      a[0]?.res?.path === `${DIR}/sMap1-ground-paint-612.png` && /washstand/.test(a[0]?.res?.look?.text ?? "") && a[0].res.look.model === "gemini-3.8-flash" && Math.abs(a[0].res.look.cost - (4000 * 0.75 + 1000 * 3.75) / 1e6) < 1e-9
+      && lc.length === 2 && lc[1].model === "gemini-3.8-flash" && lc[1].images === 2 && lc[1].photoSame && lc[1].text === "Compare the two pictures." && lc[1].thinking === "medium" && !lc[1].format && lc[1].hasKey,
+      JSON.stringify({ res: a[0]?.res, lc }).slice(0, 500));
+    nCalls = (await pcalls()).length;
+    await call("run_script", { code: `window.__stubPaint.ask = { kind: 'look', sceneId: 'sMap1', seq: 613, floor: 'ground', src: '${DIR}/sMap1-ground-model-x.jpg', painted: '${DIR}/sMap1-ground-paint-612.png', prompt: 'Look again.', world: 'pf2-test', dir: '${DIR}' }; return 1` });
+    await waitFor(async () => (await answers()).length > 1);
+    a = await answers(); lc = (await pcalls()).slice(nCalls);
+    check("painter: a look on its own fetches both pictures from Foundry, asks the vision model once and hands the words to the module's lookAnswer",
+      a[1]?.kind === "look" && a[1].seq === 613 && /washstand/.test(a[1].res?.text ?? "") && a[1].res.cost > 0 && lc.length === 1 && lc[0].images === 2 && lc[0].text === "Look again.", JSON.stringify({ a: a[1], lc }).slice(0, 400));
+    nCalls = (await pcalls()).length;
+    await call("run_script", { code: `window.__stubPaint.ask = { kind: 'look', sceneId: 'sMap1', seq: 614, floor: 'ground', src: '${DIR}/sMap1-ground-model-x.jpg', painted: 'worlds/pf2-test/other/x.png', prompt: 'Look.', world: 'pf2-test', dir: '${DIR}' }; return 1` });
+    await waitFor(async () => (await answers()).length > 2);
+    a = await answers();
+    check("painter: a look at a picture outside the module's folder is refused without calling Google", a[2]?.kind === "look" && /module's folder/.test(a[2].res?.failed ?? "") && (await pcalls()).length === nCalls, JSON.stringify(a[2]));
+    await pmode("look500"); nCalls = (await pcalls()).length;
+    await ask(615, ", grant: { id: 'g2', extra: 5 }, look: 'Compare.'"); await waitFor(async () => (await answers()).length > 3, 60);
+    a = await answers(); lc = (await pcalls()).slice(nCalls); await pmode("ok");
+    check("painter: a failed look never fails the painting: the painting comes back with the look's failure in words, the look tried twice", a[3]?.res?.path === `${DIR}/sMap1-ground-paint-615.png` && /Google answered 500/.test(a[3].res.look?.failed ?? "") && lc.length === 3, JSON.stringify({ res: a[3]?.res, n: lc.length }));
+    const st2 = await call("foundry_status", {});
+    check("painter: foundry_status shows the look's model and looks this hour", st2.data?.paint?.lookModel === "gemini-3.8-flash" && st2.data.paint.looksLastHour >= 4, JSON.stringify(st2.data?.paint));
+    check("painter: textOf and lookCost", textOf({ steps: [{ type: "thought", summary: [{ type: "text", text: "no" }] }, { type: "model_output", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }] }) === "a\nb"
+      && textOf({ candidates: [{ content: { parts: [{ text: "t", thought: true }, { text: "u" }] } }] }) === "u" && textOf({}) === ""
+      && lookCost({ m: { in: 1, out: 2 } }, "m", { total_input_tokens: 1e6, total_output_tokens: 5e5, total_thought_tokens: 5e5 }) === 3 && lookCost({}, "x", null) === 0);
     await call("run_script", { code: "window.__stubPaint.ask = null; return 1" });
   }
 
@@ -591,7 +620,7 @@ try {
     check("the launcher counts unconfirmed starts and rolls a broken update back on the fourth", outs.slice(0, 3).every(o => o.status !== 0) && outs[3].status === 0 && /old server ran/.test(outs[3].stdout) && rec.rolledBack && rec.starts === 4 && !fs.existsSync(path.join(L, "src", "added.mjs")), outs.map(o => o.status).join(",") + " " + outs[3].stdout.slice(-200));
     fs.rmSync(L, { recursive: true, force: true }); }
   r = await call("foundry_status", {});
-  check("foundry_status shows the bridge's version and the last update", r.ok && r.data.bridge?.version === "0.7.0" && r.data.bridge?.lastUpdate?.to === "0.7.1", r.text.slice(0, 300));
+  check("foundry_status shows the bridge's version and the last update", r.ok && r.data.bridge?.version === JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version && r.data.bridge?.lastUpdate?.to === "0.7.1", r.text.slice(0, 300));
 
   /* a switch answers "in progress" after worldSwitchAnswerS (2 s here) and goes on; world_switch with no world follows it */
   let sawProgress = false;
