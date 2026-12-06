@@ -1,10 +1,11 @@
-/* The painter (0.6.0): paints floors for Angel's Map Generator with the owner's own Google image key, so the key never reaches a browser.
+/* The painter (0.6.0; 0.6.1: no daily dollar cap, the GM's hourly grant): paints floors for Angel's Map Generator with the owner's own Google image key, so the key never reaches a browser.
    The module photographs a floor of its 3D model on a GM's page and puts an ask on the scene's flag; every paintPollS seconds the painter reads the
    oldest ask on the bridge's own page (a read that writes nothing), fetches the photograph from Foundry on this machine, sends it with the module's
    prompt to Google's image model, writes the picture into the module's folder of that world on this machine's disk (the bridge's page can't upload),
    and hands the path back through the module's answer, which makes it the floor's picture.
    The key is read from paintKeyFile at the moment of each call: never logged, audited, returned, sent to Foundry or anywhere but Google. With no key
-   file every ask is answered "no key" in words. A refused key or a billing problem is answered with Google's words; paintMaxPerHour caps the spend. */
+   file every ask is answered "no key" in words. A refused key or a billing problem is answered with Google's words. paintMaxPerHour guards against
+   a loop; a GM's grant from the module (the ask's `grant`, `{ id, extra }`) adds up to paintMaxGrant for one hour from when the painter first sees it. */
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "./config.mjs";
@@ -47,6 +48,15 @@ export function errorWords(status, json, text) {
   const msg = json?.error?.message ?? json?.message ?? String(text ?? "").slice(0, 300);
   return `Google answered ${status}: ${String(msg).replace(/AIza[0-9A-Za-z_-]{20,}/g, "[key]").slice(0, 300)}`;
 }
+/** How many more paintings a GM's grant allows now: its `extra` (at most `max`) for an hour from when this painter first saw its id
+    (`seen`: id -> time, kept by the caller). 0 for no grant, a malformed one, or one past its hour. */
+export function grantExtra(grant, seen, max, now = Date.now(), { peek = false } = {}) {
+  if (!grant || typeof grant.id !== "string" || !/^[\w.-]{1,40}$/.test(grant.id)) return 0;
+  const extra = Math.floor(+grant.extra); if (!(extra > 0)) return 0;
+  for (const [id, t] of seen) if (now - t > 2 * 3600e3) seen.delete(id);   /* old grants are forgotten; one past its hour is never live again anyway */
+  if (!seen.has(grant.id)) { if (peek) return Math.min(extra, Math.max(0, +max || 0)); seen.set(grant.id, now); }
+  return now - seen.get(grant.id) < 3600e3 ? Math.min(extra, Math.max(0, +max || 0)) : 0;
+}
 /** The dollars a picture cost, from paintPrices (per model and size). */
 export function paintCost(prices, model, size) { const p = prices?.[model]; return typeof p === "number" ? p : +(p?.[size] ?? p?.["1K"] ?? 0); }
 /** Where a painting goes: a file name the bridge makes, inside the ask's folder, which must be the module's folder of a world. Throws if not. */
@@ -67,7 +77,7 @@ export function photoUrl(foundryUrl, ask) {
 export class Painter {
   constructor(cfg, foundry, log, audit) {
     this.cfg = cfg; this.foundry = foundry; this.log = log; this.audit = audit;
-    this.done = new Set(); this.owed = new Map(); this.spent = 0; this.busy = false; this.timer = null; this.last = null;
+    this.done = new Set(); this.owed = new Map(); this.grants = new Map(); this.lastGrant = null; this.spent = 0; this.busy = false; this.timer = null; this.last = null;
     /* every request's time and cost, kept in dataDir so a restart doesn't reset the caps */
     this.ledgerFile = path.join(cfg.dataDir, "paint-ledger.json");
     try { this.ledger = JSON.parse(fs.readFileSync(this.ledgerFile, "utf8")).filter(x => Number.isFinite(x?.t)); } catch { this.ledger = []; }
@@ -77,16 +87,16 @@ export class Painter {
     try { fs.writeFileSync(this.ledgerFile, JSON.stringify(this.ledger)); } catch (e) { this.log("paint", `ledger not saved: ${e.message}`); }
   }
   /* why no request may be sent now, or null */
-  capped(cost) {
-    const hour = Date.now() - 3600e3, day = Date.now() - 86400e3, cfg = this.cfg;
-    if (this.ledger.filter(x => x.t > hour).length >= cfg.paintMaxPerHour) return `The bridge's limit of ${cfg.paintMaxPerHour} paintings an hour is reached; try again later.`;
-    const spentDay = this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0);
-    if (spentDay + cost > cfg.paintMaxDollarsPerDay + 1e-9) return `The bridge's limit of $${cfg.paintMaxDollarsPerDay} of paintings a day is reached; try again tomorrow.`;
+  capped(grant) {
+    const hour = Date.now() - 3600e3, limit = this.limit(grant);
+    if (this.ledger.filter(x => x.t > hour).length >= limit) return `The bridge's limit of ${limit} paintings an hour is reached (a guard against a painting loop).`;
     return null;
   }
+  /* this hour's limit: the loop guard plus a GM's live grant */
+  limit(grant, peek = false) { return (+this.cfg.paintMaxPerHour || 0) + grantExtra(grant, this.grants, this.cfg.paintMaxGrant, Date.now(), { peek }); }
   get hasKey() { return !!readKey(this.cfg.paintKeyFile); }
   status() { const hour = Date.now() - 3600e3, day = Date.now() - 86400e3;
-    return { key: this.hasKey, model: this.cfg.paintModel, paintsLastHour: this.ledger.filter(x => x.t > hour).length, spentToday: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4), spent: +this.spent.toFixed(4), last: this.last }; }
+    return { key: this.hasKey, model: this.cfg.paintModel, paintsLastHour: this.ledger.filter(x => x.t > hour).length, limitThisHour: this.limit(this.lastGrant, true), spentToday: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4), spent: +this.spent.toFixed(4), last: this.last }; }
   start() { if (this.timer) return; this.timer = setInterval(() => { this.tick().catch(e => this.log("paint", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.paintPollS) || 5) * 1000); }
   stop() { clearInterval(this.timer); this.timer = null; }
 
@@ -95,6 +105,7 @@ export class Painter {
     const r = await this.foundry.eval(paintPendingIn, { skip: [...this.done] }); const ask = r?.ask;
     if (!r?.module || !ask?.sceneId || ask.seq == null) return;
     const k = `${ask.sceneId}|${ask.seq}`;
+    this.lastGrant = ask.grant ?? null;
     this.busy = true;
     try {
       /* an ask painted (or failed) whose answer didn't reach the module: answer it again, without painting again */
@@ -114,10 +125,10 @@ export class Painter {
   async paint(ask) {
     const t0 = Date.now(), cfg = this.cfg, model = cfg.paintModel, size = ask.size === "2K" ? "2K" : "1K";   /* the module offers 1K and 2K only */
     let key = null;
-    const fail = async words => {
+    const fail = async (words, extra = {}) => {
       const why = scrubKey(words, key);
       this.last = { at: new Date().toISOString(), ok: false, why };
-      const res = await this.answer(ask, { failed: why, model, seconds: (Date.now() - t0) / 1000 });
+      const res = await this.answer(ask, { failed: why, model, seconds: (Date.now() - t0) / 1000, ...extra });
       this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size }, ok: false, error: why, ms: Date.now() - t0, state: res?.state ?? null });
       this.log("paint", `${ask.sceneId}: not painted (${why})`);
     };
@@ -141,7 +152,7 @@ export class Painter {
       response_format: { type: "image", ...(ask.aspect ? { aspect_ratio: String(ask.aspect) } : {}), image_size: size } };
     let json = null, tries = 0, last = "";
     for (;;) {
-      const capped = this.capped(cost); if (capped) return fail(tries ? `${last} Then: ${capped}` : capped);
+      const capped = this.capped(ask.grant); if (capped) return fail(tries ? `${last} Then: ${capped}` : capped, { limit: "hour" });
       tries++; this.record(cost);
       try {
         const r = await fetch(cfg.paintUrl, { method: "POST", redirect: "error", signal: AbortSignal.timeout(cfg.paintTimeoutS * 1000),

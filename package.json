@@ -1,6 +1,6 @@
 {
   "name": "foundry-claude-bridge",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "A small MCP server that lets Claude act inside a Foundry VTT world through a headless GM client on the same machine.",
   "type": "module",
   "private": true,
@@ -17,6 +17,6 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "express": "^5.3.0",
     "playwright": "1.63.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   }
 }

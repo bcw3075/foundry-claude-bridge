@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase } from "../src/auth.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf } from "../src/worker.mjs";
-import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey } from "../src/painter.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra } from "../src/painter.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
@@ -462,9 +462,20 @@ try {
     await ask(607); await waitFor(async () => (await answers()).length > 4);
     await ask(608); await waitFor(async () => (await answers()).length > 5);
     a = await answers();
-    check("painter: past paintMaxPerHour requests it refuses, in words", a[4]?.res?.path && /limit of 8 paintings an hour/.test(a[5]?.res?.failed ?? ""), a[5]?.res?.failed);
+    check("painter: past paintMaxPerHour requests it refuses, in words, and marks it as the hourly limit", a[4]?.res?.path && /limit of 8 paintings an hour/.test(a[5]?.res?.failed ?? "") && a[5]?.res?.limit === "hour", JSON.stringify(a[5]?.res));
+    /* 0.6.1: a GM's grant from the module raises the hour's limit, for an hour from when the painter first sees it, never past paintMaxGrant */
+    await ask(610, ", grant: { id: 'g1', extra: 1 }"); await waitFor(async () => (await answers()).length > 6);
+    await ask(611, ", grant: { id: 'g1', extra: 1 }"); await waitFor(async () => (await answers()).length > 7);
+    a = await answers();
+    check("painter: a GM's grant lets that many more through, then the limit holds again", a[6]?.res?.path === `${DIR}/sMap1-ground-paint-610.png` && /limit of 9 paintings an hour/.test(a[7]?.res?.failed ?? "") && a[7]?.res?.limit === "hour", JSON.stringify(a.slice(6)).slice(0, 300));
+    const seen = new Map(), t0 = 1e12;
+    check("painter: grantExtra counts an hour from first sight, caps the grant and ignores a malformed one",
+      grantExtra({ id: "a", extra: 30 }, seen, 300, t0) === 30 && grantExtra({ id: "a", extra: 30 }, seen, 300, t0 + 3599e3) === 30 && grantExtra({ id: "a", extra: 30 }, seen, 300, t0 + 3601e3) === 0
+      && grantExtra({ id: "b", extra: 9999 }, seen, 300, t0) === 300 && grantExtra({ id: "c", extra: -5 }, seen, 300, t0) === 0 && grantExtra({ id: "../x y", extra: 5 }, seen, 300, t0) === 0
+      && grantExtra(null, seen, 300, t0) === 0 && grantExtra({ id: 7, extra: 5 }, seen, 300, t0) === 0
+      && grantExtra({ id: "p", extra: 5 }, seen, 300, t0, { peek: true }) === 5 && !seen.has("p") && grantExtra({ id: "q", extra: 5 }, seen, 300, t0 + 3 * 3600e3) === 5 && !seen.has("a"));
     const st = await call("foundry_status", {});
-    check("painter: foundry_status shows the painter (key there, model, paintings this hour, spent) and never the key", st.data?.paint?.key === true && st.data.paint.model === "gemini-nano-banana-2.1" && st.data.paint.paintsLastHour >= 8 && st.data.paint.spentToday > 0 && st.data.paint.spent > 0 && !st.text.includes(GKEY), JSON.stringify(st.data?.paint));
+    check("painter: foundry_status shows the painter (key there, model, paintings this hour, spent) and never the key", st.data?.paint?.key === true && st.data.paint.model === "gemini-nano-banana-2.1" && st.data.paint.paintsLastHour >= 9 && st.data.paint.limitThisHour === 9 && st.data.paint.spentToday > 0 && st.data.paint.spent > 0 && !st.text.includes(GKEY), JSON.stringify(st.data?.paint));
     const h = await (await fetch(PUB + "/health")).json();
     check("painter: /health says whether it can paint", h.paint === "ready", JSON.stringify(h));
     check("painter: the helpers", imageOf({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "x".repeat(200) } }] } }] })?.mime === "image/png" && imageOf({ steps: [{ type: "thought", summary: [{ type: "image", data: "y".repeat(200) }] }] }) === null
