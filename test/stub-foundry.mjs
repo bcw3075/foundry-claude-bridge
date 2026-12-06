@@ -9,7 +9,7 @@ export function startStub(port = 30999) {
   app.use(express.urlencoded({ extended: false }));
   app.use(express.text({ type: "*/*" }));
   const WORLDS = { "pf2-test": "PF2 Test", "other-world": "Other World", "old-world": "Old World" }, ADMIN_PW = "stub admin é pw";
-  let world = { active: true, id: "pf2-test", title: "PF2 Test" }, gmOnline = true;
+  let world = { active: true, id: "pf2-test", title: "PF2 Test" }, gmOnline = true, appUp = true;
   const files = new Map();   /* the GitHub stand-in's files (path -> Buffer or string), filled by the test */
   const cookies = req => Object.fromEntries((req.headers.cookie ?? "").split(";").map(c => c.trim().split("=")).filter(c => c[0]));
   const online = new Set();
@@ -134,14 +134,15 @@ export function startStub(port = 30999) {
     res.json({ results: [{ id: "b1", type: "heading_2", heading_2: { rich_text: [{ plain_text: "The road" }] }, has_children: false }, { id: "b2", type: "paragraph", paragraph: { rich_text: [{ plain_text: "Wolves hunt here at night." }] }, has_children: false }, { id: "tg1", type: "toggle", toggle: { rich_text: [{ plain_text: "Lairs" }] }, has_children: true }], has_more: false }); });
   app.get("/stub/alive", (req, res) => res.json({ alive: world.active, online: [...online].map(id => userNames[id]).concat(world.active && gmOnline ? ["Gamemaster"] : []) }));
   /* Foundry's status and setup routes as the admin tools use them (0.5.0) */
-  app.get("/api/status", (req, res) => res.json(world.active ? { active: true, version: "14.369", world: world.id, system: "pf2e", users: online.size } : { active: false, version: "14.369" }));
+  app.get("/api/status", (req, res) => !appUp ? res.status(503).send("down") : res.json(world.active ? { active: true, version: "14.369", world: world.id, system: "pf2e", users: online.size } : { active: false, version: "14.369" }));
   app.get("/auth", (req, res) => { if (world.active) return res.redirect("/join"); if (!cookies(req).session) res.setHeader("Set-Cookie", "session=s" + Date.now() + "; Path=/"); res.send("<form method=post><input name=adminPassword></form>"); });
   app.post("/auth", (req, res) => { if (!cookies(req).session) return res.status(400).send("no session"); if (req.body.adminPassword === ADMIN_PW) { res.setHeader("Set-Cookie", "admin=yes; Path=/"); return res.redirect("/setup"); } res.redirect("/auth"); });
   app.get("/setup", (req, res) => { if (world.active) return res.redirect("/join"); if (cookies(req).admin !== "yes") return res.redirect("/auth"); res.send("<html>setup</html>"); });
   app.post("/setup", (req, res) => {
     let body = req.body; if (typeof body === "string") { try { body = JSON.parse(body); } catch { body = {}; } }
     if (body.action === "worldShutdown") {
-      if (body.adminPassword !== ADMIN_PW) return res.redirect("/join");
+      const gm = ["u1", "u2", "u4"].includes(cookies(req).session) && online.has(cookies(req).session);   /* a Gamemaster's own session needs no password */
+      if (!gm && body.adminPassword !== ADMIN_PW) return res.redirect("/join");
       world.active = false; online.clear(); return res.redirect("/");
     }
     if (body.action === "launchWorld") {
@@ -154,6 +155,9 @@ export function startStub(port = 30999) {
     }
     res.status(400).json({ error: "unknown action" });
   });
+  /* the desktop app: test/fake-foundry.mjs closes it and starts it with --world */
+  app.post("/stub/app/quit", (req, res) => { appUp = false; world.active = false; online.clear(); res.json({ ok: true }); });
+  app.post("/stub/app/launch", (req, res) => { appUp = true; const id = req.query.world; if (WORLDS[id]) { world = { active: false, id, title: WORLDS[id] }; setTimeout(() => { world.active = true; }, 1500); } res.json({ ok: true }); });
   app.post("/stub/gm", (req, res) => { gmOnline = req.query.on === "1"; res.json({ gmOnline }); });
   app.get("/stub/world", (req, res) => res.json(world));
   app.use("/stub/gh", (req, res) => { const f = files.get(req.path); if (f === undefined) return res.status(404).send("not found"); res.send(f); });

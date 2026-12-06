@@ -2,7 +2,7 @@
    Reads are free; writes are the few the GM asked for; nothing here deletes documents. The admin tools (allowAdmin) replace module files and stop and start worlds; see src/admin.mjs. */
 import { z } from "zod";
 import * as ui from "./ui.mjs";
-import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within } from "./admin.mjs";
+import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp } from "./admin.mjs";
 
 const json = v => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 1) }] });
 /* an image plus a short JSON note; the image is returned to the caller and never written anywhere */
@@ -351,16 +351,37 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
           if (busy.busy && !force) throw new Error("Not switching: an Encounter Builder monster turn is busy. Wait for it, or force: true.");
         } else if (!force) throw new Error(`The bridge isn't joined to ${st.world} (${foundry.state}), so it can't see who is online. force: true switches anyway.`);
       }
-      const pw = readAdminPassword(cfg), steps = [];
+      /* the admin password is used when it works; without it the bridge closes the world as a GM and restarts the app on the new world */
+      const pw = readAdminPassword(cfg, { optional: true }), steps = [], notes = [];
       const mark = what => steps.push({ step: what, s: Math.round((Date.now() - t0) / 100) / 10 });
       try {
         if (st.active) {
-          await admin.shutdown(pw, Math.min(30000, left() - 60000)); mark(`${st.world} shut down`);
+          const gm = foundry.state === "ready" ? await foundry.eval(() => (typeof game.user.hasRole === "function" ? game.user.hasRole("GAMEMASTER") : game.user.role >= 4), undefined, { timeout: 5000 }).catch(() => false) : false;
+          if (gm) {
+            /* what Game#shutDown sends, from the bridge's own page (its session is a Gamemaster's): no password needed */
+            await foundry.eval(async () => { await fetch("setup", { method: "POST", body: new URLSearchParams({ action: "worldShutdown" }), redirect: "manual" }); return true; }, undefined, { timeout: 15000 }).catch(() => null);
+            const down = await admin.until(async () => { const x = await admin.status(5000); return x.active ? null : x; }, Math.max(5000, Math.min(30000, left() - 60000)));
+            if (!down) throw new Error(`${st.world} didn't shut down when the bridge (a Gamemaster) asked.`);
+            mark(`${st.world} shut down by the bridge as GM`);
+          } else if (pw) {
+            try { await admin.shutdown(pw, Math.min(20000, left() - 90000)); mark(`${st.world} shut down with the admin password`); }
+            catch { notes.push(`Foundry didn't take the admin password to shut ${st.world} down, so the app restart closes it.`); }
+          } else mark(`${st.world} left running: the app restart closes it`);
           if (sessions) { await within(sessions.stopAll().catch(() => {}), 10000); mark("test sessions ended"); }
         }
-        await admin.auth(pw); mark("signed in to setup");
-        if (left() < 30000) throw new Error("Out of time before the launch.");
-        await admin.launch(w.id, left() - 25000); mark(`${w.id} running`);
+        let launched = false;
+        if (pw && !(await admin.status(5000).catch(() => ({ active: true }))).active) {
+          try { await admin.auth(pw); mark("signed in to setup"); }
+          catch (e) { notes.push("Foundry refused the admin password in the file, so the app was restarted instead."); }
+          if (steps.at(-1)?.step === "signed in to setup") {
+            if (left() < 30000) throw new Error("Out of time before the launch.");
+            await admin.launch(w.id, left() - 25000); mark(`${w.id} running`); launched = true;
+          }
+        } else if (!pw) notes.push("No admin password file, so the app was restarted.");
+        if (!launched) {
+          if (left() < 45000) throw new Error("Out of time before restarting the app.");
+          await restartApp(cfg, admin, w.id, left() - 20000, log); mark(`the app restarted on ${w.id}`);
+        }
         /* joined means the bridge's page is live in the new world: socket connected, on /game, that world's id */
         const live = () => foundry.eval(() => ({ id: game.world.id, live: !!(game.socket?.connected && location.pathname.endsWith("/game")) }), undefined, { timeout: 5000 }).catch(() => null);
         const joined = await admin.until(async () => {
@@ -373,8 +394,8 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
         if (joined) mark("bridge joined");
         log("admin", `world_switch: ${st.active ? st.world : "setup"} -> ${w.id}${joined ? "" : " (bridge not joined yet)"}`);
         return { changed: true, from: st.active ? st.world : null, to: w.id, title: w.title, bridge: joined ? "joined" : foundry.state, seconds: Math.round((Date.now() - t0) / 1000), steps,
-          ...(online ? { onlineBefore: online } : {}), ...(joined ? {} : { note: "Foundry is up; the bridge's watchdog joins within about 15 s." }) };
-      } catch (e) { throw new Error(scrub(e.message, pw) + (steps.length ? ` (done before that: ${steps.map(s => s.step).join(", ")})` : "")); }
+          ...(online ? { onlineBefore: online } : {}), ...(joined ? {} : { note: "Foundry is up; the bridge's watchdog joins within about 15 s." }), ...(notes.length ? { notes } : {}) };
+      } catch (e) { throw new Error(scrub(e.message, pw) + (notes.length ? ` ${notes.join(" ")}` : "") + (steps.length ? ` (done before that: ${steps.map(s => s.step).join(", ")})` : "")); }
     };
   }
 

@@ -84,6 +84,11 @@ const DEFAULTS = {
   adminPasswordFile: "secrets/foundry-admin.txt",
   /* accounts besides the bridge's own and uiAccounts that world_switch counts as the owner's helpers, not people (who may be logged out) */
   ownAccounts: [],
+  /* the Foundry desktop app's program, for when world_switch restarts the app (0.5.1); default on Windows: the .exe in "Program Files\Foundry Virtual Tabletop" */
+  foundryExe: null,
+  /* arguments put before --world=<id> when the app is started, and a command that closes the app instead of taskkill (both for tests) */
+  foundryExeArgs: [],
+  foundryCloseCommand: null,
   /* how long world_switch may take in all, in seconds (a client cuts a call at about 230 s) */
   worldSwitchS: 170
 };

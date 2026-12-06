@@ -18,7 +18,8 @@ const dataDir = path.join(ROOT, "test", ".data"); fs.rmSync(dataDir, { recursive
 const cfgPath = path.join(ROOT, "config.json"), hadCfg = fs.existsSync(cfgPath), savedCfg = hadCfg ? fs.readFileSync(cfgPath) : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
-  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90 }));
+  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90,
+  foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"] }));
 
 /* ---- a pretend Foundry data folder for the admin tools (0.5.0) ---- */
 const fdata = path.join(ROOT, "test", ".foundry"); fs.rmSync(fdata, { recursive: true, force: true });
@@ -472,16 +473,16 @@ try {
   check("world_switch refuses while someone else is online", !r.ok && /Gamemaster is online/.test(r.text) && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).id === "pf2-test", r.text);
   await fetch("http://127.0.0.1:30999/stub/gm?on=0", { method: "POST" }); await new Promise(x => setTimeout(x, 1200));
   r = await call("world_switch", { world: "other-world" });
-  check("world_switch with no admin password file says so", !r.ok && /can't be read/.test(r.text), r.text);
+  check("world_switch with no admin password file: shuts down as GM and restarts the app on the new world", r.ok && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.some(x => /by the bridge as GM/.test(x.step)) && r.data.steps.some(x => /app restarted on other-world/.test(x.step)) && /No admin password file/.test(r.data.notes?.[0] ?? ""), r.text.slice(0, 500));
   put(secretFile, "wrong password\r\n");
-  r = await call("world_switch", { world: "other-world" });
-  check("world_switch with a wrong admin password stops before anything changes", !r.ok && /setup screen/.test(r.text) && !r.text.includes("wrong password") && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).active === true, r.text);
+  r = await call("world_switch", { world: "pf2-test" });
+  check("world_switch with a refused admin password restarts the app instead, and never shows the password", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined" && /refused the admin password/.test(r.data.notes?.[0] ?? "") && !r.text.includes("wrong password"), r.text.slice(0, 500));
   put(secretFile, Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(stub.adminPassword + "\r\n", "utf16le")]));   /* as Windows PowerShell's Out-File saves it */
   r = await call("world_switch", { world: "other-world" });
-  check("world_switch switches worlds and the bridge joins the new one", r.ok && r.data.changed && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.length >= 3, r.text.slice(0, 400));
+  check("world_switch switches worlds through setup with the admin password and the bridge joins", r.ok && r.data.changed && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app restarted/.test(x.step)), r.text.slice(0, 400));
   r = await call("foundry_status"); check("foundry_status shows the new world", r.ok && r.data.worldId === "other-world", r.text.slice(0, 120));
   r = await call("world_switch", { world: "ghost-world" });
-  check("world_switch says why Foundry wouldn't launch a world", !r.ok && /couldn't launch ghost-world: The world ghost-world does not exist/.test(r.text) && /Other World shut down|other-world shut down/.test(r.text), r.text);
+  check("world_switch says why Foundry wouldn't launch a world", !r.ok && /couldn't launch ghost-world: The world ghost-world does not exist/.test(r.text) && /other-world shut down/.test(r.text), r.text);
   put(secretFile, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(stub.adminPassword)]));
   r = await call("world_switch", {}); check("world_switch lists nothing running at the setup screen", r.ok && r.data.running === null, r.text.slice(0, 80));
   r = await call("world_switch", { world: "pf2-test" });

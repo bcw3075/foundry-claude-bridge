@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { spawn, execFile } from "node:child_process";
 import { ROOT } from "./config.mjs";
 
 const sha256 = buf => crypto.createHash("sha256").update(buf).digest("hex");
@@ -175,10 +176,10 @@ export async function swapModule(cfg, { id, manifest, zip, sha256: want, clean =
 /* ---------- Foundry's own setup routes ---------- */
 
 /** The admin password, read from its file now. Windows PowerShell may save it as UTF-16 or with a BOM; only line ends are trimmed. */
-export function readAdminPassword(cfg) {
+export function readAdminPassword(cfg, { optional = false } = {}) {
   const file = path.resolve(ROOT, cfg.adminPasswordFile);
   let buf;
-  try { buf = fs.readFileSync(file); } catch { throw new Error(`The admin password file ${file} can't be read.`); }
+  try { buf = fs.readFileSync(file); } catch { if (optional) return null; throw new Error(`The admin password file ${file} can't be read.`); }
   let text;
   if (buf[0] === 0xFF && buf[1] === 0xFE) text = buf.subarray(2).toString("utf16le");
   else if (buf[0] === 0xFE && buf[1] === 0xFF) { const b = Buffer.from(buf.subarray(2)); b.swap16(); text = b.toString("utf16le"); }
@@ -270,6 +271,42 @@ export class FoundryAdmin {
     if (!s) { const a = answered?.error ? ` (${answered.error})` : answered?.thrown ? ` (the request: ${answered.thrown})` : ""; throw new Error(`${id} didn't come up in ${Math.round(ms / 1000)} s${a}.`); }
     return s;
   }
+}
+
+/* ---------- the Foundry desktop app itself (0.5.1): close it and start it on a world, for when the admin password can't be used ---------- */
+
+/** The app's program: foundryExe, or on Windows the .exe in Foundry's default install folder. */
+export function foundryExe(cfg) {
+  if (cfg.foundryExe) return fs.existsSync(cfg.foundryExe) ? cfg.foundryExe : null;
+  if (process.platform !== "win32") return null;
+  const dir = path.join(process.env.ProgramFiles || "C:\\Program Files", "Foundry Virtual Tabletop");
+  try { const exe = fs.readdirSync(dir).find(f => /\.exe$/i.test(f) && !/^unins/i.test(f)); return exe ? path.join(dir, exe) : null; } catch { return null; }
+}
+
+const run = (file, args) => new Promise(res => execFile(file, args, { windowsHide: true, timeout: 20000 }, (err, stdout, stderr) => res({ code: err?.code ?? 0, out: String(stdout) + String(stderr) })));
+
+/** Close the app (a polite close first, as when its window is closed; forced after closeS seconds), then start it with --world=<id>. */
+export async function restartApp(cfg, admin, worldId, ms, log = () => {}) {
+  const exe = foundryExe(cfg);
+  if (!exe) throw new Error("The Foundry app's program wasn't found: set foundryExe in config.json.");
+  const t0 = Date.now(), left = () => ms - (Date.now() - t0);
+  const up = async () => { try { await admin.status(3000); return true; } catch { return false; } };
+  if (await up()) {
+    const close = async force => cfg.foundryCloseCommand ? run(cfg.foundryCloseCommand[0], cfg.foundryCloseCommand.slice(1).concat(force ? ["--force"] : []))
+      : run("taskkill", ["/IM", path.basename(exe), "/T", ...(force ? ["/F"] : [])]);
+    await close(false);
+    let gone = await admin.until(async () => !(await up()), Math.min(15000, left() - 20000));
+    if (!gone) { await close(true); gone = await admin.until(async () => !(await up()), Math.min(15000, left() - 15000)); }
+    if (!gone) throw new Error("The Foundry app didn't close.");
+    await new Promise(r => setTimeout(r, 1500));   /* let it let go of its port and files */
+    log("admin", "world_switch: the Foundry app closed");
+  }
+  const child = spawn(exe, [...(cfg.foundryExeArgs ?? []), `--world=${worldId}`], { detached: true, stdio: "ignore", windowsHide: false, cwd: path.dirname(exe) });
+  child.on("error", () => {}); child.unref();
+  log("admin", `world_switch: started the Foundry app with --world=${worldId}`);
+  const s = await admin.until(async () => { const st = await admin.status(3000); return st.active && st.world === worldId ? st : null; }, Math.max(5000, left()));
+  if (!s) throw new Error(`The Foundry app started, but ${worldId} wasn't running within ${Math.round(Math.max(5000, left()) / 1000)} s.`);
+  return s;
 }
 
 /** Foundry must be on this machine: the admin password goes nowhere else. */
