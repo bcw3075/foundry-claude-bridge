@@ -17,7 +17,7 @@ import { Painter } from "./painter.mjs";
 import { confirmUpdate } from "./update.mjs";
 
 const cfg = loadConfig();
-const VERSION = "0.8.2";
+const VERSION = "0.9.0";
 if (!cfg.passphrase) { console.error("No approval passphrase set. Run: npm run setup"); process.exit(1); }
 
 /* ---- logging and audit ---- */

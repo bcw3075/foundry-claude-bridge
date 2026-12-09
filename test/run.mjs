@@ -419,6 +419,20 @@ try {
     check("api worker: an ask that keeps looking things up stops after apiAskRounds calls and says so (and the worker tells the module which asks it has taken)", (sk.skips ?? []).includes("s1|602") && sk.answers[2]?.seq === 603 && /used 2 calls looking things up/.test(sk.answers[2]?.meta?.failed ?? "") && (await apiCalls()).length === before + 2, JSON.stringify(sk.answers[2] ?? null).slice(0, 200));
     await call("run_script", { code: "window.__stubAsk.ask = null; return 1" }); }
   check("api worker: Notion's text helpers", notionTitle({ properties: { T: { type: "title", title: [{ plain_text: "A" }, { plain_text: "B" }] } } }) === "AB" && notionLine({ type: "heading_3", heading_3: { rich_text: [{ plain_text: "H" }] } }) === "### H" && notionLine({ type: "to_do", to_do: { checked: true, rich_text: [{ plain_text: "x" }] } }) === "[x] x" && notionLine({ id: "p1", type: "child_page", child_page: { title: "Sub" } }) === "[page: Sub] (id p1)" && askTools([{ name: "a_b", description: "d", input_schema: { type: "object" } }], false).length === 1);
+  /* 0.9.0: Angel's Map Generator's "describe it", read beside the fights; the cap has one call left here */
+  { const desc = async () => (await call("run_script", { code: "return JSON.parse(JSON.stringify(window.__stubDescribe))" })).data;
+    await apiMode("describe"); const before = (await apiCalls()).length;
+    await call("run_script", { code: "window.__stubDescribe.ask = { seq: 701, model: 'sonnet', system: 'stub describe prompt', text: 'a run-down little smithy' }; return 1" });
+    await waitFor(async () => (await desc()).answers.length > 0);
+    let d = await desc(); const dc = (await apiCalls()).slice(before), db = dc[0]?.body;
+    check("api worker: a map description goes to the API with the module's prompt and the GM's words, and the reading goes back", dc.length === 1 && db?.system?.[0]?.text === "stub describe prompt" && db?.messages?.[0]?.content?.[0]?.text === "a run-down little smithy" && db?.max_tokens === 1000 && d.answers[0]?.seq === 701 && d.answers[0]?.a?.kind === "smithy" && d.answers[0]?.meta?.model === "claude-sonnet-5-5" && d.answers[0]?.meta?.cost > 0, JSON.stringify(d.answers).slice(0, 300));
+    await new Promise(x => setTimeout(x, 2500));
+    check("api worker: a description is read once, and the worker tells the module which it has taken", (await desc()).answers.length === 1 && (await apiCalls()).length === before + 1 && (await desc()).skips?.includes("701"));
+    await call("run_script", { code: "window.__stubDescribe.ask = { seq: 702, model: 'sonnet', system: 'p', text: 'a shop' }; return 1" });
+    await waitFor(async () => (await desc()).answers.length > 1);
+    d = await desc();
+    check("api worker: a description past the hourly cap is answered with why, with no call made", d.answers[1]?.seq === 702 && /5 API calls in the last hour/.test(d.answers[1]?.meta?.failed ?? "") && (await apiCalls()).length === before + 1, JSON.stringify(d.answers[1] ?? null).slice(0, 200));
+    await call("run_script", { code: "window.__stubDescribe.ask = null; return 1" }); }
   await setApi("a.want = false; a.event = null"); await apiMode("ok");
   r = await call("foundry_status"); check("foundry_status shows the API worker", r.ok && r.data.api?.key === true && typeof r.data.api?.callsLastHour === "number" && r.data.api?.notion === true && !JSON.stringify(r.data).includes(KEY) && !JSON.stringify(r.data).includes(NKEY), JSON.stringify(r.data.api));
   const hl = await (await fetch(PUB + "/health")).json(); check("health says whether the API is on, nothing more", ["listening", "ready", "stopped"].includes(hl.api) && !JSON.stringify(hl).includes(KEY), JSON.stringify(hl));

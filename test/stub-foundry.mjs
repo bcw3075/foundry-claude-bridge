@@ -69,10 +69,13 @@ export function startStub(port = 30999) {
         tool:async(sid,name,input)=>{window.__stubAsk.tools.push({sid,name,input});return name==="find_creatures"?{creatures:[{uuid:"Actor.w1",name:"Wolf",level:1}]}:{error:"stub: no "+name}},
         answer:async(sid,seq,a,meta)=>{window.__stubAsk.answers.push({sid,seq,a,meta});return meta?.failed?{state:"refused",error:meta.failed}:{state:"answered"}}};
       /* Angel's Map Generator (bridge 0.6.0): set __stubPaint.ask to a pending ask; answer records what the painter hands back */
-      window.__stubPaint={ask:null,answers:[],throws:0};
+      window.__stubPaint={ask:null,answers:[],throws:0}; window.__stubDescribe={ask:null,answers:[]};
       const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:(skip,opts)=>{const r=window.__stubPaint;r.skips=skip;r.kinds=opts?.kinds??null;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(r.ask.sceneId+"|"+r.ask.seq)?r.ask:null},
         answer:async(sid,seq,res)=>{const r=window.__stubPaint;if(r.throws>0){r.throws--;throw new Error("stub: the page went away")}r.answers.push({sid,seq,res});return res?.failed?{state:"failed"}:{state:"painted"}},
-        lookAnswer:async(sid,seq,res)=>{const r=window.__stubPaint;r.answers.push({sid,seq,res,kind:"look"});return {state:res?.failed?"failed":"looked"}}}}};
+        lookAnswer:async(sid,seq,res)=>{const r=window.__stubPaint;r.answers.push({sid,seq,res,kind:"look"});return {state:res?.failed?"failed":"looked"}}},
+        /* bridge 0.9.0: the build dialog's "describe it"; set __stubDescribe.ask to a pending ask */
+        describe:{pending:skip=>{const r=window.__stubDescribe;r.skips=skip;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(String(r.ask.seq))?r.ask:null},
+          answer:async(seq,a,meta)=>{window.__stubDescribe.answers.push({seq,a,meta});return meta?.failed?{state:"failed"}:{state:"answered"}}}}};
       const encounterBuilder={id:"lythara-encounter-builder",version:"0.3.3",active:true,api:{room,ask,fight:{current:c=>window.__stubFight,waitForEvent:brainWait,submitPlan:brainCall("submit"),checkPlan:brainCall("check"),reportFailure:brainCall("giveUp"),
         handOff:async(c,id,reason,meta)=>{window.__stubApi.handoffs.push({combat:c.id,id,reason,meta});return {state:"requested",handedOff:true}},
         route:{wanted:()=>({ok:true,want:window.__stubApi.want,wake:window.__stubApi.wake,launch:window.__stubApi.launch}),note:async n=>{window.__stubApi.notes.push(n);return n},
@@ -123,6 +126,7 @@ export function startStub(port = 30999) {
     if (api.mode === "ask" || api.mode === "askloop") { const rounds = (body?.messages ?? []).filter(m => m.role === "user" && Array.isArray(m.content) && m.content.some(c => c.type === "tool_result")).length;
       if (api.mode === "askloop" || rounds === 0) return res.json({ content: [{ type: "text", text: "Looking." }, { type: "tool_use", id: `t${rounds}a`, name: "find_creatures", input: { query: "wolf" } }, { type: "tool_use", id: `t${rounds}b`, name: "notion_search", input: { query: "road" } }, { type: "tool_use", id: `t${rounds}c`, name: "notion_page", input: { id: "0123456789abcdef0123456789abcdef" } }], usage: { input_tokens: 2000, output_tokens: 80 }, stop_reason: "tool_use" });
       return res.json({ content: [{ type: "text", text: '{"reply": "Three wolves.", "brief": {"name": "Wolves", "creatures": [{"uuid": "Actor.w1", "count": 3}]}}' }], usage: { input_tokens: 500, cache_read_input_tokens: 2000, output_tokens: 120 }, stop_reason: "end_turn" }); }
+    if (api.mode === "describe") return res.json({ content: [{ type: "text", text: '{"kind": "smithy", "size": "small", "means": "humble", "condition": "worn", "notes": ""}' }], usage: { input_tokens: 1200, output_tokens: 40 }, stop_reason: "end_turn" });
     if (api.mode === "room") return res.json({ content: [{ type: "text", text: '{"room": 2, "why": "They sleep in the back room, out of sight."}' }], usage: { input_tokens: 1500, output_tokens: 30 }, stop_reason: "end_turn" });
     if (api.mode === "text") return res.json({ content: [{ type: "text", text: "I would bite the wizard." }], usage: { input_tokens: 10, output_tokens: 5 }, stop_reason: "end_turn" });
     if (api.mode === "cut") return res.json({ content: [{ type: "text", text: "I would bite the wizard." }], usage: { input_tokens: 10, output_tokens: 8000 }, stop_reason: "max_tokens" });

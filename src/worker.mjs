@@ -50,6 +50,9 @@ async function roomAnswerIn({ sceneId, seq, answer, meta }) { const r = game.mod
 async function askPendingIn({ skip }) { const a = game.modules.get("lythara-encounter-builder")?.api?.ask; return typeof a?.pending === "function" ? a.pending(skip) : null; }
 async function askToolIn({ sceneId, name, input }) { const a = game.modules.get("lythara-encounter-builder")?.api?.ask; if (typeof a?.tool !== "function") return { error: "Encounter Builder has no Ask Angel tools." }; return a.tool(sceneId, name, input); }
 async function askAnswerIn({ sceneId, seq, answer, meta }) { const a = game.modules.get("lythara-encounter-builder")?.api?.ask; if (typeof a?.answer !== "function") throw new Error("Encounter Builder can't take an Ask Angel answer."); return a.answer(sceneId, seq, answer, meta); }
+/* 0.9.0: Angel's Map Generator 0.3.0's "describe it": the GM's plain words, read into the build dialog's choices (the module's own prompt and checks) */
+async function describePendingIn({ skip }) { const d = game.modules.get("angel-map-generator")?.api?.describe; return typeof d?.pending === "function" ? d.pending(skip) : null; }
+async function describeAnswerIn({ seq, answer, meta }) { const d = game.modules.get("angel-map-generator")?.api?.describe; if (typeof d?.answer !== "function") throw new Error("Angel's Map Generator can't take a reading."); return d.answer(seq, answer, meta); }
 async function apiNoteIn({ note }) {
   const f = game.modules.get("lythara-encounter-builder")?.api?.fight;
   if (typeof f?.route?.note !== "function") return null;
@@ -114,7 +117,7 @@ export class ApiWorker {
     this.cfg = cfg; this.foundry = foundry; this.log = log; this.audit = audit;
     this.key = typeof cfg.anthropicApiKey === "string" && cfg.anthropicApiKey.trim() ? cfg.anthropicApiKey.trim() : null;
     this.timer = null; this.running = false; this.stopped = null; this.lastWake = null; this.generation = null; this.system = null; this.cursor = 0;
-    this.calls = []; this.seen = new Set(); this.spent = 0; this.joined = null; this.wakeJoin = null; this.roomSeen = new Set(); this.roomBusy = false; this.askSeen = new Set(); this.askBusy = false;
+    this.calls = []; this.seen = new Set(); this.spent = 0; this.joined = null; this.wakeJoin = null; this.roomSeen = new Set(); this.roomBusy = false; this.askSeen = new Set(); this.askBusy = false; this.describeSeen = new Set(); this.describeBusy = false;
     this.notion = typeof cfg.notionApiKey === "string" && cfg.notionApiKey.trim() ? cfg.notionApiKey.trim() : null;   /* read-only, the owner's; never logged, audited or sent anywhere but Notion */
     this.retryMs = Math.max(0, Number(cfg.apiRetryMs ?? 5000));
   }
@@ -126,7 +129,10 @@ export class ApiWorker {
 
   /** Every few seconds: is a fight on the API route, or has Wake Angel been pressed? Reads only. */
   async tick() {
-    if (this.running || this.foundry.state !== "ready") return;
+    if (this.foundry.state !== "ready") return;
+    /* the map generator's reading goes on beside a fight, and without Encounter Builder (0.9.0) */
+    this.describeTick().catch(e => this.log("api", `describe failed: ${e.message}`));
+    if (this.running) return;
     const w = await this.foundry.eval(apiWantedIn);
     if (!w?.module || !w.ok) return;
     this.roomTick().catch(e => this.log("api", `room pick failed: ${e.message}`));
@@ -256,6 +262,37 @@ export class ApiWorker {
     let res; try { res = await answer(planOf(text) ?? text, { by: "api", model, cost, seconds: out.seconds }); } catch (e) { res = { error: String(e?.message ?? e).split("\n")[0] }; }
     this.audit({ tool: "api-worker", args: { kind: "room", scene: ev.sceneId, model }, ok: !res?.error, ms: Date.now() - t0, seconds: out.seconds, cost, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
     this.log("api", `room pick (${model}): ${res?.state ?? "?"}${res?.room ? ` room ${res.room}` : ""}${res?.error ? ` (${String(res.error).slice(0, 120)})` : ""}, ${out.seconds.toFixed(1)} s${cost != null ? `, $${cost.toFixed(4)}` : ""}`);
+  }
+
+  /** Angel's Map Generator's "describe it" (0.9.0): looked at on every poll, answered once. With no key it is answered with why, so the
+      GM's dialog doesn't wait in silence. The module checks the answer against its own choices before it fills anything in. */
+  async describeTick() {
+    if (this.describeBusy) return;
+    const ev = await this.foundry.eval(describePendingIn, { skip: [...this.describeSeen] }); if (ev?.seq == null) return;
+    const k = String(ev.seq); if (this.describeSeen.has(k)) return;
+    this.describeSeen.add(k); if (this.describeSeen.size > 200) this.describeSeen = new Set([...this.describeSeen].slice(-100));
+    this.describeBusy = true; try { await this.handleDescribe(ev); } finally { this.describeBusy = false; }
+  }
+  async handleDescribe(ev) {
+    const t0 = Date.now(), cap = Math.max(1, Number(this.cfg.apiMaxCallsPerHour) || 120), answer = (a, meta) => this.foundry.eval(describeAnswerIn, { seq: ev.seq, answer: a, meta }, { timeout: 60000 });
+    const refuse = why => { this.audit({ tool: "api-worker", args: { kind: "describe" }, ok: false, error: why, ms: Date.now() - t0 }); return answer(null, { by: "api", failed: why }).catch(x => this.log("api", `couldn't tell the dialog: ${x.message}`)); };
+    if (!this.key) return refuse("The bridge has no Claude API key (\"anthropicApiKey\" in its config.json).");
+    if (typeof ev.system !== "string" || !ev.system || typeof ev.text !== "string" || !ev.text.trim()) return refuse("The ask had no prompt or no words.");
+    if (this.recent() >= cap) return refuse(`${cap} API calls in the last hour, the most allowed.`);
+    const models = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2", ...(this.cfg.apiModels ?? {}) }, model = models[ev.model] ?? models.sonnet;
+    let out;
+    try { out = await this.call(model, [{ type: "text", text: ev.text.slice(0, 4000) }], ev.system.slice(0, 30000), { maxTokens: 1000 }); }
+    catch (e) {
+      const why = failureWords(e.status, e.apiMessage ?? e.message);
+      if (hardFailure(e.status, e.apiMessage ?? "")) { this.stopped = why; this.log("api", `stopped: ${why}`); await this.note({ state: "stopped", reason: why }); }
+      return refuse(why);
+    }
+    const u = out.json.usage ?? {}, prices = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40], ...(this.cfg.apiPrices ?? {}) }, price = prices[model];
+    const cost = price ? costOf(u, price) : null, text = (out.json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
+    if (cost != null) this.spent += cost;
+    let res; try { res = await answer(planOf(text) ?? { text: text.slice(0, 2000) }, { by: "api", model, cost, seconds: out.seconds }); } catch (e) { res = { error: String(e?.message ?? e).split("\n")[0] }; }
+    this.audit({ tool: "api-worker", args: { kind: "describe", model }, ok: !res?.error, ms: Date.now() - t0, seconds: out.seconds, cost, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
+    this.log("api", `map description read (${model}): ${res?.state ?? "?"}${res?.error ? ` (${String(res.error).slice(0, 120)})` : ""}, ${out.seconds.toFixed(1)} s${cost != null ? `, $${cost.toFixed(4)}` : ""}`);
   }
 
   /** An Ask Angel message from the Build window (0.4.4, Encounter Builder 0.43.0): looked at on every poll, answered once, beside any fight. */
