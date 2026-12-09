@@ -279,13 +279,12 @@ export class ApiWorker {
     if (!this.key) return refuse("The bridge has no Claude API key (\"anthropicApiKey\" in its config.json).");
     if (typeof ev.system !== "string" || !ev.system || typeof ev.text !== "string" || !ev.text.trim()) return refuse("The ask had no prompt or no words.");
     if (this.recent() >= cap) return refuse(`${cap} API calls in the last hour, the most allowed.`);
-    const models = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2", ...(this.cfg.apiModels ?? {}) }, model = models[ev.model] ?? models.sonnet;
+    const models = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2", ...(this.cfg.apiModels ?? {}) }, model = Object.hasOwn(models, ev.model ?? "") ? models[ev.model] : models.sonnet;
     let out;
-    try { out = await this.call(model, [{ type: "text", text: ev.text.slice(0, 4000) }], ev.system.slice(0, 30000), { maxTokens: 1000 }); }
+    try { out = await this.call(model, [{ type: "text", text: ev.text.slice(0, 4000) }], ev.system.slice(0, 30000), { maxTokens: 1000, timeoutS: 30 });   /* three tries at most 105 s, inside the dialog's 120 s */ }
     catch (e) {
-      const why = failureWords(e.status, e.apiMessage ?? e.message);
-      if (hardFailure(e.status, e.apiMessage ?? "")) { this.stopped = why; this.log("api", `stopped: ${why}`); await this.note({ state: "stopped", reason: why }); }
-      return refuse(why);
+      /* the fight route's stop and its card are left alone: a reading's failure is the dialog's to say (review 1) */
+      return refuse(failureWords(e.status, e.apiMessage ?? e.message));
     }
     const u = out.json.usage ?? {}, prices = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40], ...(this.cfg.apiPrices ?? {}) }, price = prices[model];
     const cost = price ? costOf(u, price) : null, text = (out.json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
