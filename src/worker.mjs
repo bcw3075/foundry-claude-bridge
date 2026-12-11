@@ -65,6 +65,13 @@ async function apiSpendIn({ combatId, use }) { const f = game.modules.get("lytha
 
 /* ---------- pure helpers, exported for the tests ---------- */
 /** The JSON object in an answer: the whole text, or the first {...} in it (a model may wrap it in a code fence). Null when there is none. */
+/* the module's model words and the API's prices, in one place (0.11.0): a config.json that sets apiModels or apiPrices without one of them still maps and prices it */
+export const MODELS = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2" };
+export const PRICES = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40] };
+/** The model id for the module's word; an unknown word is the default (Sonnet). */
+export function modelFor(cfg, word) { const m = { ...MODELS, ...(cfg?.apiModels ?? {}) }; return typeof word === "string" && Object.hasOwn(m, word) ? m[word] : m.sonnet; }
+export function priceFor(cfg, model) { const p = { ...PRICES, ...(cfg?.apiPrices ?? {}) }; return Object.hasOwn(p, model) ? p[model] : undefined; }
+
 export function planOf(text) {
   const t = String(text ?? "").trim(); try { return JSON.parse(t); } catch {}
   const a = t.indexOf("{"), b = t.lastIndexOf("}"); if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch {} }
@@ -151,7 +158,12 @@ export class ApiWorker {
     if (this.stopped && !woke) return;
     /* woken after a stop: a fresh hello, which also clears the card's note (review 4) */
     if (woke && this.stopped) { this.log("api", "woken: listening again"); this.stopped = null; this.calls = []; this.generation = null; }
-    if (w.want || woke) this.run().catch(e => this.log("api", `stopped listening: ${e.message}`));
+    /* a fault that repeats is tried again later and later (5 s, 10 s... at most 5 minutes) and logged once until it changes (0.11.0); Wake Angel tries at once */
+    if (!woke && Date.now() < (this.backoffUntil ?? 0)) return;
+    if (w.want || woke) this.run().then(() => { this.fails = 0; this.backoffUntil = 0; this.lastFault = null; }, e => {
+      this.fails = (this.fails ?? 0) + 1; this.backoffUntil = Date.now() + Math.min(300000, 5000 * 2 ** (this.fails - 1));
+      if (e.message !== this.lastFault) this.log("api", `stopped listening: ${e.message} (trying again later)`); this.lastFault = e.message;
+    });
   }
   async note(note) { try { await this.foundry.eval(apiNoteIn, { note }); } catch (e) { this.log("api", `couldn't write the card's note: ${e.message}`); } }
 
@@ -191,7 +203,7 @@ export class ApiWorker {
       this.stopped = why; this.log("api", `stopped: ${why}`); await this.note({ state: "capped", reason: why });
       return this.handOff(ev, `the API route stopped: ${why}`);
     }
-    const models = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2", ...(this.cfg.apiModels ?? {}) }, model = models[ev.model] ?? models.sonnet;
+    const model = modelFor(this.cfg, ev.model);
     const t0 = Date.now(); let out;
     try {
       const content = [{ type: "text", text: `${ASK}\n\n${JSON.stringify(ev)}` }];
@@ -206,7 +218,7 @@ export class ApiWorker {
       else this.log("api", `${ev.monster ?? "a monster"} (${ev.kind}): ${why}`);
       return this.handOff(ev, why);
     }
-    const u = out.json.usage ?? {}, prices = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40], ...(this.cfg.apiPrices ?? {}) }, price = prices[model];
+    const u = out.json.usage ?? {}, price = priceFor(this.cfg, model);
     const cost = price ? costOf(u, price) : null, text = (out.json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
     if (cost != null) this.spent += cost;
     /* the answer goes in as it came when it holds no JSON: the module refuses it in words, and its own count of tries decides what comes next */
@@ -244,7 +256,7 @@ export class ApiWorker {
       this.stopped = why; this.log("api", `stopped: ${why}`); await this.note({ state: "capped", reason: why });
       return answer(null, { by: "api", failed: `the API route stopped: ${why}` }).catch(() => {});
     }
-    const models = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2", ...(this.cfg.apiModels ?? {}) }, model = models[ev.model] ?? models.sonnet;
+    const model = modelFor(this.cfg, ev.model);
     const content = [{ type: "text", text: `${ROOM_ASK}\n\n${JSON.stringify(ev.ask ?? {})}` }];
     /* the picture: the module draws it on this page; only an id selector is taken from the page */
     const sel = /^#[\w-]{1,80}$/.test(String(ev.picture ?? "")) ? ev.picture : null;
@@ -257,7 +269,7 @@ export class ApiWorker {
       if (hardFailure(e.status, e.apiMessage ?? "")) { this.stopped = why; this.log("api", `stopped: ${why}`); await this.note({ state: "stopped", reason: why }); }
       return answer(null, { by: "api", model, failed: why }).catch(x => this.log("api", `couldn't tell the Preview: ${x.message}`));
     }
-    const u = out.json.usage ?? {}, prices = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40], ...(this.cfg.apiPrices ?? {}) }, price = prices[model];
+    const u = out.json.usage ?? {}, price = priceFor(this.cfg, model);
     const cost = price ? costOf(u, price) : null, text = (out.json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
     if (cost != null) this.spent += cost;
     let res; try { res = await answer(planOf(text) ?? text, { by: "api", model, cost, seconds: out.seconds }); } catch (e) { res = { error: String(e?.message ?? e).split("\n")[0] }; }
@@ -280,14 +292,14 @@ export class ApiWorker {
     if (!this.key) return refuse("The bridge has no Claude API key (\"anthropicApiKey\" in its config.json).");
     if (typeof ev.system !== "string" || !ev.system || typeof ev.text !== "string" || !ev.text.trim()) return refuse("The ask had no prompt or no words.");
     if (this.recent() >= cap) return refuse(`${cap} API calls in the last hour, the most allowed.`);
-    const models = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2", ...(this.cfg.apiModels ?? {}) }, model = Object.hasOwn(models, ev.model ?? "") ? models[ev.model] : models.sonnet;
+    const model = modelFor(this.cfg, ev.model);
     let out;
     try { out = await this.call(model, [{ type: "text", text: ev.text.slice(0, 4000) }], ev.system.slice(0, 30000), { maxTokens: 1000, timeoutS: 30 });   /* three tries at most 105 s, inside the dialog's 120 s */ }
     catch (e) {
       /* the fight route's stop and its card are left alone: a reading's failure is the dialog's to say (review 1) */
       return refuse(failureWords(e.status, e.apiMessage ?? e.message));
     }
-    const u = out.json.usage ?? {}, prices = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40], ...(this.cfg.apiPrices ?? {}) }, price = prices[model];
+    const u = out.json.usage ?? {}, price = priceFor(this.cfg, model);
     const cost = price ? costOf(u, price) : null, text = (out.json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
     if (cost != null) this.spent += cost;
     let res; try { res = await answer(planOf(text) ?? { text: text.slice(0, 2000) }, { by: "api", model, cost, seconds: out.seconds }); } catch (e) { res = { error: String(e?.message ?? e).split("\n")[0] }; }
@@ -308,8 +320,8 @@ export class ApiWorker {
   async handleAsk(ev) {
     const t0 = Date.now(), cap = Math.max(1, Number(this.cfg.apiMaxCallsPerHour) || 120), rounds = Math.max(1, Math.min(20, Number(this.cfg.apiAskRounds) || 8));
     const answer = (a, meta) => this.foundry.eval(askAnswerIn, { sceneId: ev.sceneId, seq: ev.seq, answer: a, meta }, { timeout: 60000 });
-    const models = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2", ...(this.cfg.apiModels ?? {}) }, model = models[ev.model] ?? models.sonnet;
-    const prices = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40], ...(this.cfg.apiPrices ?? {}) }, price = prices[model];
+    const model = modelFor(this.cfg, ev.model);
+    const price = priceFor(this.cfg, model);
     const tools = askTools(ev.tools, !!this.notion), own = new Set(tools.filter(t => !/^notion_/.test(t.name)).map(t => t.name)), system = typeof ev.system === "string" && ev.system ? ev.system : null;
     const messages = [{ role: "user", content: [{ type: "text", text: ev.text }] }];
     let cost = price ? 0 : null, seconds = 0, used = 0, text = null, failed = null, toolCalls = 0;

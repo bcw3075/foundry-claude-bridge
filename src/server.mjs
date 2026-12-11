@@ -23,6 +23,10 @@ if (!cfg.passphrase) { console.error("No approval passphrase set. Run: npm run s
 
 /* ---- logging and audit ---- */
 const logFile = path.join(cfg.dataDir, "bridge.log"), auditFile = path.join(cfg.dataDir, "audit.log");
+/* the logs are kept to logMaxMB each (0.11.0): the old half moves to <name>.1, checked at start and every hour */
+const rotate = f => { try { if (fs.statSync(f).size > (Number(cfg.logMaxMB) || 20) * 1048576) fs.renameSync(f, f + ".1"); } catch { /* no file yet */ } };
+const rotateAll = () => { rotate(logFile); rotate(auditFile); };
+rotateAll(); setInterval(rotateAll, 3600000).unref();
 const log = (area, msg) => { const line = `${new Date().toISOString()} [${area}] ${msg}`; console.log(line); fs.appendFile(logFile, line + "\n", () => {}); };
 /* long argument values (a script, pasted sheet data) are shortened in the audit log; the record itself stays valid JSON */
 const trim = v => typeof v === "string" ? (v.length > 600 ? v.slice(0, 600) + `… (${v.length} chars)` : v) : Array.isArray(v) ? v.map(trim) : (v && typeof v === "object") ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trim(x)])) : v;

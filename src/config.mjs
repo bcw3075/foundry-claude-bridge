@@ -120,6 +120,8 @@ const DEFAULTS = {
   /* run after it when the release pins another Playwright version, whose browser must be fetched too (0.11.0) */
   bridgeBrowserCommand: "npx playwright install chromium",
   bridgeRestart: true,
+  /* bridge.log and audit.log each move to <name>.1 past this size, in megabytes (0.11.0) */
+  logMaxMB: 20,
   paintMaxPerHour: 30,
   paintMaxGrant: 300,
   /* how often it looks for an ask (a read that writes nothing), how long one request may take, and the wait before a retry (then twice as long) */

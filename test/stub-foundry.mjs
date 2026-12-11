@@ -41,7 +41,7 @@ export function startStub(port = 30999) {
       const messages=[];let mid=0;
       window.ChatMessage={applyMode:(d,m)=>{d.mode=m;if(m==="gm")d.whisper=["u1","u2"]},create:async d=>{const m={id:"m"+(++mid),timestamp:Date.now(),author:{name:game.user.name},speaker:d.speaker,whisper:d.whisper??[],blind:!!d.blind,flavor:d.flavor??"",content:d.content,rolls:d.rolls??[]};messages.push(m);return m}};
       window.Roll=class{constructor(f){this.formula=f;this.total=0;this.dice=[]}async evaluate(){const m=this.formula.match(/(\\d+)d(\\d+)([+-]\\d+)?/);if(!m)throw new Error("bad formula");const n=+m[1],f=+m[2],b=+(m[3]||0);const r=[];for(let i=0;i<n;i++)r.push(1+Math.floor(Math.random()*f));this.dice=[{faces:f,results:r.map(x=>({result:x}))}];this.total=r.reduce((a,b)=>a+b,0)+b;return this}async toMessage(d,o){return ChatMessage.create({...d,content:"rolled "+this.total,rolls:[this],mode:o?.messageMode})}};
-      const pages=[{id:"p1",name:"Overview",type:"text",text:{content:"<p>The village of <b>Millbrook</b>.</p><section class=\\"secret\\"><p>Goblins hide here.</p></section>"}}];
+      const pages=[{id:"p1",name:"Overview",type:"text",text:{content:"<p>The village of <b>Millbrook</b>.</p><section class=\\"secret\\"><p>Goblins hide here.</p></section><section class=\\"note\\"><p>Open note.</p></section><section id=\\"s2\\" class=\\"wide secret\\"><p>Second secret.</p></section>"}}];
       /* Encounter Builder stand-in: the bridge reads its runner setting and whether a turn is busy */
       window.__stubFight=null; window.__stubSettings={};
       /* its brain interface: waits and plans are recorded in window.__stubBrain; set __stubBrain.event to have a wait return it */

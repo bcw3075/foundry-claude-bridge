@@ -158,6 +158,7 @@ try {
   r = await call("combat_get"); check("combat_get", r.ok && r.data.round === 2 && r.data.combatants[0].conditions[0] === "Frightened 2", r.text.slice(0, 120));
   r = await call("journal_search", { query: "goblins" }); check("journal_search (page text)", r.ok && r.data[0]?.name === "Millbrook", r.text);
   r = await call("journal_get", { id: "j1" }); check("journal_get marks secrets", r.ok && /\[GM secret\]/.test(r.data.text) && /Millbrook/.test(r.data.text), r.text.slice(0, 160));
+  check("journal_get marks a secret by its class only, and leaves other sections unmarked", r.ok && r.data.text.split("[GM secret]").length === 3 && r.data.text.split("[end secret]").length === 3 && /\[end secret\]\s*Open note\.\s*\[GM secret\]\s*Second secret/.test(r.data.text), JSON.stringify(r.data?.text ?? "").slice(0, 300));
   r = await call("map_sheet_create", { hexes: [{ i: 100, j: 150 }], name: "Bridge test" }); const job = r.data.job; check("map_sheet_create starts a job", r.ok && !!job, r.text);
   await new Promise(x => setTimeout(x, 600));
   r = await call("job_status", { job }); check("job_status returns the result", r.ok && r.data.done && r.data.result?.name === "Bridge test", r.text);
@@ -772,6 +773,12 @@ try {
   bridge2 = spawn(process.execPath, ["src/server.mjs"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
   let out2 = ""; bridge2.stdout.on("data", d => { out2 += d; }); bridge2.stderr.on("data", d => { out2 += d; });
   check("stored entries with no client are dropped on start", await until(() => /dropped 2 stored entries with no client/.test(out2)) && !/stray/.test(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")), out2.split("\n").filter(l => /\[auth\]/.test(l)).join(" | "));
+  /* two session-browser launches at once share one browser (0.11.0) */
+  { const { chromium } = await import("playwright"), { SessionManager } = await import("../src/sessions.mjs");
+    const real = chromium.launch; let n = 0; chromium.launch = (...a) => { n++; return real.apply(chromium, a); };
+    try { const m = new SessionManager({ headless: true, uiAccounts: { gm: "Angel", player: "Test Player" } }, () => {}); await Promise.all([m.launch(), m.launch(), m.launch()]);
+      check("two session starts at once launch one browser", n === 1 && !!m.browser, `launches ${n}`); await m.browser?.close(); }
+    finally { chromium.launch = real; } }
   check("the owner's config.json is never touched by the tests", (fs.existsSync(ownCfg) ? fs.readFileSync(ownCfg, "utf8") : null) === ownBefore);
   check("bridge restarts with ui off", await until(() => /joined "PF2 Test" as Angel Bridge/.test(out2)) && /ui off/.test(out2), out2.split("\n").slice(-2).join(" | "));
   const client2 = new Client({ name: "test", version: "1" });

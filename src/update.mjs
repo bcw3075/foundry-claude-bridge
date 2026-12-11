@@ -98,6 +98,10 @@ export async function updateBridge(cfg, { sha256: want, zip, dryRun = false }, l
     log("admin", `bridge_update ${report.from} -> ${report.to}: backup ${backup}`);
     /* puts every file back it can; returns the ones it couldn't (a lock from antivirus, say), so the answer says so */
     const undo = () => restore(root, backup, [...changed.map(f => f.name), ...stale], created);
+    /* the record goes down first (0.11.0), unconfirmed: if the bridge dies half way, the launcher still knows what to put back */
+    const lastFile = path.join(cfg.dataDir, LAST), prevRecord = (() => { try { return fs.readFileSync(lastFile); } catch { return null; } })();
+    fs.writeFileSync(lastFile, JSON.stringify({ at: new Date().toISOString(), from: report.from, to: report.to, sha256: got, backup, changed: report.changed, created, removed: stale, npm: !!npm,
+      files: files.map(f => f.name), confirmed: false, starts: 0, writing: true }, null, 1));
     try {
       for (const f of changed) { const p = path.join(root, f.name); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, f.data); }
       for (const n of stale) fs.rmSync(path.join(root, n), { force: true });
@@ -115,6 +119,8 @@ export async function updateBridge(cfg, { sha256: want, zip, dryRun = false }, l
       }
     } catch (e) {
       const left = undo();
+      /* the old files are back: so is the old record (a crash mid-undo leaves the new one, and the launcher puts the files back) */
+      if (!left.length) try { if (prevRecord) fs.writeFileSync(lastFile, prevRecord); else fs.rmSync(lastFile, { force: true }); } catch { /* the launcher's count then decides */ }
       const npmUndo = npm ? await run(cfg.bridgeNpmCommand, root, 10 * 60 * 1000).then(r => r.ok ? " The old packages were installed again." : ` Installing the old packages failed too (${r.tail}): node_modules may be half new.`) : "";
       log("admin", `bridge_update failed: ${e.message}; ${left.length ? `${left.length} file(s) NOT put back` : "old files put back"}`);
       if (left.length) throw new Error(`${e.message} ${left.length} file(s) couldn't be put back from the backup (${backup}): ${left.slice(0, 5).join(", ")}. The bridge may not start: copy them back from the backup.${npmUndo}`);

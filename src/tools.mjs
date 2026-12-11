@@ -262,8 +262,10 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     let text = "";
     for (const p of pages) {
       if (p.type !== "text") { text += `\n## ${p.name} (${p.type})\n`; continue; }
-      const html = (p.text?.content ?? "").replace(/<section class="secret"[^>]*>/g, "\n[GM secret]\n").replace(/<\/section>/g, "\n[end secret]\n");
-      text += `\n## ${p.name}\n${__bridge.text(html)}\n`;
+      /* secret sections found by class, whatever else the tag holds; other sections are left as they are (0.11.0) */
+      const d = document.createElement("div"); d.innerHTML = p.text?.content ?? "";
+      for (const s of d.querySelectorAll("section.secret")) { s.prepend("\n[GM secret]\n"); s.append("\n[end secret]\n"); }
+      text += `\n## ${p.name}\n${__bridge.text(d.innerHTML)}\n`;
     }
     return { id: j.id, name: j.name, text: text.slice(0, maxChars), truncated: text.length > maxChars };
   }, { id, pageId, maxChars })));

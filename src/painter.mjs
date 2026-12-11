@@ -137,7 +137,7 @@ export class Painter {
   /* hands a result to the module; a result that didn't land is kept to hand in again at the next look */
   async answer(ask, result) {
     const k = `${ask.sceneId}|${ask.seq}`;
-    try { const res = await this.foundry.eval(ask.kind === "look" ? lookAnswerIn : paintAnswerIn, { sceneId: ask.sceneId, seq: ask.seq, result }); this.owed.delete(k); this.done.add(k); return res; }
+    try { const res = await this.foundry.eval(ask.kind === "look" ? lookAnswerIn : paintAnswerIn, { sceneId: ask.sceneId, seq: ask.seq, result }); this.owed.delete(k); this.done.add(k); if (this.done.size > 200) this.done = new Set([...this.done].slice(-100)); return res; }
     catch (e) { this.log("paint", `answer failed, will hand it in again: ${e.message}`); this.owed.set(k, result); return { error: e.message }; }
   }
 
@@ -172,6 +172,8 @@ export class Painter {
     let json = null, tries = 0, last = "";
     for (;;) {
       const capped = this.capped(ask.grant); if (capped) return fail(tries ? `${last} Then: ${capped}` : capped, { limit: "hour" });
+      /* every request counts against the hour's limit and the day's spend, answered or not: the limit guards against a loop of requests, and a
+         failed request may still be charged; `spent` (this run's paintings) counts only pictures that came back */
       tries++; this.record(cost);
       try {
         const r = await fetch(cfg.paintUrl, { method: "POST", redirect: "error", signal: AbortSignal.timeout(cfg.paintTimeoutS * 1000),

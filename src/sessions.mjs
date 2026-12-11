@@ -86,8 +86,13 @@ export class SessionManager {
 
   async launch() {
     if (this.browser) return;
-    this.browser = await chromium.launch(launchOptions(this.cfg));
-    this.browser.on("disconnected", () => {
+    /* two starts at once share one launch (0.11.0), so a second browser is never left running with nothing holding it */
+    if (!this.launching) this.launching = chromium.launch(launchOptions(this.cfg)).finally(() => { this.launching = null; });
+    const b = await this.launching;
+    if (this.browser === b) return;
+    this.browser = b;
+    b.on("disconnected", () => {
+      if (this.browser !== b) return;
       this.browser = null; this.browserSince = null;
       for (const s of Object.values(this.sessions)) if (s.state !== "stopped") { s.state = "down"; s.lastError = "the session browser closed"; s.ctx = null; s.page = null; }
     });
