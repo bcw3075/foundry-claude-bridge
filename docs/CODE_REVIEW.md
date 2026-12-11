@@ -2,7 +2,7 @@
 
 The owner asked for an in-depth review of the bridge: bugs, weak code, and ways to improve it, written down so a later chat can read the notes and act on them. This file is that review for version 0.9.0.
 
-**How to use this file.** It is a working list. Each finding has an id (CR-1, CR-2...), a severity, where it is, what is wrong, why it matters, a suggested fix, and how it was checked. Nothing here has been fixed: the review changed no code. When a chat fixes a finding, it changes that finding's **Status** line to `done <date>, <commit>` in place, so the list stays true. Most findings were checked by reading the code, not by running it; each one says which. Check a finding yourself before you build on it.
+**How to use this file.** It is a working list. Each finding has an id (CR-1, CR-2...), a severity, where it is, what is wrong, why it matters, a suggested fix, and how it was checked. Nothing here has been fixed: the review changed no code. When a chat fixes a finding, it changes that finding's **Status** line to `done <date>, <commit>` in place, so the list stays true. Most findings were checked by reading the code, not by running it; each one says which. A second pass on 2026-12-11 (see "The test run" below) installed the packages, confirmed part of CR-3 by running, and added CR-14. Check a finding yourself before you build on it.
 
 **Security notes are kept privately**, not in this public repo.
 
@@ -27,6 +27,7 @@ The owner asked for an in-depth review of the bridge: bugs, weak code, and ways 
 | CR-11 | Low | README and DEVELOPING.md lines that no longer match the code |
 | CR-12 | Low | `tools/doccheck.py` reports 14 missing names, can never fail a release, and is satisfied by other docs |
 | CR-13 | Low | The tests: one long script, and what they do not cover |
+| CR-14 | Low to Medium | When the port is already taken, the bridge says it is listening and keeps running |
 
 No finding in this file is rated High.
 
@@ -60,7 +61,7 @@ No finding in this file is rated High.
   3. `bridge_update` runs `bridgeNpmCommand` when the package files change, but nothing installs Playwright's browser. A release that raises the Playwright version would install the new package, find no matching Chromium, and fail at `chromium.launch`.
 - **Why it matters:** put together, a release that bumps Playwright would install, confirm itself, die at launch, and be restarted by the Start window's loop again and again. The launcher's rollback only covers updates that were never confirmed, so it would not step in. The owner would have to fix it at the PC.
 - **Suggested fix:** catch a failed `start()` and try again after a pause, with the reason in `/health`. Confirm an update only after the browser has launched (or after the first join). In `bridge_update`, when the Playwright version in the lock file changes, run `npx playwright install chromium` as part of the update and roll back if it fails. Add a process-level handler that logs an unhandled rejection before exiting. Add a line to the release steps in DEVELOPING.md about Playwright bumps.
-- **Checked:** by reading. Not run: no release so far has changed the Playwright version.
+- **Checked:** point 1 was seen happen on 2026-12-11: started with no Chromium on the machine, the bridge logged that it was listening and its settings line, then ended with Node's uncaught-error message from `FoundryClient.start` (`src/foundry.mjs` line 131, called from `src/server.mjs` line 79). Points 2 and 3 are by reading; no release so far has changed the Playwright version.
 
 ### CR-4 (Medium): `npm test` can lose the owner's `config.json`
 
@@ -167,7 +168,16 @@ No finding in this file is rated High.
   - Not covered: v1 windows for `ui_wait` (CR-2); the room pick and Ask Angel during a running fight (CR-1); the sign-in's refusals (a wrong redirect address, a failed PKCE check, the lockout); a `module_swap` that fails half way; an update that changes the Playwright version (CR-3).
   - `tools/api-test.mjs` has its own copy of `planOf` (line 42; the real one is `src/worker.mjs` line 68) and its own price table (line 19), and its fetch has no timeout. Import from `src/worker.mjs` instead.
 - **Suggested fix:** split the script into files by area on Node's built-in test runner (`node --test`), with ports taken from the system. Add the missing cases as each finding above is fixed.
-- **Checked:** by reading. **The tests were not run** (see below).
+- **Checked:** by reading. **The tests could not be run to the end** (see "The test run" below).
+
+### CR-14 (Low to Medium): a taken port is reported as "listening"
+
+- **Status:** open.
+- **Where:** `src/server.mjs` lines 74-76.
+- **What is wrong:** the code passes a callback to `app.listen` and treats the callback as "the port is open". Express 5 also calls that callback when listening fails, with the error as its argument. So when the port is taken, the callback logs "listening on ..." and hands back the server; only then does the `error` handler log "can't listen". The dead server is counted, so the "Could not open the port" exit on line 76 can never happen, and the bridge carries on with no port open: it joins Foundry and starts the API worker and the painter.
+- **Why it matters:** the likely way to hit it is starting the bridge twice (two Start windows). The second copy looks healthy in its window, signs in to Foundry as the same user, and runs a second worker and painter beside the first. The two workers then retire each other until someone presses Wake Angel, and nothing in either window says why. The same wrong "listening" line appears on a PC without IPv6, right before the true "can't listen on ::1" line.
+- **Suggested fix:** in the callback, look at its argument: `(err) => err ? fail(err) : ok()`; or drop the callback and use the server's `listening` and `error` events. Exit when no address could be opened, and add a check to the tests that a second bridge on the same port exits with a clear message.
+- **Checked:** the three lines were run on their own with the pinned Express 5.3.0, twice on one port: the second run logged "listening", then "can't listen ... EADDRINUSE", and returned a server whose `listening` was false. The wrong line on a machine without IPv6 was seen in the bridge's own output in this sandbox. What two running copies then do to each other is from reading the worker's code, not from a run.
 
 ## What was checked
 
@@ -181,8 +191,17 @@ No finding in this file is rated High.
 
 ## What was not checked
 
-- **`npm test` was not run.** The sandbox had no installed packages and no Playwright browser, and installing a project's packages needs the owner's OK.
+- **`npm test` could not be run to the end.** See "The test run" below: the packages installed, but the sandbox has no Chromium and refuses to download one, and every check needs the bridge's browser.
 - Nothing was tried live: no Foundry server, no running bridge, no world, no tunnel. Every finding above is from reading the code unless it says it was run.
 - The modules on the other end (Encounter Builder, the map generator) were not read for this review, so CR-1's effect on the GM's side is from the bridge's code only.
 - Windows-only behaviour (the `.cmd` loop, the desktop app restart in `src/admin.mjs`) was read, not run.
 - The owner's `config.json`, `data/` and `secrets/` were never read; they are not in the repo.
+
+## The test run (2026-12-11, about 9:30 AM Eastern, with the owner's OK)
+
+- `npm ci` installed 97 packages from the lock file with no errors.
+- `npx playwright install chromium` failed: this cloud sandbox is set up to refuse browser downloads, and it has no browser of its own. That setting is the sandbox's, not the repo's, and it was left alone.
+- `npm test` was run anyway. It stopped at its first check with "0/2 passed": the bridge started, could not launch Chromium and ended (this is CR-3 point 1), so the harness had nothing to talk to. No tool check ran. The run left nothing behind in the repo.
+- So the 0.9.0 test suite is still **unverified by this review**. To run it: a machine with Chromium (the owner's PC has it), in a fresh clone in its own folder, **never in the install folder** (CR-4), then `npm ci`, `npx playwright install chromium` if needed, and `npm test`.
+- While the packages were there, CR-14 was found and checked by running, and the private security notes had one finding re-checked against the real sign-in handlers.
+
