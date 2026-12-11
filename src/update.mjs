@@ -15,6 +15,8 @@ const sha256 = buf => crypto.createHash("sha256").update(buf).digest("hex");
 const KEEP = /^(config\.json$|data\/|secrets\/|node_modules\/|\.git\/|dist\/|[^/]*\.cmd$|src\/launch\.mjs$)/i;
 const NPM = new Set(["package.json", "package-lock.json"]);
 const LAST = "last-update.json";
+/** The Playwright version a package-lock.json pins (its browser must match it), or null. */
+export const playwrightIn = text => { try { return JSON.parse(String(text)).packages?.["node_modules/playwright"]?.version ?? null; } catch { return null; } };
 const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, "0"); return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`; };
 const run = (cmd, cwd, ms) => new Promise(res => exec(cmd, { cwd, timeout: ms, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (e, out, err) => res({ ok: !e, code: e?.code ?? 0, tail: String(err || out || "").trim().split(/\r?\n/).slice(-6).join("\n") })));
 
@@ -77,8 +79,12 @@ export async function updateBridge(cfg, { sha256: want, zip, dryRun = false }, l
     const before = lastUpdate(cfg)?.files ?? [], names = new Set(files.map(f => f.name.toLowerCase()));
     const stale = before.filter(n => !names.has(n.toLowerCase()) && /^(src|test|docs|tools)\//.test(n) && !KEEP.test(n) && fs.existsSync(path.join(root, n)));
     const npm = changed.some(f => NPM.has(f.name));
+    /* a release that moves Playwright needs its browser too, or the new code can't start (0.11.0) */
+    const newLock = files.find(f => f.name === "package-lock.json"), pwNew = newLock ? playwrightIn(newLock.data) : null;
+    const pwOld = (() => { try { return playwrightIn(fs.readFileSync(path.join(root, "package-lock.json"))); } catch { return null; } })();
+    const browser = !!pwNew && pwNew !== pwOld && !!cfg.bridgeBrowserCommand;
     const report = { from: cur.version ?? null, to: pkg.version ?? null, zip: { url, sha256: got, bytes: buf.length }, files: files.length,
-      changed: changed.map(f => f.name), stale, npm: npm ? cfg.bridgeNpmCommand : null, ...(kept.length ? { leftAlone: kept } : {}) };
+      changed: changed.map(f => f.name), stale, npm: npm ? cfg.bridgeNpmCommand : null, ...(browser ? { browser: { playwright: `${pwOld ?? "none"} -> ${pwNew}`, command: cfg.bridgeBrowserCommand } } : {}), ...(kept.length ? { leftAlone: kept } : {}) };
     if (dryRun) return { dryRun: true, ...report, restart: false };
     if (!changed.length && !stale.length) return { ...report, ok: true, note: "Already this release: nothing written, no restart.", restart: false };
 
@@ -101,6 +107,11 @@ export async function updateBridge(cfg, { sha256: want, zip, dryRun = false }, l
         const r = await run(cfg.bridgeNpmCommand, root, 10 * 60 * 1000);
         report.npmResult = { ok: r.ok, code: r.code, tail: r.tail };
         if (!r.ok) throw new Error(`${cfg.bridgeNpmCommand} failed (${r.code}): ${r.tail}`);
+      }
+      if (browser) {
+        const r = await run(cfg.bridgeBrowserCommand, root, 10 * 60 * 1000);
+        report.browserResult = { ok: r.ok, code: r.code, tail: r.tail };
+        if (!r.ok) throw new Error(`${cfg.bridgeBrowserCommand} failed (${r.code}): ${r.tail}`);
       }
     } catch (e) {
       const left = undo();

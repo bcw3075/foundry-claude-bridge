@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase } from "../src/auth.mjs";
+import { playwrightIn } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf } from "../src/worker.mjs";
 import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost } from "../src/painter.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword } from "../src/admin.mjs";
@@ -16,14 +17,17 @@ import zlib from "node:zlib";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8790, PUB = `http://127.0.0.1:${PORT}`, PASS = "open sesame 2026", KEY = "sk-ant-test-" + crypto.randomBytes(8).toString("hex"), NKEY = "secret_test" + crypto.randomBytes(8).toString("hex"), GKEY = "AIzaTest" + crypto.randomBytes(12).toString("hex");
 const dataDir = path.join(ROOT, "test", ".data"); fs.rmSync(dataDir, { recursive: true, force: true }); fs.mkdirSync(dataDir, { recursive: true });
-const cfgPath = path.join(ROOT, "config.json"), hadCfg = fs.existsSync(cfgPath), savedCfg = hadCfg ? fs.readFileSync(cfgPath) : null;
+/* the tests' own config file (FOUNDRY_BRIDGE_CONFIG, 0.11.0): the owner's config.json is never read or written */
+const cfgPath = path.join(ROOT, "test", ".config.json"); process.env.FOUNDRY_BRIDGE_CONFIG = cfgPath;
+const ownCfg = path.join(ROOT, "config.json"), ownBefore = fs.existsSync(ownCfg) ? fs.readFileSync(ownCfg, "utf8") : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
   bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
-  bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"` }));
+  bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"`,
+  bridgeBrowserCommand: `"${process.execPath}" -e "require('fs').writeFileSync('browser-ran.txt', '1'); if (require('fs').existsSync('browser-fail.txt')) process.exit(4)"` }));
 
 /* ---- a pretend Foundry data folder for the admin tools (0.5.0) ---- */
 const fdata = path.join(ROOT, "test", ".foundry"); fs.rmSync(fdata, { recursive: true, force: true });
@@ -64,6 +68,18 @@ const until = async (f, ms = 60000) => { const t0 = Date.now(); while (Date.now(
 
 try {
   check("bridge joins Foundry", await until(() => /joined "PF2 Test" as Angel Bridge/.test(out)), out.split("\n").slice(-2).join(" | "));
+  /* a second copy on the same port stops with a clear message instead of running without a port (0.11.0) */
+  { const { spawnSync } = await import("node:child_process");
+    const o = spawnSync(process.execPath, ["src/server.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 30000 });
+    check("a second bridge on a taken port stops and says why", o.status === 1 && /could not open port/.test(o.stdout + o.stderr) && !/listening on/.test(o.stdout), `${o.status} ${(o.stdout + o.stderr).split("\n").filter(Boolean).slice(-2).join(" | ")}`);
+    const bad = path.join(ROOT, "test", ".data", "broken-config.json"); fs.writeFileSync(bad, '{ "port": 8790 "x": 1 }');
+    const o2 = spawnSync(process.execPath, ["src/server.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 30000, env: { ...process.env, FOUNDRY_BRIDGE_CONFIG: bad } });
+    check("a damaged config file stops the bridge with a plain message", o2.status === 1 && /can't be read/.test(o2.stderr) && !/\n\s+at /.test(o2.stderr), o2.stderr.trim().slice(0, 200));
+    /* setup writes only the keys it asks about over the file as it was (0.11.0) */
+    const sc = path.join(ROOT, "test", ".data", "save-config.json"); fs.writeFileSync(sc, JSON.stringify({ port: 1234, allowScripts: true }));
+    const o3 = spawnSync(process.execPath, ["--input-type=module", "-e", `import { loadConfig, saveConfig } from ${JSON.stringify("file://" + path.join(ROOT, "src", "config.mjs").replace(/\\/g, "/"))}; const c = loadConfig(); c.foundryUser = "Someone"; saveConfig(c, ["foundryUser", "port"]);`], { cwd: ROOT, encoding: "utf8", env: { ...process.env, FOUNDRY_BRIDGE_CONFIG: sc } });
+    const saved = JSON.parse(fs.readFileSync(sc, "utf8"));
+    check("setup's save keeps the defaults out of the file", o3.status === 0 && JSON.stringify(saved) === JSON.stringify({ port: 1234, allowScripts: true, foundryUser: "Someone" }), o3.stderr.slice(0, 200) + JSON.stringify(saved)); }
 
   /* ---- OAuth the way Claude does it ---- */
   const r401 = await fetch(PUB + "/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
@@ -79,6 +95,12 @@ try {
   const consent = await (await fetch(authUrl)).text();
   const reqId = consent.match(/name="request" value="([^"]+)"/)?.[1];
   check("consent page shown", !!reqId && /Approve/.test(consent));
+  check("the consent page says where the approval goes", /class="host">claude\.ai</.test(consent));
+  { const evil = await fetch(asm.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://example.net/api/mcp/auth_callback"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }) });
+    const ej = await evil.json().catch(() => ({}));
+    check("a client that returns anywhere but Claude can't register", evil.status === 400 && !ej.client_id && !/example\.net/.test(fs.readFileSync(path.join(dataDir, "clients.json"), "utf8")), `${evil.status} ${JSON.stringify(ej).slice(0, 160)}`);
+    const mixed = await fetch(asm.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback", "https://claude.ai.example.net/cb"], token_endpoint_auth_method: "none" }) });
+    check("…nor one that adds a second address", mixed.status === 400, String(mixed.status)); }
   const bad = await fetch(PUB + "/approve", { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ request: reqId, passphrase: "nope", decision: "approve" }) });
   check("wrong passphrase is refused", bad.status === 200 && /wrong/.test(await bad.text()));
   const good = await fetch(PUB + "/approve", { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ request: reqId, passphrase: PASS, decision: "approve" }) });
@@ -647,6 +669,18 @@ try {
   check("bridge_update removes a file the last release had and this one hasn't", r.ok && r.data.removed?.includes("src/new.mjs") && brFile("src/new.mjs") === null && brFile("src/gone.mjs") === "// only in 0.6.9\n" && brFile("npm-ran.txt"), r.text.slice(0, 300));
   r = await call("bridge_update", { sha256: z2sha });
   check("bridge_update of the same release writes nothing", r.ok && r.data.changed.length === 0 && /nothing written/.test(r.data.note ?? ""), r.text.slice(0, 200));
+  /* a release that moves Playwright fetches its browser too (0.11.0) */
+  { const lock = v => ({ name: "foundry-claude-bridge-abc/package-lock.json", data: JSON.stringify({ packages: { "node_modules/playwright": { version: v } } }) });
+    const rel = (v, pw) => { const z = brRel(v, [lock(pw)]); stub.files.set("/bridge/release.zip", z); return crypto.createHash("sha256").update(z).digest("hex"); };
+    r = await call("bridge_update", { sha256: rel("0.7.2", "1.0.0") });
+    check("bridge_update fetches the browser when the release moves Playwright", r.ok && !!brFile("browser-ran.txt") && /1\.0\.0/.test(r.data.browser?.playwright ?? ""), r.text.slice(0, 300));
+    fs.rmSync(path.join(BR, "browser-ran.txt"));
+    r = await call("bridge_update", { sha256: rel("0.7.3", "1.0.0") });
+    check("…and not when Playwright stays", r.ok && !brFile("browser-ran.txt") && !r.data.browser, r.text.slice(0, 300));
+    fs.writeFileSync(path.join(BR, "browser-fail.txt"), "1");
+    r = await call("bridge_update", { sha256: rel("0.7.4", "2.0.0") });
+    check("…and puts the old files back when the browser can't be fetched", !r.ok && /put back/.test(r.text) && brFile("src/server.mjs") === "// 0.7.3\n" && playwrightIn(brFile("package-lock.json")) === "1.0.0", r.text.slice(0, 300));
+    for (const f of ["browser-fail.txt", "browser-ran.txt"]) fs.rmSync(path.join(BR, f), { force: true }); }
   /* the launcher: an update never confirmed is rolled back on the fourth start (a pretend install, with a broken server.mjs) */
   { const L = path.join(ROOT, "test", ".launch"); fs.rmSync(L, { recursive: true, force: true });
     put(path.join(L, "src", "launch.mjs"), fs.readFileSync(path.join(ROOT, "src", "launch.mjs"), "utf8")); put(path.join(L, "src", "server.mjs"), "throw new Error('broken 0.9');\n");
@@ -658,7 +692,7 @@ try {
     check("the launcher counts unconfirmed starts and rolls a broken update back on the fourth", outs.slice(0, 3).every(o => o.status !== 0) && outs[3].status === 0 && /old server ran/.test(outs[3].stdout) && rec.rolledBack && rec.starts === 4 && !fs.existsSync(path.join(L, "src", "added.mjs")), outs.map(o => o.status).join(",") + " " + outs[3].stdout.slice(-200));
     fs.rmSync(L, { recursive: true, force: true }); }
   r = await call("foundry_status", {});
-  check("foundry_status shows the bridge's version and the last update", r.ok && r.data.bridge?.version === JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version && r.data.bridge?.lastUpdate?.to === "0.7.1", r.text.slice(0, 300));
+  check("foundry_status shows the bridge's version and the last update", r.ok && r.data.bridge?.version === JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version && r.data.bridge?.lastUpdate?.to === "0.7.3", r.text.slice(0, 300));
 
   /* a switch answers "in progress" after worldSwitchAnswerS (2 s here) and goes on; world_switch with no world follows it */
   let sawProgress = false;
@@ -721,6 +755,7 @@ try {
   bridge2 = spawn(process.execPath, ["src/server.mjs"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
   let out2 = ""; bridge2.stdout.on("data", d => { out2 += d; }); bridge2.stderr.on("data", d => { out2 += d; });
   check("stored entries with no client are dropped on start", await until(() => /dropped 2 stored entries with no client/.test(out2)) && !/stray/.test(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")), out2.split("\n").filter(l => /\[auth\]/.test(l)).join(" | "));
+  check("the owner's config.json is never touched by the tests", (fs.existsSync(ownCfg) ? fs.readFileSync(ownCfg, "utf8") : null) === ownBefore);
   check("bridge restarts with ui off", await until(() => /joined "PF2 Test" as Angel Bridge/.test(out2)) && /ui off/.test(out2), out2.split("\n").slice(-2).join(" | "));
   const client2 = new Client({ name: "test", version: "1" });
   await client2.connect(new StreamableHTTPClientTransport(new URL(PUB + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + ref.access_token } } }));
@@ -738,7 +773,7 @@ try {
 } catch (e) { check("harness", false, String(e.stack ?? e)); }
 finally {
   bridge.kill("SIGTERM"); bridge2?.kill("SIGTERM"); stub.close();
-  if (hadCfg) fs.writeFileSync(cfgPath, savedCfg); else fs.rmSync(cfgPath, { force: true });
+  fs.rmSync(cfgPath, { force: true });
   const failed = results.filter(r => !r[1]);
   console.log(`\n${results.length - failed.length}/${results.length} passed`);
   if (failed.length) { console.log("Bridge output:\n" + out.slice(-3000)); process.exit(1); }

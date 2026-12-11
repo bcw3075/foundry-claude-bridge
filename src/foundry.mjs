@@ -53,6 +53,9 @@ export async function joinWorld(page, { foundryUrl, user, pass }) {
   return page.evaluate(() => ({ world: game.world.title, user: game.user.name, role: game.user.role }));
 }
 
+/** A promise that rejects after ms (the work behind it is not stopped). */
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error("timed out")), ms).unref?.())]);
+
 /** Wait until the game and the canvas are ready on `page`. */
 export function waitReady(page, timeout = 120000) {
   return page.waitForFunction(() => window.game?.ready && window.canvas?.ready, null, { timeout });
@@ -68,10 +71,13 @@ export async function installHelpers(page) {
       text(html) { const d = document.createElement("div"); d.innerHTML = String(html ?? "").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li|h[1-6]|tr|section|blockquote)>/gi, "$&\n"); return d.textContent.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(); },
       /* long work runs here and is polled with job_status */
       startJob(name, promise) {
+        /* finished jobs are kept an hour, at most 50 of them (0.11.0) */
+        const fin = Object.values(jobs).filter(j => j.done).sort((a, b) => b.ended - a.ended);
+        fin.forEach((j, i) => { if (i >= 50 || Date.now() - j.ended > 3600000) delete jobs[j.id]; });
         const id = Math.random().toString(36).slice(2, 10);
         const job = { id, name, started: Date.now(), done: false };
         jobs[id] = job;
-        promise.then(r => { job.done = true; job.result = r; }, e => { job.done = true; job.error = String(e?.message ?? e); });
+        promise.then(r => { job.done = true; job.ended = Date.now(); job.result = r; }, e => { job.done = true; job.ended = Date.now(); job.error = String(e?.message ?? e); });
         return id;
       }
     };
@@ -125,21 +131,44 @@ export class FoundryClient {
 
   get name() { return this.cfg.foundryUser; }
 
+  /** Start the browser and join. A browser that won't start is tried again every 30 s (the reason in /health), never a crash (0.11.0);
+      a browser that dies later is started again the same way. Resolves once the browser is up (the join may still be failing). */
   async start() {
-    if (this.browser) return;
+    if (this.browser || this.stopping) return;
+    if (!this.watch) this.watch = setInterval(() => { if (!this.checking) { this.checking = true; this.check().catch(() => {}).finally(() => { this.checking = false; }); } }, 15000);
     this.state = "starting";
-    this.browser = await chromium.launch(launchOptions(this.cfg));
-    const ctx = await this.browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: true });
-    this.page = await ctx.newPage();
-    if (this.cfg.hideCursor !== false) await this.page.addInitScript(hideCursorScript);
+    let browser;
+    try {
+      browser = await chromium.launch(launchOptions(this.cfg));
+      const ctx = await browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: true });
+      const page = await ctx.newPage();
+      if (this.cfg.hideCursor !== false) await page.addInitScript(hideCursorScript);
+      this.browser = browser; this.page = page;
+    } catch (e) {
+      await browser?.close().catch(() => {});
+      const msg = `the browser didn't start: ${String(e?.message ?? e).split("\n")[0]}`;
+      this.state = "down"; if (msg !== this.lastError) this.log("foundry", `${msg} (trying again in 30 s)`); this.lastError = msg;
+      if (!this.stopping) { clearTimeout(this.retry); this.retry = setTimeout(() => this.start().catch(() => {}), this.cfg.browserRetryMs ?? 30000); }
+      return false;
+    }
+    browser.on("disconnected", () => {
+      if (this.browser !== browser) return;
+      this.browser = null; this.page = null;
+      if (this.stopping) return;
+      this.state = "down"; this.lastError = "the browser closed"; this.log("foundry", "the browser closed: starting it again");
+      clearTimeout(this.retry); this.retry = setTimeout(() => this.start().catch(() => {}), 2000);
+    });
     watchConsole(this.page, this.console, this.log, "foundry");
     this.page.on("crash", () => { this.state = "down"; this.lastError = "page crashed"; });
-    await this.join().catch(e => this.fail(e));
-    this.watch = setInterval(() => this.check().catch(() => {}), 15000);
+    this.launched = true;
+    if (this.onLaunch) { const f = this.onLaunch; this.onLaunch = null; try { f(); } catch { /* the record can't be written: the launcher counts on */ } }
+    this.join().catch(e => this.fail(e));
+    return true;
   }
 
   async stop() {
-    clearInterval(this.watch); this.watch = null;
+    this.stopping = true;
+    clearInterval(this.watch); this.watch = null; clearTimeout(this.retry);
     await this.browser?.close().catch(() => {}); this.browser = null; this.page = null; this.state = "stopped";
   }
 
@@ -169,11 +198,11 @@ export class FoundryClient {
     if (!this.page || this.state === "joining" || this.state === "starting") return;
     let alive = false;
     try {
-      alive = await this.page.evaluate(() => !!(window.game?.ready && game.socket?.connected && location.pathname.endsWith("/game"))).catch(() => false);
+      alive = await withTimeout(this.page.evaluate(() => !!(window.game?.ready && game.socket?.connected && location.pathname.endsWith("/game"))), 10000).catch(() => false);
     } catch { alive = false; }
     if (alive) {
       /* a reload Foundry made by itself (a module turned on) keeps the login but clears the helpers: put them back */
-      if (!(await this.page.evaluate(() => !!window.__bridge).catch(() => true))) { await installHelpers(this.page).catch(() => {}); this.log("foundry", "the page reloaded itself: helpers put back"); }
+      if (!(await withTimeout(this.page.evaluate(() => !!window.__bridge), 10000).catch(() => true))) { await installHelpers(this.page).catch(() => {}); this.log("foundry", "the page reloaded itself: helpers put back"); }
       if (this.state !== "ready") { this.state = "ready"; this.log("foundry", "connection is back"); } return; }
     if (this.state === "ready") this.log("foundry", "connection lost, will rejoin");
     this.state = "down";

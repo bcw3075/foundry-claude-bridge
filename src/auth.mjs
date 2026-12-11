@@ -4,7 +4,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { InvalidTokenError, InvalidGrantError, InvalidRequestError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidTokenError, InvalidGrantError, InvalidRequestError, InvalidClientMetadataError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 
 const rand = (n = 32) => crypto.randomBytes(n).toString("base64url");
 const now = () => Math.floor(Date.now() / 1000);
@@ -61,6 +61,10 @@ export class BridgeAuthProvider {
     this.clientsStore = {
       getClient: id => lookup(this.clients.data, id),
       registerClient: client => {
+        /* only clients that send the owner back to an address on the list (0.11.0): a look-alike request can't send the approval elsewhere */
+        const uris = Array.isArray(client.redirect_uris) ? client.redirect_uris.map(String) : [];
+        const bad = uris.find(u => !this.redirectAllowed(u));
+        if (!uris.length || bad) throw new InvalidClientMetadataError(`This bridge only connects to Claude: ${bad ? JSON.stringify(bad) + " is" : "no return address is"} not on its list (allowedRedirects in config.json).`);
         const full = { ...client, client_id: rand(16), client_id_issued_at: now() };
         /* keep the store small: one Claude registration per redirect set is plenty */
         for (const [id, c] of Object.entries(this.clients.data)) if (JSON.stringify(c.redirect_uris) === JSON.stringify(full.redirect_uris) && c.client_name === full.client_name) delete this.clients.data[id];
@@ -71,9 +75,15 @@ export class BridgeAuthProvider {
     };
   }
 
+  /** Whether an approval may be sent to this address: exactly one of allowedRedirects. */
+  redirectAllowed(uri) { return typeof uri === "string" && (this.cfg.allowedRedirects ?? []).includes(uri); }
+
   /* ---- authorization: show the consent page ---- */
   async authorize(client, params, res) {
     this.sweep();
+    if (!this.redirectAllowed(params.redirectUri)) throw new InvalidRequestError("That return address is not on this bridge's list.");
+    /* a bounded list of open requests: the oldest goes first */
+    while (this.pending.size >= 200) this.pending.delete(this.pending.keys().next().value);
     const id = rand(16);
     this.pending.set(id, { client_id: client.client_id, ...params, created: now() });
     res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -82,13 +92,15 @@ export class BridgeAuthProvider {
 
   consentPage(id, client, error = "") {
     const name = escape(client.client_name ?? client.client_id);
+    const p = this.pending.get(id), host = (() => { try { return escape(new URL(p?.redirectUri).host); } catch { return "?"; } })();
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approve a connection</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;background:#1d1a17;color:#efe8da;display:grid;place-items:center;min-height:100vh;margin:0}
 form{background:#2a2521;padding:28px 32px;border-radius:12px;max-width:420px;box-shadow:0 8px 30px #0008}h1{font-size:20px;margin:0 0 8px}p{margin:8px 0;color:#cfc6b4}
 input{width:100%;box-sizing:border-box;font-size:16px;padding:10px;border-radius:8px;border:1px solid #574c40;background:#1d1a17;color:#efe8da;margin:12px 0}
-button{font-size:16px;padding:10px 18px;border-radius:8px;border:0;cursor:pointer}.ok{background:#c7793b;color:#1d1a17;font-weight:600}.no{background:#3b332d;color:#efe8da;margin-left:8px}.err{color:#ff9c7a}</style></head>
+button{font-size:16px;padding:10px 18px;border-radius:8px;border:0;cursor:pointer}.ok{background:#c7793b;color:#1d1a17;font-weight:600}.no{background:#3b332d;color:#efe8da;margin-left:8px}.err{color:#ff9c7a}.host{font-size:24px;font-weight:700;color:#efe8da;margin:4px 0 8px}</style></head>
 <body><form method="post" action="/approve"><h1>Foundry Claude Bridge</h1>
 <p><b>${name}</b> wants to use your Foundry bridge. Approve it only if you just added this connector in Claude yourself.</p>
+<p>After you approve, you go back to:</p><p class="host">${host}</p>
 ${error ? `<p class="err">${escape(error)}</p>` : ""}
 <input type="hidden" name="request" value="${id}">
 <label>Approval passphrase<input type="password" name="passphrase" autocomplete="current-password" autofocus required></label>
@@ -101,6 +113,7 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
     const p = this.pending.get(request);
     if (!p) { res.status(400).type("text").send("That approval request has expired. Add the connector again in Claude."); return; }
     const client = lookup(this.clients.data, p.client_id);
+    if (!this.redirectAllowed(p.redirectUri)) { this.pending.delete(request); res.status(400).type("text").send("That return address is not on this bridge's list."); return; }
     const back = (extra) => { const u = new URL(p.redirectUri); for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v); if (p.state) u.searchParams.set("state", p.state); return u.href; };
     if (decision !== "approve") { this.pending.delete(request); this.log("auth", "connection denied by owner"); res.redirect(back({ error: "access_denied", error_description: "The owner denied the connection." })); return; }
     const t = Date.now(); this.attempts = this.attempts.filter(a => t - a < 15 * 60 * 1000);

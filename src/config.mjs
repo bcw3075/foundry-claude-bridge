@@ -4,7 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const CONFIG_PATH = path.join(ROOT, "config.json");
+/* FOUNDRY_BRIDGE_CONFIG names another config file (the tests use their own, so a test run never touches the owner's config.json) */
+export const CONFIG_PATH = process.env.FOUNDRY_BRIDGE_CONFIG ? path.resolve(process.env.FOUNDRY_BRIDGE_CONFIG) : path.join(ROOT, "config.json");
 
 const DEFAULTS = {
   /* where Claude reaches this bridge (the Cloudflare Tunnel route). Used as the OAuth issuer and the MCP resource URL. */
@@ -17,6 +18,8 @@ const DEFAULTS = {
   foundryUser: "Angel Bridge",
   /* that user's Foundry password, if it has one; leave empty for none */
   foundryPassword: "",
+  /* the only addresses a sign-in may return to (0.11.0): Claude's own connector callbacks. Add another client's exact address here to allow it. */
+  allowedRedirects: ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"],
   /* scrypt hash of the passphrase that approves a new Claude connection (set by `npm run setup`) */
   passphrase: null,
   /* let Claude run arbitrary JavaScript in the Foundry client. Off unless the owner turns it on here. */
@@ -114,6 +117,8 @@ const DEFAULTS = {
   bridgeRoot: null,
   bridgeBackupDir: null,
   bridgeNpmCommand: "npm install --omit=dev --no-audit --no-fund",
+  /* run after it when the release pins another Playwright version, whose browser must be fetched too (0.11.0) */
+  bridgeBrowserCommand: "npx playwright install chromium",
   bridgeRestart: true,
   paintMaxPerHour: 30,
   paintMaxGrant: 300,
@@ -133,8 +138,15 @@ const DEFAULTS = {
 
 export function loadConfig() {
   let saved = {};
-  if (fs.existsSync(CONFIG_PATH)) saved = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  if (fs.existsSync(CONFIG_PATH)) {
+    try { saved = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, "")); }
+    catch (e) { throw new Error(`${CONFIG_PATH} can't be read: ${e.message}. Fix that line (a missing comma or quote is the usual cause) and start again.`); }
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error(`${CONFIG_PATH} must hold one JSON object ({ ... }).`);
+  }
   const cfg = { ...DEFAULTS, ...saved };
+  /* the few keys the bridge can't start without the right type */
+  for (const [k, t] of [["publicUrl", "string"], ["port", "number"], ["foundryUrl", "string"], ["foundryUser", "string"], ["dataDir", "string"]]) if (typeof cfg[k] !== t) throw new Error(`"${k}" in ${CONFIG_PATH} must be a ${t}.`);
+  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) throw new Error(`"port" in ${CONFIG_PATH} must be a whole number from 1 to 65535.`);
   cfg.dataDir = path.resolve(ROOT, cfg.dataDir);
   fs.mkdirSync(cfg.dataDir, { recursive: true });
   cfg.publicUrl = cfg.publicUrl.replace(/\/+$/, "");
@@ -145,10 +157,11 @@ export function loadConfig() {
   return cfg;
 }
 
-export function saveConfig(cfg) {
-  const out = { ...cfg };
-  out.dataDir = path.relative(ROOT, cfg.dataDir) || "data";
-  if (out.bridgeRoot === ROOT) delete out.bridgeRoot;
-  if (out.bridgeBackupDir === `${ROOT}-backups`) delete out.bridgeBackupDir;
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(out, null, 2) + "\n");
+/** Writes only `keys` (with cfg's values) over config.json as it is on disk, so the defaults in code stay defaults (0.11.0).
+    Through a .tmp file, so a crash never leaves half a file. */
+export function saveConfig(cfg, keys) {
+  let out = {};
+  try { if (fs.existsSync(CONFIG_PATH)) out = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, "")); } catch { /* loadConfig already refused a broken file */ }
+  for (const k of keys) out[k] = cfg[k];
+  const tmp = CONFIG_PATH + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + "\n"); fs.renameSync(tmp, CONFIG_PATH);
 }

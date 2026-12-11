@@ -16,7 +16,8 @@ import { ApiWorker } from "./worker.mjs";
 import { Painter } from "./painter.mjs";
 import { confirmUpdate } from "./update.mjs";
 
-const cfg = loadConfig();
+let cfg;
+try { cfg = loadConfig(); } catch (e) { console.error(e.message); process.exit(1); }
 const VERSION = "0.10.0";
 if (!cfg.passphrase) { console.error("No approval passphrase set. Run: npm run setup"); process.exit(1); }
 
@@ -71,13 +72,18 @@ app.use((err, req, res, next) => { log("http", `error: ${err.message}`); if (!re
 
 /* Listen on both loopback addresses: cloudflared's "localhost" may resolve to ::1 on Windows, and nothing outside this machine should reach the port directly. */
 const servers = [];
-const listen = (host) => new Promise(res => { const s = app.listen(cfg.port, host, () => { log("http", `listening on http://${host.includes(":") ? "[" + host + "]" : host}:${cfg.port}`); res(s); }); s.on("error", e => { log("http", `can't listen on ${host}: ${e.message}`); res(null); }); });
+/* Express 5 calls listen's callback on failure too (with the error), so the callback's argument decides (0.11.0) */
+const listen = (host) => new Promise(res => { const s = app.listen(cfg.port, host, (err) => {
+  if (err) { log("http", `can't listen on ${host}: ${err.message}`); res(null); return; }
+  log("http", `listening on http://${host.includes(":") ? "[" + host + "]" : host}:${cfg.port}`); res(s); }); });
 for (const h of ["127.0.0.1", "::1"]) { const s = await listen(h); if (s) servers.push(s); }
-if (!servers.length) { console.error("Could not open the port."); process.exit(1); }
+if (!servers.length) { log("http", `could not open port ${cfg.port} (is another copy of the bridge running?): stopping`); process.exit(1); }
 log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "off"}, ui ${cfg.allowUi ? "ALLOWED (" + cfg.uiWorlds.join(", ") + ")" : "off"}, api ${worker.on ? "on (Encounter Builder's API route)" : "off (no anthropicApiKey)"}, admin ${cfg.allowAdmin ? "ALLOWED (module_swap, world_switch, bridge_update)" : "off"}, paint ${painter.hasKey ? "on (" + cfg.paintModel + ")" : "off (no key file)"}`);
-confirmUpdate(cfg, log);   /* the new code is serving: the launcher stops counting starts (0.7.0) */
-foundry.start();
+/* an update counts as good only once the new code serves and its browser has started (0.11.0; 0.7.0 confirmed on serving alone) */
+foundry.start().then(up => { if (up) confirmUpdate(cfg, log); else foundry.onLaunch = () => confirmUpdate(cfg, log); });
 painter.start();   /* with no key file it answers each ask "no key" */
 worker.start();   /* with no key it only answers a Wake Angel press with "no key" on the GM's card */
 const shutdown = async () => { log("http", "stopping"); worker.stop(); painter.stop(); for (const s of servers) s.close(); await sessions?.stopAll(); await foundry.stop(); process.exit(0); };
 process.on("SIGINT", shutdown); process.on("SIGTERM", shutdown);
+/* nothing should get here; if something does, say what before stopping (the Start window starts the bridge again) */
+process.on("unhandledRejection", e => { log("bridge", `stopping on an unexpected error: ${e?.stack ?? e}`); setTimeout(() => process.exit(1), 200); });

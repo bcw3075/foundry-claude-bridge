@@ -17,7 +17,7 @@ const askHidden = async q => { stdout.write(q + ": "); muted = true; try { retur
 const cfg = loadConfig();
 console.log("Foundry Claude Bridge setup. Press Enter to keep a value shown in brackets.\n");
 cfg.publicUrl = (await ask("Public address Claude will use (the tunnel route)", cfg.publicUrl)).replace(/\/+$/, "");
-cfg.port = Number(await ask("Local port to listen on", String(cfg.port)));
+for (;;) { const p = Number(await ask("Local port to listen on", String(cfg.port))); if (Number.isInteger(p) && p >= 1 && p <= 65535) { cfg.port = p; break; } console.log("Use a whole number from 1 to 65535."); }
 cfg.foundryUrl = (await ask("Foundry address on this machine", cfg.foundryUrl)).replace(/\/+$/, "");
 cfg.foundryUser = await ask("Foundry user the bridge joins as (a GM account)", cfg.foundryUser);
 cfg.foundryPassword = await askHidden("That user's Foundry password (press Enter for none; not shown as you type)");
@@ -30,7 +30,7 @@ while (!pass) {
 }
 cfg.passphrase = hashPassphrase(pass);
 rl.close();
-saveConfig(cfg);
+saveConfig(cfg, ["publicUrl", "port", "foundryUrl", "foundryUser", "foundryPassword", "passphrase"]);
 console.log(`\nSaved ${CONFIG_PATH}.`);
 console.log(`Scripts from Claude are ${cfg.allowScripts ? "ALLOWED" : "off"} (allowScripts in config.json).`);
 console.log("Start the bridge with: npm start");
