@@ -11,12 +11,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadConfig, ROOT } from "../src/config.mjs";
+import { planOf, PRICES } from "../src/worker.mjs";
 
 const CEILING = 5, RUNS = 3, MAX_TOKENS = 4000;
 const MODELS = { "claude-sonnet-5-5": "Sonnet 5.5", "claude-opus-5-5": "Opus 5.5" };
 /* dollars per million tokens, checked 2026-11-12: [fresh input, 5-minute cache write, cache read, output]. Sonnet's cache read is listed as
    $0.10 in some places and $0.20 in others: the higher is used, so the ceiling stays safe. */
-const PRICE = { "claude-sonnet-5-5": [2, 2.5, 0.2, 10], "claude-opus-5-5": [4, 5, 0.2, 20] };
+const PRICE = { "claude-sonnet-5-5": [...PRICES["claude-sonnet-5-5"].slice(0, 2), 0.2, PRICES["claude-sonnet-5-5"][3]], "claude-opus-5-5": PRICES["claude-opus-5-5"] };
 const OUT_DIR = path.join(ROOT, "api-test-results"), OUT = path.join(OUT_DIR, "results.json");
 
 const cfg = loadConfig(), key = cfg.anthropicApiKey;
@@ -30,19 +31,13 @@ async function call(model, system, user, maxTokens = MAX_TOKENS) {
   const body = { model, max_tokens: maxTokens, messages: [{ role: "user", content: user }], ...(system ? { system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] } : {}) };
   for (let attempt = 0; ; attempt++) {
     const t0 = Date.now();
-    const res = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify(body) });
+    const res = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(180000) });
     const seconds = (Date.now() - t0) / 1000, json = await res.json().catch(() => ({}));
     if (res.ok) return { seconds, json };
     const msg = json?.error?.message ?? res.statusText;
     if ((res.status === 429 || res.status >= 500) && attempt < 3) { console.log(`  (the API answered ${res.status}: ${msg}; trying again in ${10 * (attempt + 1)} s)`); await sleep(10000 * (attempt + 1)); continue; }
     throw new Error(`The API answered ${res.status}: ${msg}`);
   }
-}
-/* the JSON object in an answer: the whole text, or the first {...} in it (a model may wrap it in a code fence) */
-function planOf(text) {
-  const t = String(text ?? "").trim(); try { return JSON.parse(t); } catch {}
-  const a = t.indexOf("{"), b = t.lastIndexOf("}"); if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch {} }
-  return null;
 }
 
 const out = { started: new Date().toISOString(), ceiling: CEILING, prices: PRICE, models: MODELS, check: null, calls: [], spent: 0, stopped: null };

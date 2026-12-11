@@ -18,7 +18,8 @@ import { confirmUpdate } from "./update.mjs";
 
 let cfg;
 try { cfg = loadConfig(); } catch (e) { console.error(e.message); process.exit(1); }
-const VERSION = "0.10.0";
+/* the version lives in package.json only (0.11.0) */
+const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 if (!cfg.passphrase) { console.error("No approval passphrase set. Run: npm run setup"); process.exit(1); }
 
 /* ---- logging and audit ---- */
@@ -48,7 +49,8 @@ app.disable("x-powered-by");
 app.use((req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
 
 const issuer = new URL(cfg.publicUrl), mcpUrl = new URL("/mcp", cfg.publicUrl);
-const provider = new BridgeAuthProvider(cfg, log);
+let provider;
+try { provider = new BridgeAuthProvider(cfg, log); } catch (e) { log("auth", e.message); process.exit(1); }
 app.use(mcpAuthRouter({
   provider, issuerUrl: issuer, resourceServerUrl: mcpUrl, resourceName: "Foundry Claude Bridge",
   scopesSupported: ["foundry"], serviceDocumentationUrl: new URL("/", cfg.publicUrl)

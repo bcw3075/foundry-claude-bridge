@@ -2,6 +2,8 @@
 
 The owner asked for an in-depth review of the bridge: bugs, weak code, and ways to improve it, written down so a later chat can read the notes and act on them. This file is that review for version 0.9.0.
 
+**Progress (2026-12-11):** 0.11.0 fixes or closes most findings; each Status line says what was done and what was left, and why. 0.10.0 and 0.11.0 also carry fixes kept in the private notes.
+
 **How to use this file.** It is a working list. Each finding has an id (CR-1, CR-2...), a severity, where it is, what is wrong, why it matters, a suggested fix, and how it was checked. Nothing here has been fixed: the review changed no code. When a chat fixes a finding, it changes that finding's **Status** line to `done <date>, <commit>` in place, so the list stays true. Most findings were checked by reading the code, not by running it; each one says which. A second pass on 2026-12-11 (see "The test run" below) installed the packages, confirmed part of CR-3 by running, and added CR-14. Check a finding yourself before you build on it.
 
 **Security notes are kept privately**, not in this public repo.
@@ -35,7 +37,7 @@ No finding in this file is rated High.
 
 ### CR-1 (Medium): the room pick and Ask Angel wait for the fight to end
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: the room pick and Ask Angel are read on every poll while the worker listens to a fight; test "a room pick is answered while a fight is listened to".
 - **Where:** `src/worker.mjs` line 135 (`if (this.running) return;`), lines 138-139 (`roomTick`, `askTick`), lines 158-180 (`run`).
 - **What is wrong:** `tick()` leaves at line 135 while `run()` is going, and `run()` keeps `running` true for as long as any fight wants the API route. `roomTick()` and `askTick()` are called after that line, so neither runs during a listened fight. `describeTick()` was moved above the check in 0.9.0 (line 134, with a comment saying it goes on beside a fight); the other two were not.
 - **Why it matters:** DEVELOPING.md describes the room pick and Ask Angel as working beside a fight. As written, a GM who asks Angel a question in the middle of a monster fight gets no answer until the fight leaves the API route.
@@ -44,7 +46,7 @@ No finding in this file is rated High.
 
 ### CR-2 (Medium): `ui_wait` misses new v1 windows
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: the probe names a v1 window by `id` first, as the snapshot does; an unknown `for` is refused before the first wait; the stub has a v1 window and a check. Unverified live (no v1 window waited for in a real world yet).
 - **Where:** `src/ui.mjs` line 58 (`uiProbe`), line 13 (`uiSnapshot`), lines 227-233 (`wait`).
 - **What is wrong:** the probe names a v1 window by `app.appId ?? app.id` (a number such as `42`), and the snapshot names the same window by `app.id ?? app.appId` (a string such as `app-42`). `wait()` takes the probe's new ids and asks the snapshot for only those ids. For a v1 window the two never match, so the snapshot comes back empty and `ui_wait` for `dialog` or `window` runs to its timeout even though the window opened.
 - **Why it matters:** many PF2e and module windows are still v1. A test that waits for one of them waits the full time and then reports nothing happened.
@@ -53,7 +55,7 @@ No finding in this file is rated High.
 
 ### CR-3 (Medium): start-up is not guarded, and an update is confirmed too early
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: a browser that won't start is tried again every 30 s (reason in `/health`), an update is confirmed only once the browser has started, `bridge_update` runs `bridgeBrowserCommand` when the release moves Playwright (and puts the old files back if it fails), and an unhandled rejection is logged before the bridge stops. Tests for the Playwright step; the start retry is by reading.
 - **Where:** `src/server.mjs` lines 78-79; `src/foundry.mjs` lines 128-139 (`start`); `src/update.mjs` lines 100-104; `src/launch.mjs` lines 20-31.
 - **What is wrong:** three things that add up.
   1. `foundry.start()` (server.mjs line 79) is not awaited and has no `catch`. `join()` inside it is guarded, but `chromium.launch`, `newContext` and `newPage` (foundry.mjs lines 131-133) are not. If any of them throws, the promise is rejected with nobody listening, and Node ends the process. There is no `unhandledRejection` handler.
@@ -65,7 +67,7 @@ No finding in this file is rated High.
 
 ### CR-4 (Medium): `npm test` can lose the owner's `config.json`
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: `FOUNDRY_BRIDGE_CONFIG` names the config file; the tests use `test/.config.json` and check that `config.json` is untouched; README says to run tests in a separate clone.
 - **Where:** `test/run.mjs` lines 19-20 (reads the real file into memory, then overwrites it), line 720 (puts it back in `finally`); `README.md` line 56.
 - **What is wrong:** the test run writes its own settings over `config.json` in the repo root and keeps the real one only in memory. If the run is killed (the window is closed, the PC restarts, Ctrl+C at the wrong moment), `finally` never runs and the real file is gone.
 - **Why it matters:** in an install folder, `config.json` holds the owner's passphrase hash, the Foundry sign-in and the keys. The README tells people to run `npm test` and gives no warning.
@@ -74,7 +76,7 @@ No finding in this file is rated High.
 
 ### CR-5 (Medium): setup freezes every default into `config.json`
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: `saveConfig(cfg, keys)` writes only setup's keys over the file as it was (through a .tmp file); setup checks the port. The model and price tables now live in one place in `src/worker.mjs` (`MODELS`, `PRICES`, `modelFor`, `priceFor`). Test "setup's save keeps the defaults out of the file". Setup itself was not run interactively. Note: a config.json already frozen by an earlier setup keeps its old values; remove those lines by hand to go back to the defaults.
 - **Where:** `src/config.mjs` lines 135-146 (`loadConfig`) and 148-154 (`saveConfig`); `src/setup.mjs` lines 17, 20, 33; `docs/DEVELOPING.md` lines 11 and 124.
 - **What is wrong:** `loadConfig` returns the defaults merged with the saved file, and `saveConfig` writes that whole object back. So one run of `npm run setup` (also the documented way out of a lost passphrase) writes every default into the file: model names, prices, limits, the update address, the npm command, the three gates, and some paths made absolute. From then on a later release's new default is silently overridden by the old saved value.
 - **Why it matters:** it defeats the point of having defaults in code. It is also why `src/worker.mjs` repeats the model table and the price table in four places each (lines 193, 246, 282, 310 and 208, 259, 289, 311) instead of trusting the config. DEVELOPING.md says setup does not write these keys; it does.
@@ -84,7 +86,7 @@ No finding in this file is rated High.
 
 ### CR-6 (Low): the bridge's browser is never started again
 
-- **Status:** open.
+- **Status:** mostly done 2026-12-11, 0.11.0: a dead browser is started again, the watchdog's reads have a 10 s limit and a tick is skipped while one is still running, finished in-page jobs are dropped after an hour (at most 50 kept). Left as is: a timed-out `evalOn` can't stop work already running in the page (the page has no way to cancel it).
 - **Where:** `src/foundry.mjs` lines 128-139 (`start`), 168-182 (`check`), 63-74 (the in-page job list).
 - **What is wrong:**
   1. `start()` runs once and returns at once when `this.browser` is set. There is no `disconnected` handler on the browser, so if Chromium itself dies (not just the page), the watchdog's `join()` fails every 15 seconds for ever.
@@ -97,7 +99,7 @@ No finding in this file is rated High.
 
 ### CR-7 (Low): two session starts can launch two browsers
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: launches share one promise and the close handler checks it is the current browser; test "two session starts at once launch one browser".
 - **Where:** `src/sessions.mjs` lines 87-96 (`launch`).
 - **What is wrong:** `launch()` checks `this.browser`, then awaits `chromium.launch`. Two `session start` calls that arrive together both pass the check and both launch; the first browser is overwritten and left running with nothing holding it. Also, the `disconnected` handler sets `this.browser = null` without checking that the browser that closed is the current one.
 - **Suggested fix:** keep the launch promise (`this.launching ??= chromium.launch(...)`) and await it; in the handler use `if (this.browser === b)`.
@@ -105,7 +107,7 @@ No finding in this file is rated High.
 
 ### CR-8 (Low): damaged files stop the bridge with a raw error
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: a damaged `config.json`, `clients.json` or `tokens.json` stops the bridge with one plain line saying what to do; the start-up keys are type-checked; a stored passphrase hash in another shape is refused instead of throwing; setup writes through a .tmp file. Test for the damaged config.
 - **Where:** `src/auth.mjs` line 27 (`JsonStore`), lines 17-23 (`checkPassphrase`); `src/config.mjs` line 136.
 - **What is wrong:** `JSON.parse` on `config.json`, `data/clients.json` and `data/tokens.json` has no guard, so a damaged or hand-edited file stops the bridge with a stack trace, on every restart. `checkPassphrase` throws on a stored hash that is not in the expected shape. Config values are not checked for type at all. The two stores are already saved safely (to a `.tmp` file, then renamed, line 28); `config.json` is written in place by setup (`src/config.mjs` line 153), and it is the file people edit by hand, so it is the likely one to break.
 - **Suggested fix:** on a parse error, say which file is damaged and what to do (for `config.json`: the line and column from the error; for the two stores: move the file aside and approve the connector again). Check the types of the handful of config keys that matter at start-up and name the bad key. Have setup write `config.json` through a `.tmp` file too.
@@ -113,7 +115,7 @@ No finding in this file is rated High.
 
 ### CR-9 (Low): logs without limit, and small faults in the painter, worker and updater
 
-- **Status:** open.
+- **Status:** mostly done 2026-12-11, 0.11.0: logs move to `<name>.1` past `logMaxMB` (20); the painter's ledger counting every try is now explained in a comment (on purpose: it guards against a request loop); the painter's done list is capped; one model helper; the worker backs off on a repeated fault and logs it once; `last-update.json` is written before the files. Left: the look limit stays in memory (documented as such), and `src/launch.mjs`'s rollback npm line, because `bridge_update` never replaces the launcher: changing it needs a session on the server.
 - **Where and what:**
   - `src/server.mjs` lines 24-28: `bridge.log` and `audit.log` are only ever appended to. Nothing rotates or trims them.
   - `src/painter.mjs` line 175: `record(cost)` writes a paint's cost to the ledger before each try, so failed tries count in `spentToday`, while `spent` (line 118) counts only successes. If that is on purpose (a failed request may still be charged), a comment should say so.
@@ -126,7 +128,7 @@ No finding in this file is rated High.
 
 ### CR-10 (Low): small faults in the tools
 
-- **Status:** open.
+- **Status:** mostly done 2026-12-11, 0.11.0: `journal_get` finds secret sections by class and leaves other sections alone (test); `ui_wait` refuses an unknown target at once. Left by choice: `journal_search` stays a full read (fine at this world's size), and the map tools' `new Function` stays (it works and is tested; rewriting it would risk the map tools for readability only).
 - **Where and what:**
   - `src/tools.mjs` line 265 (`journal_get`): a GM secret is marked only when the tag is exactly `<section class="secret"`, so a section with another class first, or an id before the class, is not marked; and every `</section>` is turned into "[end secret]", secret or not.
   - `journal_search` strips the HTML of every page on every call; fine for a small world, slow for a large one.
@@ -136,7 +138,7 @@ No finding in this file is rated High.
 
 ### CR-11 (Low): docs that no longer match the code
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: README says what each gate opens, lists `fight_wait` and `fight_plan`, describes `bridge_update`, the .cmd versus `npm start`, and the optional keys and their costs; DEVELOPING.md's counts, release steps and setup lines are current; the version now lives in `package.json` only.
 - **Where and what:**
   - `README.md` line 5: "Nothing in it deletes documents, changes settings or installs modules." With `allowAdmin`, `module_swap` replaces and removes a module's files, `world_switch` stops and starts worlds, and `bridge_update` replaces the program. With `allowScripts`, a script can do anything a GM can. The sentence should say what is true with the gates off and what each gate opens.
   - `README.md` line 46: the tool list leaves out `fight_wait` and `fight_plan`.
@@ -150,7 +152,7 @@ No finding in this file is rated High.
 
 ### CR-12 (Low): the doc check cannot fail, and other docs hide drift from it
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: it searches only code, strips a trailing `?`, keeps an `EXTERNAL` list, and exits 1 on any miss (0 at 0.11.0).
 - **Where:** `tools/doccheck.py` (all of it; the file loop is lines 9-13, the last three lines print the result).
 - **What is wrong:**
   1. Run on main it prints "434 names checked in docs/DEVELOPING.md; 14 not found" and exits 0. The release rule allows two missing names (a header name and a Foundry call). Of the other twelve, seven are optional-argument names written with a trailing question mark, which the script does not strip; one is a piece of a backup folder pattern; one is an ordinary word in backticks; three look like names from Foundry or another module and may be real drift. Run the script to see them. They are left out of this file on purpose (see point 2).
@@ -161,7 +163,7 @@ No finding in this file is rated High.
 
 ### CR-13 (Low): the tests
 
-- **Status:** open.
+- **Status:** partly done 2026-12-11, 0.11.0: the missing cases were added as each finding was fixed (v1 windows, a room pick during a fight, sign-in refusals, the Playwright step, a taken port, a damaged config); `tools/api-test.mjs` imports `planOf` and the prices from `src/worker.mjs` and its fetch has a time limit. Left: splitting the script onto `node --test` with system-picked ports (a large rewrite of a suite that passes; worth doing when it next gets in the way).
 - **Where:** `test/run.mjs` (725 lines, 34 of them over 300 characters), `test/stub-foundry.mjs`, `tools/api-test.mjs`.
 - **What is wrong:**
   - It is one script that runs top to bottom with fixed ports (8790, 30999), `process.exit` inside `finally`, and no way to run one part. A failure early on hides everything after it, and a busy port fails the whole run.
@@ -172,7 +174,7 @@ No finding in this file is rated High.
 
 ### CR-14 (Low to Medium): a taken port is reported as "listening"
 
-- **Status:** open.
+- **Status:** done 2026-12-11, 0.11.0: the listen callback's argument decides, and a bridge that opens no address stops with "could not open port"; test "a second bridge on a taken port stops and says why".
 - **Where:** `src/server.mjs` lines 74-76.
 - **What is wrong:** the code passes a callback to `app.listen` and treats the callback as "the port is open". Express 5 also calls that callback when listening fails, with the error as its argument. So when the port is taken, the callback logs "listening on ..." and hands back the server; only then does the `error` handler log "can't listen". The dead server is counted, so the "Could not open the port" exit on line 76 can never happen, and the bridge carries on with no port open: it joins Foundry and starts the API worker and the painter.
 - **Why it matters:** the likely way to hit it is starting the bridge twice (two Start windows). The second copy looks healthy in its window, signs in to Foundry as the same user, and runs a second worker and painter beside the first. The two workers then retire each other until someone presses Wake Angel, and nothing in either window says why. The same wrong "listening" line appears on a PC without IPv6, right before the true "can't listen on ::1" line.

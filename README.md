@@ -2,7 +2,13 @@
 
 A small program that runs on the same computer as Foundry VTT and gives Claude a set of tools inside your world: read and send chat, roll dice, look up actors, scenes, tokens, combat and journals, and drive the Lythara Survey Sheet map module. It keeps its own hidden browser logged into Foundry as a GM user, and exposes the tools to Claude as a custom connector (MCP over HTTPS, OAuth sign-in).
 
-Nothing in it deletes documents, changes settings or installs modules. Running arbitrary scripts is off unless you turn it on in `config.json`, and so are the test sessions (hidden sign-ins as two test accounts, with real mouse and keyboard input and screenshots, for testing modules without a visible browser). Every call is written to `data/audit.log`.
+With its gates off (the default), nothing in it deletes documents, changes settings or installs anything. Each gate in `config.json` opens more, and only you turn them on:
+
+- `allowScripts`: `run_script`, which can do anything a GM can in the world, deleting documents and changing settings included.
+- `allowUi`: the test sessions (hidden sign-ins as two test accounts, with real mouse and keyboard input and screenshots, for testing modules without a visible browser).
+- `allowAdmin`: `module_swap` (replaces an installed module's files with a release from your listed sources), `world_switch` (stops and starts worlds) and `bridge_update` (replaces the bridge's own program with a release).
+
+Every call is written to `data/audit.log`.
 
 ## What you need
 
@@ -21,7 +27,7 @@ Nothing in it deletes documents, changes settings or installs modules. Running a
    npm run setup
    ```
    `setup` asks for: the public address (e.g. `https://bridge.yourdomain.com`), the local port (8787), Foundry's local address (`http://localhost:30000`), the bridge's Foundry user, its Foundry password if it has one, and an **approval passphrase**. The passphrase is what you type in the browser when you add the connector in Claude; it is stored only as a hash.
-3. Start it: `npm start` (or double-click `start-bridge.cmd`). The window shows `joined "<world>" as <user>` once it's in. Leave it running; a world restart is handled by itself.
+3. Start it: double-click `start-bridge.cmd` (it restarts the bridge after an update and rolls a broken update back; `npm start` runs the bridge once, without either). The window shows `joined "<world>" as <user>` once it's in. Leave it running; a world restart is handled by itself.
 4. In Cloudflare: Networking → Tunnels → your tunnel → Routes → Add route → Published application: subdomain `bridge`, your domain, service `http://localhost:8787`.
 5. Check `https://bridge.yourdomain.com/health` in a browser: `{"ok":true,"foundry":"ready",...}`.
 
@@ -43,17 +49,25 @@ Task Scheduler → Create Basic Task → "Foundry Bridge" → trigger **When I l
 
 ## Tools
 
-`foundry_status`, `chat_read`, `chat_send`, `roll`, `actors_list`, `actor_get`, `scenes_list`, `scene_activate`, `scene_view`, `tokens_list`, `token_move`, `combat_get`, `journal_search`, `journal_get`, `map_sheet_create`, `map_sheet_render`, `map_exploration_sync`, `map_sheet_export`, `map_sheet_apply`, `job_status`, `run_script` when scripts are allowed, with `allowUi`: `session`, `ui_act`, `ui_read`, `ui_look`, `ui_wait`, `client_tools`, and with `allowAdmin`: `module_swap`, `world_switch`, `bridge_update` (0.7.0: installs a release of the bridge itself from `bridgeUpdateZip`, which must start with one of `swapSources`, given the zip's sha256; it backs up what it replaces, never touches `config.json`, `data/`, `secrets/` or `node_modules/`, and restarts through the Start window's loop).
+`foundry_status`, `chat_read`, `chat_send`, `roll`, `actors_list`, `actor_get`, `scenes_list`, `scene_activate`, `scene_view`, `tokens_list`, `token_move`, `combat_get`, `journal_search`, `journal_get`, `map_sheet_create`, `map_sheet_render`, `map_exploration_sync`, `map_sheet_export`, `map_sheet_apply`, `job_status`, `fight_wait` and `fight_plan` (a chat thinking for the Lythara Encounter Builder's monsters), `run_script` when scripts are allowed, with `allowUi`: `session`, `ui_act`, `ui_read`, `ui_look`, `ui_wait`, `client_tools`, and with `allowAdmin`: `module_swap`, `world_switch`, `bridge_update` (0.7.0: installs a release of the bridge itself from `bridgeUpdateZip`, which must start with one of `swapSources`, given the zip's sha256; it backs up what it replaces, never touches `config.json`, `data/`, `secrets/` or `node_modules/`, and restarts through the Start window's loop).
 
 The test sessions run in a second hidden browser, separate from the bridge's own page, one sign-in per account with its own cookie. `session` refuses to start for an account that is already logged in somewhere, so it never logs you out of a tab. The bridge's own page (or whichever page the Lythara Encounter Builder names as its runner) only takes input or a reload with `force: true`, and never while that module is running a monster turn.
 
 ## Updating
 
-Replace the files (keep `config.json` and `data/`), run `npm install`, restart the bridge. If the tool list changed, remove and re-add the connector in Claude.
+With `allowAdmin` on, Claude installs a release with `bridge_update` (it needs the release zip's sha256, backs up what it replaces, and restarts through `start-bridge.cmd`). By hand: replace the files (keep `config.json`, `data/` and `secrets/`), run `npm install`, restart the bridge. If the tool list changed, remove and re-add the connector in Claude.
+
+## Optional keys (each costs money on its own account)
+
+- `anthropicApiKey` in `config.json`: the API worker thinks for the Lythara Encounter Builder's monsters, answers its room pick and Ask Angel, and reads the map generator's "describe it", through the Claude API (billed per call; `apiMaxCallsPerHour` caps it).
+- `notionApiKey` in `config.json`: a read-only Notion integration's key, for Ask Angel's two Notion lookups.
+- A Google image key in `secrets/google-image-key.txt`: the painter paints the map generator's floors (billed per picture; `paintMaxPerHour` caps requests).
+
+None of them is ever logged, audited or shown by a tool.
 
 ## Testing without Foundry
 
-`npm test` runs the bridge against a stub Foundry and checks the OAuth handshake and every tool. It needs Playwright's Chromium (`npx playwright install chromium`).
+`npm test` runs the bridge against a stub Foundry and checks the OAuth handshake and every tool. It needs Playwright's Chromium (`npx playwright install chromium`). It uses its own config file (`test/.config.json`), so it never touches yours, but run it in a separate clone rather than your install folder anyway: it starts a second bridge on port 8790.
 
 ## Changing the code
 See [docs/DEVELOPING.md](docs/DEVELOPING.md): how it works, what it relies on, testing and releasing.

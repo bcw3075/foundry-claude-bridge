@@ -15,8 +15,9 @@ export function hashPassphrase(pass) {
   return `scrypt$${salt}$${hash}`;
 }
 export function checkPassphrase(pass, stored) {
-  if (!stored || typeof pass !== "string") return false;
-  const [, salt, hash] = stored.split("$");
+  if (typeof stored !== "string" || typeof pass !== "string") return false;
+  const [kind, salt, hash] = stored.split("$");
+  if (kind !== "scrypt" || !salt || !hash) return false;   /* a stored hash in another shape: run npm run setup again */
   const got = crypto.scryptSync(pass.normalize("NFKC"), salt, 64);
   const want = Buffer.from(hash, "base64url");
   return got.length === want.length && crypto.timingSafeEqual(got, want);
@@ -24,7 +25,12 @@ export function checkPassphrase(pass, stored) {
 
 /** JSON file store with atomic writes; small enough to rewrite whole. */
 class JsonStore {
-  constructor(file, init) { this.file = file; this.data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : init; }
+  constructor(file, init) {
+    this.file = file;
+    if (!fs.existsSync(file)) { this.data = init; return; }
+    try { this.data = JSON.parse(fs.readFileSync(file, "utf8")); }
+    catch (e) { throw new Error(`${file} is damaged (${e.message}). Move it aside and start again; then approve the connector in Claude again.`); }
+  }
   save() { const tmp = this.file + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2)); fs.renameSync(tmp, this.file); }
 }
 
