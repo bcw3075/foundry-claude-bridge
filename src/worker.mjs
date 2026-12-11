@@ -132,7 +132,8 @@ export class ApiWorker {
     if (this.foundry.state !== "ready") return;
     /* the map generator's reading goes on beside a fight, and without Encounter Builder (0.9.0) */
     this.describeTick().catch(e => this.log("api", `describe failed: ${e.message}`));
-    if (this.running) return;
+    /* a room pick and Ask Angel are answered beside a listened fight too (0.11.0): while it listens, the module is there */
+    if (this.running) { this.roomTick().catch(e => this.log("api", `room pick failed: ${e.message}`)); this.askTick().catch(e => this.log("api", `Ask Angel failed: ${e.message}`)); return; }
     const w = await this.foundry.eval(apiWantedIn);
     if (!w?.module || !w.ok) return;
     this.roomTick().catch(e => this.log("api", `room pick failed: ${e.message}`));

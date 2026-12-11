@@ -55,7 +55,8 @@ export function uiSnapshot({ maxChars = 1500, windows = true, ids = null, all = 
 function uiProbe({ selector = null, text = null } = {}) {
   const ids = [];
   for (const app of (window.foundry?.applications?.instances?.values?.() ?? [])) ids.push(String(app.id ?? ids.length));
-  for (const app of Object.values(window.ui?.windows ?? {})) ids.push(String(app.appId ?? app.id ?? ids.length));
+  /* the same id uiSnapshot gives a window (a v1 window has both: the string id wins), or ui_wait never finds a new v1 window (0.11.0) */
+  for (const app of Object.values(window.ui?.windows ?? {})) ids.push(String(app.id ?? app.appId ?? ids.length));
   const last = window.game?.messages?.contents?.at?.(-1);
   return {
     windowIds: ids, lastMessage: last?.id ?? null,
@@ -218,6 +219,7 @@ export async function look(client, { region = "screen", title, selector, maxWidt
 
 /** Wait for a dialog, any window, a chat message, a scene change, a selector, a text, or any visible change on screen. */
 export async function wait(client, { for: what, selector, text, maxSeconds = 30, frames = false, since } = {}) {
+  if (!["dialog", "window", "chat", "scene", "selector", "text", "screen"].includes(what)) throw new Error(`unknown wait target "${what}"`);
   const t0 = Date.now(), deadline = t0 + Math.min(maxSeconds, 90) * 1000;
   const start = await client.eval(uiProbe, { selector, text });
   let last = what === "screen" ? await look(client, { maxWidth: 400, quality: 40 }) : null;

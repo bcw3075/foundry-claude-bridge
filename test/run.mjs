@@ -294,6 +294,11 @@ try {
   waiting = call("ui_wait", { target: "gm", for: "text", text: "LATER", maxSeconds: 10 });
   await new Promise(x => setTimeout(x, 500)); await script("document.body.insertAdjacentHTML('beforeend', '<p>LATER</p>'); return 1", "gm");
   r = await waiting; check("ui_wait text", r.ok && r.data.happened && r.data.found === "LATER", r.text);
+  /* an old-style (v1) window: a number appId and a string id (0.11.0) */
+  waiting = call("ui_wait", { target: "gm", for: "window", maxSeconds: 10 });
+  await new Promise(x => setTimeout(x, 500)); await script("const el = document.createElement('div'); el.className = 'app window-app'; el.innerHTML = '<h1 class=\"window-title\">Old Window</h1><p>v1 body</p>'; document.body.appendChild(el); ui.windows[42] = { appId: 42, id: 'app-42', title: 'Old Window', popOut: true, element: el, constructor: { name: 'FormApplication' } }; return 1", "gm");
+  r = await waiting; check("ui_wait window sees a new v1 window", r.ok && r.data.happened && r.data.windows?.[0]?.title === "Old Window" && r.data.windows[0].kind === "v1", r.text.slice(0, 200));
+  await script("ui.windows[42].element.remove(); delete ui.windows[42]; return 1", "gm");
   r = await call("ui_wait", { target: "gm", for: "dialog", maxSeconds: 1 }); check("ui_wait times out cleanly", r.ok && r.data.happened === false && r.data.waitedSeconds >= 1, r.text);
 
   /* guards: world, runner's page, busy turn, runner setting */
@@ -473,6 +478,18 @@ try {
     d = await desc();
     check("api worker: a description past the hourly cap is answered with why, with no call made", d.answers[1]?.seq === 702 && /5 API calls in the last hour/.test(d.answers[1]?.meta?.failed ?? "") && (await apiCalls()).length === before + 1, JSON.stringify(d.answers[1] ?? null).slice(0, 200));
     await call("run_script", { code: "window.__stubDescribe.ask = null; return 1" }); }
+  /* 0.11.0: a room pick is answered while a fight is on the API route (Wake Angel clears the cap) */
+  { const room = async () => (await call("run_script", { code: "return JSON.parse(JSON.stringify(window.__stubRoom))" })).data;
+    await apiMode("room"); await setApi("a.event = null; a.want = true");
+    await waitFor(async () => (await call("foundry_status")).data?.api?.listening === true);
+    const listening = (await call("foundry_status")).data?.api?.listening === true;
+    const n0 = (await room()).answers.length;
+    await call("run_script", { code: "window.__stubRoom.ask = { kind: 'room', sceneId: 's1', scene: 'Map', seq: 503, model: 'sonnet', system: 'stub room prompt', ask: { rooms: [{ room: 1 }, { room: 2 }] } }; return 1" });
+    await waitFor(async () => (await room()).answers.length > n0);
+    const st = (await call("foundry_status")).data?.api, rm = await room();
+    /* the cap is used up by now, so the answer is the cap's reason: what matters is that it comes while the fight is listened to (0.10.0 gave none until the fight ended) */
+    check("api worker: a room pick is answered while a fight is listened to", listening && rm.answers.at(-1)?.seq === 503 && /5 calls in the last hour/.test(rm.answers.at(-1)?.meta?.failed ?? ""), JSON.stringify({ listening, st, last: rm.answers.at(-1) ?? null }).slice(0, 300));
+    await call("run_script", { code: "window.__stubRoom.ask = null; return 1" }); }
   await setApi("a.want = false; a.event = null"); await apiMode("ok");
   r = await call("foundry_status"); check("foundry_status shows the API worker", r.ok && r.data.api?.key === true && typeof r.data.api?.callsLastHour === "number" && r.data.api?.notion === true && !JSON.stringify(r.data).includes(KEY) && !JSON.stringify(r.data).includes(NKEY), JSON.stringify(r.data.api));
   const hl = await (await fetch(PUB + "/health")).json(); check("health says whether the API is on, nothing more", ["listening", "ready", "stopped"].includes(hl.api) && !JSON.stringify(hl).includes(KEY), JSON.stringify(hl));
