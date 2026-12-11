@@ -116,7 +116,7 @@ const DEFAULTS = {
      release changes package.json or package-lock.json, and whether the bridge restarts itself after (its Start window's loop starts it again) */
   bridgeRoot: null,
   bridgeBackupDir: null,
-  bridgeNpmCommand: "npm install --omit=dev --no-audit --no-fund",
+  bridgeNpmCommand: "npm install --omit=dev --ignore-scripts --no-audit --no-fund",
   /* run after it when the release pins another Playwright version, whose browser must be fetched too (0.11.0) */
   bridgeBrowserCommand: "npx playwright install chromium",
   bridgeRestart: true,

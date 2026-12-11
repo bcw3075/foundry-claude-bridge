@@ -20,6 +20,31 @@ export function allowedSource(url, sources) {
   return (sources ?? []).some(p => { if (!p) return false; let q; try { q = new URL(p).href; } catch { return false; } if (!q.endsWith("/")) q += "/"; return href.startsWith(q); });
 }
 
+/** A GitHub address's home: "owner/repo" and the branch it reads from ("main", or "release" for a release download), or null for any other host. */
+export function githubHome(url) {
+  let u; try { u = new URL(url); } catch { return null; }
+  const s = u.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  if (u.protocol !== "https:" || s.length < 3) return null;
+  if (u.hostname === "raw.githubusercontent.com") {
+    const branch = s[2] === "refs" && s[3] === "heads" ? s[4] : s[2];
+    return { repo: `${s[0]}/${s[1]}`.toLowerCase(), branch };
+  }
+  if (u.hostname === "github.com" && s[2] === "releases" && s[3] === "download") return { repo: `${s[0]}/${s[1]}`.toLowerCase(), branch: "release" };
+  if (u.hostname === "github.com" && s[2] === "raw") return { repo: `${s[0]}/${s[1]}`.toLowerCase(), branch: s[3] === "refs" && s[4] === "heads" ? s[5] : s[3] };
+  return null;
+}
+/** Whether `url` comes from the same repo as `home`, from its main branch or a release (0.12.0). Not a GitHub home: no extra rule. */
+export function sameHome(url, home) {
+  const h = githubHome(home); if (!h) return true;
+  const u = githubHome(url); return !!u && u.repo === h.repo && (u.branch === "main" || u.branch === "release");
+}
+
+/** Whether every part of a zip path lands on Windows as written (0.12.0): no ":" (a hidden stream), no trailing dot or space (dropped),
+    no reserved device name, no control or <>"|?* characters, no "~<digit>" (a short name could stand for another file). */
+export function windowsSafe(name) {
+  return String(name).split("/").every(s => s && !/[:<>"|?*\x00-\x1f]/.test(s) && !/[. ]$/.test(s) && !/~\d/.test(s) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i.test(s));
+}
+
 /* ---------- a small zip reader (stored and deflated entries; no zip64, no encryption) ---------- */
 const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 export function crc32(buf) { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
@@ -43,6 +68,7 @@ export function readZip(buf, { maxBytes = 300 * 1024 * 1024, maxFiles = 10000 } 
     const name = raw.replace(/\\/g, "/");
     if (name.endsWith("/")) continue;
     if (name.startsWith("/") || /^[a-zA-Z]:/.test(name) || name.split("/").some(s => s === ".." || s === "")) throw new Error(`That zip has an unsafe file name: ${JSON.stringify(raw)}.`);
+    if (!windowsSafe(name)) throw new Error(`That zip has a file name Windows would change or treat specially: ${JSON.stringify(raw)}.`);
     if (flags & 1) throw new Error("That zip is encrypted.");
     total += usize; if (total > maxBytes) throw new Error(`That zip unpacks to more than ${Math.round(maxBytes / 1048576)} MB.`);
     if (buf.readUInt32LE(local) !== 0x04034b50) throw new Error("That zip's file headers are damaged.");
@@ -87,12 +113,21 @@ const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, "0");
 export async function download(url, { timeoutMs = 60000, maxBytes = 200 * 1024 * 1024 } = {}) {
   const u = new URL(url);
   if (u.hostname === "raw.githubusercontent.com") u.searchParams.set("bridge", String(Date.now()));
-  const r = await fetch(u, { signal: AbortSignal.timeout(timeoutMs), headers: { "cache-control": "no-cache", "user-agent": "foundry-claude-bridge" } });
+  const opts = { signal: AbortSignal.timeout(timeoutMs), headers: { "cache-control": "no-cache", "user-agent": "foundry-claude-bridge" }, redirect: "manual" };
+  let r = await fetch(u, opts);
+  /* one redirect, and only to GitHub's own file hosts (a release download goes there); anything else is refused, since the allow-list judged the first address only (0.12.0) */
+  if (r.status >= 300 && r.status < 400) {
+    const to = (() => { try { return new URL(r.headers.get("location") ?? "", u); } catch { return null; } })();
+    if (!to || to.protocol !== "https:" || !/(^|\.)githubusercontent\.com$/.test(to.hostname)) throw new Error(`${url} redirects to ${to?.host ?? "an unknown place"}, which the bridge doesn't follow.`);
+    r = await fetch(to, opts);
+  }
   if (!r.ok) throw new Error(`${url} answered ${r.status}.`);
-  if (Number(r.headers.get("content-length") ?? 0) > maxBytes) throw new Error(`${url} is larger than ${Math.round(maxBytes / 1048576)} MB.`);
-  const buf = Buffer.from(await r.arrayBuffer());
-  if (buf.length > maxBytes) throw new Error(`${url} is larger than ${Math.round(maxBytes / 1048576)} MB.`);
-  return buf;
+  const big = () => new Error(`${url} is larger than ${Math.round(maxBytes / 1048576)} MB.`);
+  if (Number(r.headers.get("content-length") ?? 0) > maxBytes) throw big();
+  /* read it in pieces and stop at the limit, rather than hold all of it first */
+  const parts = []; let n = 0;
+  for await (const chunk of r.body ?? []) { n += chunk.length; if (n > maxBytes) { r.body.cancel?.().catch?.(() => {}); throw big(); } parts.push(Buffer.from(chunk)); }
+  return Buffer.concat(parts);
 }
 
 let swapping = false;
@@ -118,12 +153,17 @@ export async function swapModule(cfg, { id, manifest, zip, sha256: want, clean =
     let zipUrl = zip, manifestUrl = null, manifestVersion = null;
     if (!zipUrl) {
       manifestUrl = manifest || cur.manifest;
+      /* only the module's own repo, from main or a release (0.12.0): a zip elsewhere under the same account doesn't qualify */
+      if (manifestUrl && cur.manifest && !sameHome(manifestUrl, cur.manifest)) throw new Error(`The manifest ${JSON.stringify(manifestUrl)} isn't from ${id}'s own repo's main branch (${cur.manifest}).`);
       if (!allowed(manifestUrl)) throw new Error(`The manifest ${manifestUrl ? JSON.stringify(manifestUrl) : "(none in the installed module.json)"} isn't from an allowed source (${sources}).`);
       const man = parseJson(await download(new URL(manifestUrl).href, { maxBytes: 1024 * 1024 }));
       if (man.id !== id) throw new Error(`That manifest is for "${man.id}", not "${id}".`);
       zipUrl = man.download; manifestVersion = man.version ?? null;
     }
     if (!allowed(zipUrl)) throw new Error(`The zip ${JSON.stringify(zipUrl)} isn't from an allowed source (${sources}).`);
+    if (cur.manifest && !sameHome(zipUrl, cur.manifest)) throw new Error(`The zip ${JSON.stringify(zipUrl)} isn't from ${id}'s own repo's main branch or releases.`);
+    /* the zip's hash is required (0.12.0): only the exact zip named is installed; a dry run says what it is */
+    if (!dryRun && !/^[0-9a-fA-F]{64}$/.test(String(want ?? ""))) throw new Error("Give the zip's sha256 (a dryRun shows it): module_swap installs only the exact zip named.");
     zipUrl = new URL(zipUrl).href;
     const buf = await download(zipUrl, { timeoutMs: 120000 });
     const zipSha = sha256(buf);
@@ -145,7 +185,8 @@ export async function swapModule(cfg, { id, manifest, zip, sha256: want, clean =
     let backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${cur.version}`);
     for (let n = 2; fs.existsSync(backup); n++) backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${cur.version}-${n}`);
     fs.cpSync(target, backup, { recursive: true, errorOnExist: true, force: false });
-    const short = present.filter(r => { try { return fs.statSync(path.join(backup, ...r.split("/"))).size !== fs.statSync(path.join(target, ...r.split("/"))).size; } catch { return true; } });
+    /* the backup is compared file by file by hash, not size (0.12.0) */
+    const short = present.filter(r => { try { return sha256(fs.readFileSync(path.join(backup, ...r.split("/")))) !== sha256(fs.readFileSync(path.join(target, ...r.split("/")))); } catch { return true; } });
     if (short.length) throw new Error(`The backup in ${backup} doesn't match the folder (${short.slice(0, 5).join(", ")}). Nothing was changed.`);
     log("admin", `module_swap ${id}: backup ${backup}`);
 

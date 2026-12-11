@@ -8,10 +8,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase } from "../src/auth.mjs";
-import { playwrightIn } from "../src/update.mjs";
-import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf } from "../src/worker.mjs";
+import { playwrightIn, noScripts } from "../src/update.mjs";
+import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
 import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost } from "../src/painter.mjs";
-import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword } from "../src/admin.mjs";
+import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -115,6 +115,14 @@ try {
   check("refresh rotates tokens", !!ref.access_token && ref.access_token !== tok.access_token && ref.refresh_token !== tok.refresh_token);
   const old = await fetch(PUB + "/mcp", { method: "POST", headers: { authorization: "Bearer " + tok.access_token, "content-type": "application/json" }, body: "{}" });
   check("old access token no longer works", old.status === 401, `status ${old.status}: ${(await old.text()).slice(0, 120)}`);
+  /* wrong passphrases are counted per caller (0.12.0): a stranger's tries don't lock the owner out */
+  { const page = await fetch(authUrl);
+    check("the consent page can't be framed and posts only to the bridge or Claude", page.headers.get("x-frame-options") === "DENY" && /frame-ancestors 'none'/.test(page.headers.get("content-security-policy") ?? "") && /form-action 'self' https:\/\/claude\.ai/.test(page.headers.get("content-security-policy") ?? ""), page.headers.get("content-security-policy"));
+    const rid = (await page.text()).match(/name="request" value="([^"]+)"/)?.[1];
+    const post = (pass, ip) => fetch(PUB + "/approve", { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded", "x-forwarded-for": ip }, body: new URLSearchParams({ request: rid, passphrase: pass, decision: "approve" }) });
+    const st = []; for (let i = 0; i < 9; i++) st.push((await post("wrong " + i, "203.0.113.5")).status);
+    const owner = await post(PASS, "203.0.113.9");
+    check("a stranger's wrong tries lock only the stranger out", st.slice(0, 8).every(x => x === 200) && st[8] === 429 && owner.status === 302 && new URL(owner.headers.get("location")).searchParams.get("code"), `${st.join(",")} then ${owner.status}`); }
   /* stricter checks on client ids and tokens (0.10.0): names every object answers must never count as a client or a token */
   const tokFile = path.join(dataDir, "tokens.json"), cliFile = path.join(dataDir, "clients.json");
   const before = fs.readFileSync(tokFile, "utf8") + fs.readFileSync(cliFile, "utf8");
@@ -618,6 +626,19 @@ try {
     const be = Buffer.from("péw\r\n", "utf16le"); be.swap16();
     check("admin: the password file is read as Windows saves it", rd(Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from("péw\r\n")])) === "péw" && rd(Buffer.concat([Buffer.from([0xFE, 0xFF]), be])) === "péw" && rd(Buffer.from("p w ")) === "p w "
       && /save it again as UTF-8/.test(rd(Buffer.from([0x70, 0xE9, 0x77]))) && /empty/.test(rd(Buffer.from("\r\n")))); }
+  { const RAW = "https://raw.githubusercontent.com/someone/mod-a/main/module.json";
+    check("admin: a module's release must come from its own repo's main branch or a release (0.12.0)",
+      sameHome("https://raw.githubusercontent.com/someone/mod-a/main/dist/mod-a.zip", RAW) && sameHome("https://raw.githubusercontent.com/someone/mod-a/refs/heads/main/x.zip", RAW)
+      && sameHome("https://github.com/someone/mod-a/releases/download/v1/mod-a.zip", RAW) && sameHome("https://raw.githubusercontent.com/SomeOne/Mod-A/main/x.zip", RAW)
+      && !sameHome("https://raw.githubusercontent.com/someone/mod-b/main/x.zip", RAW) && !sameHome("https://raw.githubusercontent.com/someone/mod-a/other-branch/x.zip", RAW)
+      && !sameHome("https://raw.githubusercontent.com/someone/mod-a/main/../../mod-b/main/x.zip", RAW) && !sameHome("http://raw.githubusercontent.com/someone/mod-a/main/x.zip", RAW)
+      && !sameHome("https://example.com/someone/mod-a/main/x.zip", RAW) && sameHome("http://127.0.0.1/x.zip", "http://127.0.0.1/y.json"));
+    check("bridge_update installs packages without their scripts, whatever the npm line (0.12.0)", noScripts("npm install --omit=dev") === "npm install --omit=dev --ignore-scripts" && noScripts("npm ci --ignore-scripts") === "npm ci --ignore-scripts"
+      && noScripts('"C:\\Program Files\\nodejs\\npm.cmd" install') === '"C:\\Program Files\\nodejs\\npm.cmd" install --ignore-scripts' && noScripts('"/usr/bin/node" -e "x"') === '"/usr/bin/node" -e "x"'); }
+  check("admin: zip names Windows would change or treat specially are refused (0.12.0)", windowsSafe("scripts/main.mjs") && windowsSafe("lang/en-GB.json") && windowsSafe("a b/c.d.txt")
+    && !windowsSafe("x.js:hidden") && !windowsSafe("data./x") && !windowsSafe("x ") && !windowsSafe("CON") && !windowsSafe("dir/nul.txt") && !windowsSafe("CONFIG~1.JSO") && !windowsSafe("a|b") && !windowsSafe("a\u0001b"));
+  { const logged = [], w = new ApiWorker({ anthropicApiKey: "sk-ant-x\nsecond-line-value", notionApiKey: "secret_ok_value_123" }, {}, (a, m) => logged.push(m), () => {});
+    check("a key with a line break is not used, and its value is never logged (0.12.0)", w.key === null && w.notion === "secret_ok_value_123" && logged.length === 1 && /anthropicApiKey/.test(logged[0]) && !logged.join(" ").includes("second-line"), logged.join(" | ")); }
   check("admin: version compare and the secret scrub", newer("14.371", "13.351") && !newer("14.369", "14.369") && newer("14.10", "14.9") && scrub("a pw b pw", "pw") === "a [hidden] b [hidden]");
   const adminTools = (await client.listTools()).tools.map(t => t.name);
   check("admin tools listed with allowAdmin", adminTools.includes("module_swap") && adminTools.includes("world_switch"));
@@ -633,7 +654,7 @@ try {
   check("module_swap refuses a zip whose hash isn't the one asked for", !r.ok && /sha256/.test(r.text) && modFile("scripts/main.mjs") === "// 0.1.0\n", r.text);
   r = await call("module_swap", { id: "test-mod", manifest: "http://127.0.0.1:30999/elsewhere/module.json" });
   check("module_swap refuses a source not in swapSources", !r.ok && /allowed source/.test(r.text), r.text);
-  r = await call("module_swap", { id: "test-mod", zip: GH + "/test-mod/wrong-id.zip" });
+  r = await call("module_swap", { id: "test-mod", zip: GH + "/test-mod/wrong-id.zip", sha256: crypto.createHash("sha256").update(stub.files.get("/test-mod/wrong-id.zip")).digest("hex") });
   check("module_swap refuses a zip for another module", !r.ok && /other-mod/.test(r.text) && modFile("old.txt") === "only in 0.1.0", r.text);
   r = await call("module_swap", { id: "test-mod", manifest: GH + "/../elsewhere/module.json" });
   check("module_swap refuses a source that leaves swapSources through ..", !r.ok && /allowed source/.test(r.text), r.text);
@@ -642,12 +663,14 @@ try {
     check("module_swap refuses a module folder that is a link", !r.ok && /link/.test(r.text), r.text); }
   r = await call("module_swap", { id: "no-such-mod" });
   check("module_swap only replaces installed modules", !r.ok && /installed/.test(r.text), r.text);
+  r = await call("module_swap", { id: "test-mod" });
+  check("module_swap needs the zip's sha256 (0.12.0)", !r.ok && /sha256/.test(r.text) && modFile("scripts/main.mjs") === "// 0.1.0\n", r.text);
   r = await call("module_swap", { id: "test-mod", sha256: relSha });
   const bdirs = fs.existsSync(BACKUPS) ? fs.readdirSync(BACKUPS) : [];
   check("module_swap backs up, swaps, cleans and hash-checks every file", r.ok && r.data.ok && r.data.verified === 3 && r.data.files === 3 && r.data.removed.includes("old.txt") && !r.data.mismatched.length
     && modFile("scripts/main.mjs") === "// 0.2.0\n" && modFile("lang/en.json") === "{\"a\":1}" && modFile("old.txt") === null && JSON.parse(modFile("module.json")).version === "0.2.0", r.text.slice(0, 400));
   check("module_swap's backup holds the old folder whole", bdirs.length === 1 && /-test-mod-0\.1\.0$/.test(bdirs[0]) && fs.readFileSync(path.join(BACKUPS, bdirs[0], "old.txt"), "utf8") === "only in 0.1.0" && fs.readFileSync(path.join(BACKUPS, bdirs[0], "scripts", "main.mjs"), "utf8") === "// 0.1.0\n", bdirs.join(","));
-  r = await call("module_swap", { id: "test-mod", clean: false, zip: GH + "/test-mod/test-mod.zip" });
+  r = await call("module_swap", { id: "test-mod", clean: false, zip: GH + "/test-mod/test-mod.zip", sha256: relSha });
   check("module_swap again (same release, by zip) is clean", r.ok && r.data.ok && r.data.from === "0.2.0" && fs.readdirSync(BACKUPS).length === 2, r.text.slice(0, 200));
 
   /* ---- bridge_update (0.7.0) ---- */

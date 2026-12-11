@@ -63,7 +63,8 @@ export class BridgeAuthProvider {
     if (dropped) { this.log("auth", `dropped ${dropped} stored entr${dropped === 1 ? "y" : "ies"} with no client`); this.clients.save(); this.tokens.save(); }
     this.pending = new Map();   /* authorization requests awaiting the passphrase */
     this.codes = new Map();     /* issued authorization codes */
-    this.attempts = [];         /* passphrase attempt timestamps, for rate limiting */
+    this.attempts = new Map();  /* wrong passphrase times by caller address (0.12.0: one list for all let a stranger lock the owner out) */
+    this.posts = new Map();     /* /approve posts by caller address, for a rate limit */
     this.clientsStore = {
       getClient: id => lookup(this.clients.data, id),
       registerClient: client => {
@@ -92,8 +93,15 @@ export class BridgeAuthProvider {
     while (this.pending.size >= 200) this.pending.delete(this.pending.keys().next().value);
     const id = rand(16);
     this.pending.set(id, { client_id: client.client_id, ...params, created: now() });
-    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    this.pageHeaders(res);
     res.end(this.consentPage(id, client));
+  }
+
+  /** The consent page may not be framed by another site, and may only post to the bridge and return to a listed address. */
+  pageHeaders(res) {
+    const back = [...new Set((this.cfg.allowedRedirects ?? []).map(u => { try { return new URL(u).origin; } catch { return null; } }).filter(Boolean))].join(" ");
+    res.setHeader("Content-Type", "text/html; charset=utf-8"); res.setHeader("X-Frame-Options", "DENY"); res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Content-Security-Policy", `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${back}; frame-ancestors 'none'; base-uri 'none'`);
   }
 
   consentPage(id, client, error = "") {
@@ -116,15 +124,22 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
   /* POST /approve from the consent page */
   async handleApprove(req, res) {
     const { request, passphrase, decision } = req.body ?? {};
+    /* every answer from here is about this one request: at most 30 posts per caller in 15 minutes */
+    const ip = String(req.ip ?? "?"), t = Date.now(), win = 15 * 60 * 1000;
+    const recent = (map, key) => { const l = (map.get(key) ?? []).filter(a => t - a < win); if (l.length) map.set(key, l); else map.delete(key); return l; };
+    if (this.posts.size > 5000) this.posts.clear();
+    const posted = recent(this.posts, ip); posted.push(t); this.posts.set(ip, posted);
+    if (posted.length > 30) { res.status(429).type("text").send("Too many attempts. Wait 15 minutes."); return; }
     const p = this.pending.get(request);
     if (!p) { res.status(400).type("text").send("That approval request has expired. Add the connector again in Claude."); return; }
     const client = lookup(this.clients.data, p.client_id);
     if (!this.redirectAllowed(p.redirectUri)) { this.pending.delete(request); res.status(400).type("text").send("That return address is not on this bridge's list."); return; }
     const back = (extra) => { const u = new URL(p.redirectUri); for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v); if (p.state) u.searchParams.set("state", p.state); return u.href; };
     if (decision !== "approve") { this.pending.delete(request); this.log("auth", "connection denied by owner"); res.redirect(back({ error: "access_denied", error_description: "The owner denied the connection." })); return; }
-    const t = Date.now(); this.attempts = this.attempts.filter(a => t - a < 15 * 60 * 1000);
-    if (this.attempts.length >= 8) { res.status(429).type("text").send("Too many attempts. Wait 15 minutes."); return; }
-    if (!checkPassphrase(passphrase, this.cfg.passphrase)) { this.attempts.push(t); this.log("auth", "wrong passphrase"); res.setHeader("Content-Type", "text/html; charset=utf-8"); res.end(this.consentPage(request, client, "That passphrase is wrong.")); return; }
+    /* 8 wrong tries per caller in 15 minutes, and 200 from everyone together (a guard against many addresses guessing at once) */
+    const mine = recent(this.attempts, ip), all = [...this.attempts.values()].reduce((n, l) => n + l.filter(a => t - a < win).length, 0);
+    if (mine.length >= 8 || all >= 200) { res.status(429).type("text").send("Too many attempts. Wait 15 minutes."); return; }
+    if (!checkPassphrase(passphrase, this.cfg.passphrase)) { if (this.attempts.size > 5000) this.attempts.clear(); mine.push(t); this.attempts.set(ip, mine); this.log("auth", "wrong passphrase"); this.pageHeaders(res); res.end(this.consentPage(request, client, "That passphrase is wrong.")); return; }
     this.pending.delete(request);
     const code = rand(32);
     this.codes.set(code, { ...p, created: now() });

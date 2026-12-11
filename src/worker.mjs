@@ -122,10 +122,12 @@ export function failureWords(status, message = "") {
 export class ApiWorker {
   constructor(cfg, foundry, log, audit) {
     this.cfg = cfg; this.foundry = foundry; this.log = log; this.audit = audit;
-    this.key = typeof cfg.anthropicApiKey === "string" && cfg.anthropicApiKey.trim() ? cfg.anthropicApiKey.trim() : null;
+    /* a key must be one printable word (0.12.0): anything else (a pasted line break, a space) would make fetch throw with the key in its words */
+    const word = (k, name) => { if (typeof k !== "string" || !k.trim()) return null; if (/^[\x21-\x7e]{10,400}$/.test(k.trim())) return k.trim(); log("api", `"${name}" in config.json is not in the right shape (one line, no spaces): it is not used`); return null; };
+    this.key = word(cfg.anthropicApiKey, "anthropicApiKey");
     this.timer = null; this.running = false; this.stopped = null; this.lastWake = null; this.generation = null; this.system = null; this.cursor = 0;
     this.calls = []; this.seen = new Set(); this.spent = 0; this.joined = null; this.wakeJoin = null; this.roomSeen = new Set(); this.roomBusy = false; this.askSeen = new Set(); this.askBusy = false; this.describeSeen = new Set(); this.describeBusy = false;
-    this.notion = typeof cfg.notionApiKey === "string" && cfg.notionApiKey.trim() ? cfg.notionApiKey.trim() : null;   /* read-only, the owner's; never logged, audited or sent anywhere but Notion */
+    this.notion = word(cfg.notionApiKey, "notionApiKey");   /* read-only, the owner's; never logged, audited or sent anywhere but Notion */
     this.retryMs = Math.max(0, Number(cfg.apiRetryMs ?? 5000));
   }
   get on() { return !!this.key; }
@@ -360,7 +362,8 @@ export class ApiWorker {
     const base = String(this.cfg.notionUrl || "https://api.notion.com/v1").replace(/\/$/, ""), id = String(input?.id ?? "").replace(/[^0-9a-fA-F-]/g, "");
     const get = async (path, body = null) => {
       const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000);
-      try { const res = await fetch(`${base}${path}`, { method: body ? "POST" : "GET", redirect: "error", signal: ctl.signal, headers: { authorization: `Bearer ${this.notion}`, "notion-version": NOTION_VERSION, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      try { const res = await fetch(`${base}${path}`, { method: body ? "POST" : "GET", redirect: "error", signal: ctl.signal, headers: { authorization: `Bearer ${this.notion}`, "notion-version": NOTION_VERSION, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) })
+          .catch(e => { throw new Error(ctl.signal.aborted ? "Notion gave no answer within 20 seconds" : `Notion couldn't be reached (${String(e?.cause?.code ?? e?.name ?? "network error").slice(0, 40)})`); });
         const json = await res.json().catch(() => ({})); if (!res.ok) { const e = new Error(res.status === 401 ? "Notion refused the key: check \"notionApiKey\" in the bridge's config.json" : res.status === 404 ? "Notion has no page by that id that this key may read (share the page with the integration)" : `Notion answered ${res.status}${json?.message ? ` (${String(json.message).slice(0, 120)})` : ""}`); throw e; }
         return json; } finally { clearTimeout(timer); }
     };
@@ -398,7 +401,7 @@ export class ApiWorker {
       const limit = Math.max(10, timeoutS ?? (Number(this.cfg.apiTimeoutS) || 60)), t0 = Date.now(), ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), limit * 1000);
       let res, json; this.calls.push(Date.now());
       try { res = await fetch(url, { method: "POST", redirect: "error", signal: ctl.signal, headers: { "x-api-key": this.key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body }); json = await res.json().catch(() => ({})); }
-      catch (e) { clearTimeout(timer); if (attempt < 2) { await sleep(this.retryMs * (attempt + 1)); continue; } const err = new Error(ctl.signal.aborted ? `no answer within ${limit} seconds` : String(e?.cause?.code ?? e?.message ?? e)); err.status = 0; throw err; }
+      catch (e) { clearTimeout(timer); if (attempt < 2) { await sleep(this.retryMs * (attempt + 1)); continue; } const err = new Error(ctl.signal.aborted ? `no answer within ${limit} seconds` : `the API couldn't be reached (${String(e?.cause?.code ?? e?.name ?? "network error").slice(0, 40)})`); err.status = 0; throw err; }   /* never the raw message: it can quote a header */
       clearTimeout(timer);
       if (res.ok) return { seconds: (Date.now() - t0) / 1000, json };
       const msg = json?.error?.message ?? res.statusText ?? "";

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { exec } from "node:child_process";
-import { allowedSource, readZip, download, walk } from "./admin.mjs";
+import { allowedSource, sameHome, readZip, download, walk } from "./admin.mjs";
 
 const sha256 = buf => crypto.createHash("sha256").update(buf).digest("hex");
 /* the owner's files, the installed packages, the Start window's batch files (cmd reads a running batch file as it goes) and the launcher that
@@ -18,6 +18,8 @@ const LAST = "last-update.json";
 /** The Playwright version a package-lock.json pins (its browser must match it), or null. */
 export const playwrightIn = text => { try { return JSON.parse(String(text)).packages?.["node_modules/playwright"]?.version ?? null; } catch { return null; } };
 const stamp = () => { const d = new Date(), z = n => String(n).padStart(2, "0"); return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`; };
+/* packages are installed without their install scripts (0.12.0; none of the bridge's packages has one), whatever the config's npm line says */
+export const noScripts = cmd => /(^|[\s"'\/\\])npm(\.cmd)?["']?\s/.test(String(cmd)) && !/--ignore-scripts/.test(cmd) ? `${cmd} --ignore-scripts` : cmd;
 const run = (cmd, cwd, ms) => new Promise(res => exec(cmd, { cwd, timeout: ms, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (e, out, err) => res({ ok: !e, code: e?.code ?? 0, tail: String(err || out || "").trim().split(/\r?\n/).slice(-6).join("\n") })));
 
 /** The release's files: the zip's top folder dropped when it has one, package.json there naming this program. */
@@ -66,6 +68,7 @@ export async function updateBridge(cfg, { sha256: want, zip, dryRun = false }, l
   if (!/^[0-9a-fA-F]{64}$/.test(String(want ?? ""))) throw new Error("Give the release zip's sha256: the bridge installs only the exact zip named.");
   const url = zip ?? cfg.bridgeUpdateZip;
   if (!allowedSource(url, cfg.swapSources)) throw new Error(`The zip ${JSON.stringify(url)} isn't from an allowed source (${(cfg.swapSources ?? []).join(", ") || "none: add swapSources to config.json"}).`);
+  if (!sameHome(url, cfg.bridgeUpdateZip)) throw new Error(`The zip ${JSON.stringify(url)} isn't from the bridge's own repo's main branch or releases (${cfg.bridgeUpdateZip}).`);
   if (updating) throw new Error("An update is already running.");
   updating = true;
   try {
@@ -108,7 +111,7 @@ export async function updateBridge(cfg, { sha256: want, zip, dryRun = false }, l
       const mismatched = changed.filter(f => sha256(fs.readFileSync(path.join(root, f.name))) !== sha256(f.data)).map(f => f.name);
       if (mismatched.length) throw new Error(`${mismatched.length} file(s) didn't read back as written: ${mismatched.slice(0, 5).join(", ")}.`);
       if (npm) {
-        const r = await run(cfg.bridgeNpmCommand, root, 10 * 60 * 1000);
+        const r = await run(noScripts(cfg.bridgeNpmCommand), root, 10 * 60 * 1000);
         report.npmResult = { ok: r.ok, code: r.code, tail: r.tail };
         if (!r.ok) throw new Error(`${cfg.bridgeNpmCommand} failed (${r.code}): ${r.tail}`);
       }
@@ -121,7 +124,7 @@ export async function updateBridge(cfg, { sha256: want, zip, dryRun = false }, l
       const left = undo();
       /* the old files are back: so is the old record (a crash mid-undo leaves the new one, and the launcher puts the files back) */
       if (!left.length) try { if (prevRecord) fs.writeFileSync(lastFile, prevRecord); else fs.rmSync(lastFile, { force: true }); } catch { /* the launcher's count then decides */ }
-      const npmUndo = npm ? await run(cfg.bridgeNpmCommand, root, 10 * 60 * 1000).then(r => r.ok ? " The old packages were installed again." : ` Installing the old packages failed too (${r.tail}): node_modules may be half new.`) : "";
+      const npmUndo = npm ? await run(noScripts(cfg.bridgeNpmCommand), root, 10 * 60 * 1000).then(r => r.ok ? " The old packages were installed again." : ` Installing the old packages failed too (${r.tail}): node_modules may be half new.`) : "";
       log("admin", `bridge_update failed: ${e.message}; ${left.length ? `${left.length} file(s) NOT put back` : "old files put back"}`);
       if (left.length) throw new Error(`${e.message} ${left.length} file(s) couldn't be put back from the backup (${backup}): ${left.slice(0, 5).join(", ")}. The bridge may not start: copy them back from the backup.${npmUndo}`);
       throw new Error(`${e.message} The old files were put back (backup ${backup}); the bridge keeps running ${report.from}.${npmUndo}`);
