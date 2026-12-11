@@ -28,6 +28,17 @@ class JsonStore {
   save() { const tmp = this.file + ".tmp"; fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2)); fs.renameSync(tmp, this.file); }
 }
 
+/* Lookup tables keyed by what a caller sends: no inherited keys, and only records that belong to a client count (0.10.0). */
+const table = () => Object.create(null);
+const isRecord = r => !!r && typeof r === "object" && typeof r.client_id === "string" && r.client_id.length > 0;
+/** Copy a loaded object into a plain table, keeping only well-formed records; returns [table, dropped]. */
+const cleanTable = (obj) => { const t = table(); let dropped = 0; for (const [k, v] of Object.entries(obj && typeof obj === "object" ? obj : {})) { if (isRecord(v)) t[k] = v; else dropped++; } return [t, dropped]; };
+/** Two resource addresses match the way the SDK's bearer check matches them: fragment and one trailing slash aside. */
+const comparable = v => { try { const u = new URL(String(v)); u.hash = ""; return u.href.endsWith("/") ? u.href.slice(0, -1) : u.href; } catch { return null; } };
+const sameResource = (a, b) => comparable(a) !== null && comparable(a) === comparable(b);
+/** The record stored under key, only when it is the table's own, well-formed entry. */
+const lookup = (t, key) => typeof key === "string" && Object.hasOwn(t, key) && isRecord(t[key]) ? t[key] : undefined;
+
 const escape = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 export class BridgeAuthProvider {
@@ -35,11 +46,20 @@ export class BridgeAuthProvider {
     this.cfg = cfg; this.log = log;
     this.clients = new JsonStore(path.join(cfg.dataDir, "clients.json"), {});
     this.tokens = new JsonStore(path.join(cfg.dataDir, "tokens.json"), { access: {}, refresh: {} });
+    /* every token is for this bridge's own /mcp address */
+    this.resource = new URL("/mcp", cfg.publicUrl).href;
+    let dropped = 0, n;
+    [this.clients.data, n] = cleanTable(this.clients.data); dropped += n;
+    const raw = this.tokens.data && typeof this.tokens.data === "object" ? this.tokens.data : {};
+    this.tokens.data = { access: table(), refresh: table() };
+    [this.tokens.data.access, n] = cleanTable(raw.access); dropped += n;
+    [this.tokens.data.refresh, n] = cleanTable(raw.refresh); dropped += n;
+    if (dropped) { this.log("auth", `dropped ${dropped} stored entr${dropped === 1 ? "y" : "ies"} with no client`); this.clients.save(); this.tokens.save(); }
     this.pending = new Map();   /* authorization requests awaiting the passphrase */
     this.codes = new Map();     /* issued authorization codes */
     this.attempts = [];         /* passphrase attempt timestamps, for rate limiting */
     this.clientsStore = {
-      getClient: id => this.clients.data[id],
+      getClient: id => lookup(this.clients.data, id),
       registerClient: client => {
         const full = { ...client, client_id: rand(16), client_id_issued_at: now() };
         /* keep the store small: one Claude registration per redirect set is plenty */
@@ -80,7 +100,7 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
     const { request, passphrase, decision } = req.body ?? {};
     const p = this.pending.get(request);
     if (!p) { res.status(400).type("text").send("That approval request has expired. Add the connector again in Claude."); return; }
-    const client = this.clients.data[p.client_id];
+    const client = lookup(this.clients.data, p.client_id);
     const back = (extra) => { const u = new URL(p.redirectUri); for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v); if (p.state) u.searchParams.set("state", p.state); return u.href; };
     if (decision !== "approve") { this.pending.delete(request); this.log("auth", "connection denied by owner"); res.redirect(back({ error: "access_denied", error_description: "The owner denied the connection." })); return; }
     const t = Date.now(); this.attempts = this.attempts.filter(a => t - a < 15 * 60 * 1000);
@@ -108,15 +128,21 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
   }
 
   async exchangeRefreshToken(client, refreshToken, scopes, resource) {
-    const r = this.tokens.data.refresh[refreshToken];
-    if (!r || r.client_id !== client.client_id) throw new InvalidGrantError("Unknown refresh token.");
+    const r = lookup(this.tokens.data.refresh, refreshToken);
+    if (!r || typeof client?.client_id !== "string" || r.client_id !== client.client_id) throw new InvalidGrantError("Unknown refresh token.");
+    /* check before rotating, so a refused request leaves the caller's tokens working */
+    if (resource && !sameResource(resource.href, this.resource)) throw new InvalidRequestError("resource does not match.");
     delete this.tokens.data.refresh[refreshToken];
-    if (r.access) delete this.tokens.data.access[r.access];
-    if (resource && r.resource && resource.href !== r.resource) throw new InvalidRequestError("resource does not match.");
+    if (typeof r.access === "string" && Object.hasOwn(this.tokens.data.access, r.access)) delete this.tokens.data.access[r.access];
     return this.issue(client.client_id, scopes?.length ? scopes : r.scopes, r.resource);
   }
 
   issue(client_id, scopes, resource) {
+    if (typeof client_id !== "string" || !client_id || !lookup(this.clients.data, client_id)) throw new InvalidGrantError("Unknown client.");
+    if (scopes === undefined || scopes === null) scopes = [];
+    if (!Array.isArray(scopes) || !scopes.every(s => typeof s === "string")) throw new InvalidRequestError("Bad scope.");
+    if (resource !== undefined && resource !== null && !sameResource(resource, this.resource)) throw new InvalidRequestError("resource does not match.");
+    resource = this.resource;
     const access = rand(32), refresh = rand(32), exp = now() + this.cfg.accessTokenTtl;
     this.tokens.data.access[access] = { client_id, scopes, resource, expires: exp };
     this.tokens.data.refresh[refresh] = { client_id, scopes, resource, access, created: now() };
@@ -125,20 +151,22 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
   }
 
   async verifyAccessToken(token) {
-    const a = this.tokens.data.access[token];
-    if (!a) throw new InvalidTokenError("Unknown token.");
-    if (a.expires <= now()) throw new InvalidTokenError("Token expired.");
+    const a = lookup(this.tokens.data.access, token);
+    if (!a || typeof a.resource !== "string") throw new InvalidTokenError("Unknown token.");
+    if (typeof a.expires !== "number" || a.expires <= now()) throw new InvalidTokenError("Token expired.");
     return { token, clientId: a.client_id, scopes: a.scopes ?? [], expiresAt: a.expires, resource: a.resource ? new URL(a.resource) : undefined };
   }
 
   async revokeToken(client, { token }) {
-    if (this.tokens.data.access[token]?.client_id === client.client_id) delete this.tokens.data.access[token];
-    if (this.tokens.data.refresh[token]?.client_id === client.client_id) delete this.tokens.data.refresh[token];
-    this.tokens.save();
+    if (typeof client?.client_id !== "string") return;
+    let changed = false;
+    if (lookup(this.tokens.data.access, token)?.client_id === client.client_id) { delete this.tokens.data.access[token]; changed = true; }
+    if (lookup(this.tokens.data.refresh, token)?.client_id === client.client_id) { delete this.tokens.data.refresh[token]; changed = true; }
+    if (changed) this.tokens.save();
   }
 
   /** Forget every token, so each Claude connection must be approved again. */
-  revokeAll() { this.tokens.data = { access: {}, refresh: {} }; this.tokens.save(); }
+  revokeAll() { this.tokens.data = { access: table(), refresh: table() }; this.tokens.save(); }
 
   prune() {
     const t = now();

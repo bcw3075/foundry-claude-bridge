@@ -93,6 +93,24 @@ try {
   check("refresh rotates tokens", !!ref.access_token && ref.access_token !== tok.access_token && ref.refresh_token !== tok.refresh_token);
   const old = await fetch(PUB + "/mcp", { method: "POST", headers: { authorization: "Bearer " + tok.access_token, "content-type": "application/json" }, body: "{}" });
   check("old access token no longer works", old.status === 401, `status ${old.status}: ${(await old.text()).slice(0, 120)}`);
+  /* stricter checks on client ids and tokens (0.10.0): names every object answers must never count as a client or a token */
+  const tokFile = path.join(dataDir, "tokens.json"), cliFile = path.join(dataDir, "clients.json");
+  const before = fs.readFileSync(tokFile, "utf8") + fs.readFileSync(cliFile, "utf8");
+  const form = (url, body) => fetch(url, { method: "POST", redirect: "manual", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(body) });
+  const odd = ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"];
+  const got = [];
+  for (const w of odd) {
+    for (const body of [{ grant_type: "refresh_token", refresh_token: w, client_id: w, scope: "foundry" }, { grant_type: "refresh_token", refresh_token: w, client_id: w }, { grant_type: "refresh_token", refresh_token: w, client_id: reg.client_id }, { grant_type: "authorization_code", code: w, code_verifier: verifier, client_id: w }]) {
+      const res = await form(asm.token_endpoint, body); const j = await res.json().catch(() => ({})); got.push(`${w}:${body.grant_type}:${body.client_id === w ? "odd" : "real"}:${res.status}${j.access_token ? ":TOKEN" : ""}`);
+    }
+    const asBearer = await fetch(PUB + "/mcp", { method: "POST", headers: { authorization: "Bearer " + w, "content-type": "application/json" }, body: "{}" }); got.push(`${w}:bearer:${asBearer.status}`);
+    if (asm.revocation_endpoint) { const rv = await form(asm.revocation_endpoint, { token: w, client_id: w }); got.push(`${w}:revoke:${rv.status}`); }
+    const az = await fetch(`${asm.authorization_endpoint}?response_type=code&client_id=${encodeURIComponent(w)}&redirect_uri=${encodeURIComponent("https://claude.ai/api/mcp/auth_callback")}&code_challenge=${challenge}&code_challenge_method=S256`, { redirect: "manual" }); got.push(`${w}:authorize:${az.status}`);
+  }
+  check("odd names are never a client or a token", !got.some(g => /TOKEN|:200$/.test(g.replace(/revoke:200$/, "revoke:ok"))) && got.filter(g => /:bearer:/.test(g)).every(g => g.endsWith(":401")), got.join(" "));
+  check("…and the token and client files are unchanged", fs.readFileSync(tokFile, "utf8") + fs.readFileSync(cliFile, "utf8") === before);
+  const refScope = await (await form(asm.token_endpoint, { grant_type: "refresh_token", refresh_token: ref.refresh_token, client_id: reg.client_id, resource: "http://127.0.0.1:1/elsewhere" })).json();
+  check("a refresh for another address is refused", !refScope.access_token, JSON.stringify(refScope).slice(0, 120));
 
   /* ---- MCP client ---- */
   const client = new Client({ name: "test", version: "1" });
@@ -697,9 +715,12 @@ try {
 
   /* ---- allowUi off (the default): none of the UI tools exist ---- */
   bridge.kill("SIGTERM"); await new Promise(x => setTimeout(x, 800));
+  /* a stored entry with no client is dropped when the bridge loads the file (0.10.0) */
+  { const t = JSON.parse(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")); t.access.stray = { scopes: [], expires: 9e9 }; t.refresh.stray2 = { created: 1 }; fs.writeFileSync(path.join(dataDir, "tokens.json"), JSON.stringify(t)); }
   fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000 }));
   bridge2 = spawn(process.execPath, ["src/server.mjs"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
   let out2 = ""; bridge2.stdout.on("data", d => { out2 += d; }); bridge2.stderr.on("data", d => { out2 += d; });
+  check("stored entries with no client are dropped on start", await until(() => /dropped 2 stored entries with no client/.test(out2)) && !/stray/.test(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")), out2.split("\n").filter(l => /\[auth\]/.test(l)).join(" | "));
   check("bridge restarts with ui off", await until(() => /joined "PF2 Test" as Angel Bridge/.test(out2)) && /ui off/.test(out2), out2.split("\n").slice(-2).join(" | "));
   const client2 = new Client({ name: "test", version: "1" });
   await client2.connect(new StreamableHTTPClientTransport(new URL(PUB + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + ref.access_token } } }));
