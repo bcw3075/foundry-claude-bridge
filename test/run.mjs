@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startStub } from "./stub-foundry.mjs";
-import { hashPassphrase } from "../src/auth.mjs";
+import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
 import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost } from "../src/painter.mjs";
@@ -113,6 +113,8 @@ try {
   check("code can't be used twice", !reuse.access_token, reuse.error);
   const ref = await (await fetch(asm.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tok.refresh_token, client_id: reg.client_id }) })).json();
   check("refresh rotates tokens", !!ref.access_token && ref.access_token !== tok.access_token && ref.refresh_token !== tok.refresh_token);
+  { const tf = fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8");
+    check("tokens are stored by hash only", !tf.includes(ref.access_token) && !tf.includes(ref.refresh_token) && tf.includes(tokenKey(ref.access_token)), tf.slice(0, 120)); }
   const old = await fetch(PUB + "/mcp", { method: "POST", headers: { authorization: "Bearer " + tok.access_token, "content-type": "application/json" }, body: "{}" });
   check("old access token no longer works", old.status === 401, `status ${old.status}: ${(await old.text()).slice(0, 120)}`);
   /* wrong passphrases are counted per caller (0.12.0): a stranger's tries don't lock the owner out */
@@ -152,9 +154,12 @@ try {
   let r = await call("foundry_status"); check("foundry_status", r.ok && r.data.connected && r.data.world === "PF2 Test", r.text.slice(0, 100));
   r = await call("chat_send", { text: "Hello from the bridge\nline two", mode: "public" }); check("chat_send public", r.ok && !!r.data.id, r.text);
   r = await call("chat_send", { text: "secret", mode: "whisper", to: ["Gamemaster"] }); check("chat_send whisper", r.ok, r.text);
+  r = await call("chat_send", { text: "Halt!", alias: "Guard" });
+  { const m = (await call("run_script", { code: `const l = [...game.messages]; return l[l.length - 1]` })).data;
+    const all = JSON.stringify(m ?? {}); check("chat_send under another name carries a mark only GMs see", r.ok && /data-visibility=\\?"gm\\?"/.test(all) && /sent by/.test(all), all.slice(0, 300)); }
   r = await call("chat_send", { text: "x", mode: "whisper", to: ["Nobody"] }); check("whisper to unknown user fails cleanly", !r.ok, r.text);
   r = await call("roll", { formula: "2d6+1", mode: "gm" }); check("roll", r.ok && r.data.total >= 3 && r.data.total <= 13, r.text);
-  r = await call("chat_read", { limit: 5 }); check("chat_read", r.ok && r.data.length === 3 && r.data[0].text === "Hello from the bridge\nline two" && r.data[1].whisperTo[0] === "Gamemaster", r.text.slice(0, 200));
+  r = await call("chat_read", { limit: 5 }); check("chat_read", r.ok && r.data.length === 4 && r.data[0].text === "Hello from the bridge\nline two" && r.data[1].whisperTo[0] === "Gamemaster" && r.data[2].speaker === "Guard", r.text.slice(0, 200));
   r = await call("actors_list", { type: "character" }); check("actors_list", r.ok && r.data.length === 1 && r.data[0].hp === "8/8", r.text);
   r = await call("actor_get", { name: "Test Hero" }); check("actor_get", r.ok && r.data.conditions[0] === "Frightened 2" && r.data.ac === 16, r.text.slice(0, 160));
   r = await call("actor_get", { name: "Nobody" }); check("actor_get missing", !r.ok, r.text);
@@ -501,7 +506,7 @@ try {
     await call("run_script", { code: "window.__stubRoom.ask = null; return 1" }); }
   await setApi("a.want = false; a.event = null"); await apiMode("ok");
   r = await call("foundry_status"); check("foundry_status shows the API worker", r.ok && r.data.api?.key === true && typeof r.data.api?.callsLastHour === "number" && r.data.api?.notion === true && !JSON.stringify(r.data).includes(KEY) && !JSON.stringify(r.data).includes(NKEY), JSON.stringify(r.data.api));
-  const hl = await (await fetch(PUB + "/health")).json(); check("health says whether the API is on, nothing more", ["listening", "ready", "stopped"].includes(hl.api) && !JSON.stringify(hl).includes(KEY), JSON.stringify(hl));
+  const hl = await (await fetch(PUB + "/health")).json(); check("health says whether the API is on, nothing more", ["listening", "ready", "stopped"].includes(hl.api) && !JSON.stringify(hl).includes(KEY) && !("error" in hl), JSON.stringify(hl));
 
 
   /* ---- the painter (0.6.0): Angel's Map Generator's paintings through a stand-in for Google's image API ---- */
@@ -593,6 +598,11 @@ try {
     await waitFor(async () => (await answers()).length > 2);
     a = await answers();
     check("painter: a look at a picture outside the module's folder is refused without calling Google", a[2]?.kind === "look" && /module's folder/.test(a[2].res?.failed ?? "") && (await pcalls()).length === nCalls, JSON.stringify(a[2]));
+    await call("run_script", { code: `window.__stubPaint.ask = { kind: 'look', sceneId: '../x', seq: 699, floor: 'ground', src: '${DIR}/sMap1-ground-model-x.jpg', painted: '${DIR}/sMap1-ground-paint-612.png', prompt: 'Look.', world: 'pf2-test', dir: '${DIR}' }; return 1` });
+    await waitFor(async () => (await answers()).length > 3);
+    a = await answers();
+    check("painter: a look whose names aren't the module's is refused like a paint", a[3]?.kind === "look" && /names aren't the module's/.test(a[3].res?.failed ?? "") && (await pcalls()).length === nCalls, JSON.stringify(a[3]));
+    await call("run_script", { code: "window.__stubPaint.answers = window.__stubPaint.answers.filter(x => x.seq !== 699); return 1" });
     await pmode("look500"); nCalls = (await pcalls()).length;
     await ask(615, ", grant: { id: 'g2', extra: 5 }, look: 'Compare.'"); await waitFor(async () => (await answers()).length > 3, 60);
     a = await answers(); lc = (await pcalls()).slice(nCalls); await pmode("ok");
@@ -785,16 +795,26 @@ try {
   check("the Google image key is in no log, audit record or output", !logs.includes(GKEY) && audit.some(a => a.tool === "painter" && a.ok && a.cost > 0));
   check("the admin password is in no log, audit record or output", !logs.includes(stub.adminPassword) && !logs.includes("wrong password") && audit.some(a => a.tool === "world_switch" && a.ok));
   check("audit log has every call", audit.length >= 24 && audit.every(a => a.tool && a.time), `${audit.length} entries`);
+  { const long = audit.find(a => /full text: scripts\/[0-9a-f]{64}\.txt/.test(JSON.stringify(a.args ?? {}))), h = JSON.stringify(long?.args ?? {}).match(/scripts\/([0-9a-f]{64})\.txt/)?.[1];
+    const full = h ? fs.readFileSync(path.join(dataDir, "scripts", h + ".txt"), "utf8") : "";
+    check("a long script's full text is kept, named by its hash", !!long && full.length > 600 && crypto.createHash("sha256").update(full).digest("hex") === h, h ?? "no record"); }
   check("audit records never hold an image", !audit.some(a => JSON.stringify(a).length > 5000), `longest ${Math.max(...audit.map(a => JSON.stringify(a).length))} chars`);
   await client.close();
 
   /* ---- allowUi off (the default): none of the UI tools exist ---- */
   bridge.kill("SIGTERM"); await new Promise(x => setTimeout(x, 800));
   /* a stored entry with no client is dropped when the bridge loads the file (0.10.0) */
-  { const t = JSON.parse(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")); t.access.stray = { scopes: [], expires: 9e9 }; t.refresh.stray2 = { created: 1 }; fs.writeFileSync(path.join(dataDir, "tokens.json"), JSON.stringify(t)); }
+  { const t = JSON.parse(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")); t.access.stray = { scopes: [], expires: 9e9 }; t.refresh.stray2 = { created: 1 };
+    /* a token stored the old way (before 0.13.0) must keep working once stored by hash */
+    t.access.oldStyleTokenAbc123 = { client_id: reg.client_id, scopes: [], resource: PUB + "/mcp", expires: 9e9 }; fs.writeFileSync(path.join(dataDir, "tokens.json"), JSON.stringify(t));
+    /* clients that never connected go after a day */
+    const c = JSON.parse(fs.readFileSync(path.join(dataDir, "clients.json"), "utf8")); for (let i = 0; i < 3; i++) c["unused" + i] = { client_id: "unused" + i, client_id_issued_at: 1, redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }; fs.writeFileSync(path.join(dataDir, "clients.json"), JSON.stringify(c)); }
   fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000 }));
   bridge2 = spawn(process.execPath, ["src/server.mjs"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
   let out2 = ""; bridge2.stdout.on("data", d => { out2 += d; }); bridge2.stderr.on("data", d => { out2 += d; });
+  check("old tokens are stored by hash on start and still work", await until(() => /stored 1 token by hash only/.test(out2) && /listening on/.test(out2)) && !fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8").includes("oldStyleTokenAbc123")
+    && (await fetch(PUB + "/mcp", { method: "POST", headers: { authorization: "Bearer oldStyleTokenAbc123", "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })).status === 200, out2.split("\n").filter(l => /\[auth\]/.test(l)).join(" | "));
+  check("clients that never connected are forgotten after a day", /forgot 3 clients that never connected/.test(out2) && !/unused/.test(fs.readFileSync(path.join(dataDir, "clients.json"), "utf8")) && fs.readFileSync(path.join(dataDir, "clients.json"), "utf8").includes(reg.client_id));
   check("stored entries with no client are dropped on start", await until(() => /dropped 2 stored entries with no client/.test(out2)) && !/stray/.test(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")), out2.split("\n").filter(l => /\[auth\]/.test(l)).join(" | "));
   /* two session-browser launches at once share one browser (0.11.0) */
   { const { chromium } = await import("playwright"), { SessionManager } = await import("../src/sessions.mjs");

@@ -122,11 +122,13 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     description: "Post a chat message as the bridge user. mode: public (everyone), gm (GMs only), or whisper (named users). Plain text; line breaks kept.",
     inputSchema: {
       text: z.string().min(1).max(4000), mode: z.enum(["public", "gm", "whisper"]).default("public"),
-      to: z.array(z.string()).optional().describe("User names for whisper"), alias: z.string().max(60).optional().describe("Speaker name shown, default the bridge user")
+      to: z.array(z.string()).optional().describe("User names for whisper"), alias: z.string().max(60).optional().describe("Speaker name shown, default the bridge user; GMs see a small \"sent by\" mark under a message with another name")
     }, annotations: WRITE
   }, async ({ text, mode, to, alias }) => json(await foundry.eval(async ({ text, mode, to, alias }) => {
     const esc = s => s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])).replace(/\n/g, "<br>");
     const data = { content: esc(text), speaker: { alias: alias || game.user.name } };
+    /* a message under another name carries a mark only GMs see, and a flag (0.13.0) */
+    if (alias && alias !== game.user.name) { data.content += `<p data-visibility="gm" class="bridge-alias"><i>(sent by ${esc(game.user.name)})</i></p>`; data.flags = { world: { bridgeAlias: game.user.name } };   /* "world": a scope Foundry accepts from any client */ }
     if (mode === "gm") ChatMessage.applyMode(data, "gm");
     else if (mode === "whisper") {
       const ids = (to ?? []).map(n => game.users.find(u => u.name === n)?.id).filter(Boolean);

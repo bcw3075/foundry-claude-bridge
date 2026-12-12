@@ -1,6 +1,7 @@
 /* Entry point: HTTP server with the OAuth endpoints, the MCP endpoint and a health page.
    Run behind the Cloudflare Tunnel route that points at http://localhost:<port>. */
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -26,12 +27,25 @@ if (!cfg.passphrase) { console.error("No approval passphrase set. Run: npm run s
 const logFile = path.join(cfg.dataDir, "bridge.log"), auditFile = path.join(cfg.dataDir, "audit.log");
 /* the logs are kept to logMaxMB each (0.11.0): the old half moves to <name>.1, checked at start and every hour */
 const rotate = f => { try { if (fs.statSync(f).size > (Number(cfg.logMaxMB) || 20) * 1048576) fs.renameSync(f, f + ".1"); } catch { /* no file yet */ } };
-const rotateAll = () => { rotate(logFile); rotate(auditFile); };
+/* the full text of long audit values, one file per text named by its hash (0.13.0); the newest 500 are kept */
+const scriptsDir = path.join(cfg.dataDir, "scripts");
+const pruneScripts = () => { let names; try { names = fs.readdirSync(scriptsDir); } catch { return; /* no folder yet */ }
+  const fl = names.map(n => { try { return { n, t: fs.statSync(path.join(scriptsDir, n)).mtimeMs }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.t - a.t);
+  for (const f of fl.slice(500)) try { fs.unlinkSync(path.join(scriptsDir, f.n)); } catch { /* gone already */ } };
+const rotateAll = () => { rotate(logFile); rotate(auditFile); pruneScripts(); };
 rotateAll(); setInterval(rotateAll, 3600000).unref();
-const log = (area, msg) => { const line = `${new Date().toISOString()} [${area}] ${msg}`; console.log(line); fs.appendFile(logFile, line + "\n", () => {}); };
-/* long argument values (a script, pasted sheet data) are shortened in the audit log; the record itself stays valid JSON */
-const trim = v => typeof v === "string" ? (v.length > 600 ? v.slice(0, 600) + `… (${v.length} chars)` : v) : Array.isArray(v) ? v.map(trim) : (v && typeof v === "object") ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trim(x)])) : v;
-const audit = rec => fs.appendFile(auditFile, JSON.stringify({ time: new Date().toISOString(), ...rec, args: rec.args === undefined ? undefined : trim(rec.args) }) + "\n", () => {});
+/* a write that fails (a full disk) is said once on the console and in the other log, not ignored (0.13.0) */
+const failed = new Set();
+const wrote = (f, other) => e => { if (e && !failed.has(f)) { failed.add(f); const m = `${new Date().toISOString()} [log] can't write ${path.basename(f)}: ${e.message}`; console.error(m); if (other) fs.appendFile(other, m + "\n", () => {}); } else if (!e) failed.delete(f); };
+const log = (area, msg) => { const line = `${new Date().toISOString()} [${area}] ${msg}`; console.log(line); fs.appendFile(logFile, line + "\n", wrote(logFile, auditFile)); };
+/* long argument values (a script, pasted sheet data) are shortened in the audit log, and their full text is kept in
+   data/scripts/<sha256>.txt, named in the record (0.13.0); the record itself stays valid JSON */
+let kept = 0;
+const keep = v => { const h = crypto.createHash("sha256").update(v).digest("hex"), f = path.join(scriptsDir, h + ".txt");
+  try { fs.mkdirSync(scriptsDir, { recursive: true }); if (!fs.existsSync(f)) { fs.writeFileSync(f, v); if (++kept % 50 === 0) pruneScripts(); } else fs.utimesSync(f, new Date(), new Date()); wrote(scriptsDir, logFile)(null); return `full text: scripts/${h}.txt`; }
+  catch (e) { wrote(scriptsDir, logFile)(e); return `full text not kept: sha256 ${h}`; } };
+const trim = v => typeof v === "string" ? (v.length > 600 ? v.slice(0, 600) + `… (${v.length} chars, ${keep(v)})` : v) : Array.isArray(v) ? v.map(trim) : (v && typeof v === "object") ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trim(x)])) : v;
+const audit = rec => fs.appendFile(auditFile, JSON.stringify({ time: new Date().toISOString(), ...rec, args: rec.args === undefined ? undefined : trim(rec.args) }) + "\n", wrote(auditFile, logFile));
 
 /* ---- Foundry client ---- */
 const foundry = new FoundryClient(cfg, log);
@@ -57,8 +71,8 @@ app.use(mcpAuthRouter({
 }));
 app.post("/approve", express.urlencoded({ extended: false }), (req, res) => provider.handleApprove(req, res));
 
-app.get("/", (req, res) => res.type("text").send(`Foundry Claude Bridge\nAdd ${mcpUrl.href} as a custom connector in Claude.\nFoundry: ${foundry.state}${foundry.lastError ? " (" + foundry.lastError + ")" : ""}\n`));
-app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, error: foundry.lastError, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key" }));
+app.get("/", (req, res) => res.type("text").send(`Foundry Claude Bridge\nAdd ${mcpUrl.href} as a custom connector in Claude.\nFoundry: ${foundry.state}\n`));   /* the reason it is down is in foundry_status, behind sign-in (0.13.0) */
+app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key" }));
 
 const bearer = requireBearerAuth({ verifier: provider, resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl), expectedResource: mcpUrl });
 app.all("/mcp", bearer, express.json({ limit: "4mb" }), async (req, res) => {

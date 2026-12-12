@@ -252,7 +252,8 @@ export class Painter {
     const cfg = this.cfg, fetchImg = async u => { const r = await fetch(u, { signal: AbortSignal.timeout(30000) }); if (!r.ok) throw new Error(`Foundry answered ${r.status}`);
       const data = Buffer.from(await r.arrayBuffer()); if (data.length > 20e6) throw new Error("a picture is over 20 MB"); return { mime: (r.headers.get("content-type") || "image/jpeg").split(";")[0], data }; };
     let imgs;
-    try { imgs = [await fetchImg(photoUrl(cfg.foundryUrl, ask)), await fetchImg(photoUrl(cfg.foundryUrl, { ...ask, src: ask.painted }))]; }
+    try { paintTarget(cfg.foundryDataPath, ask, "png");   /* the same folder and names check as paint (0.13.0) */
+      imgs = [await fetchImg(photoUrl(cfg.foundryUrl, ask)), await fetchImg(photoUrl(cfg.foundryUrl, { ...ask, src: ask.painted }))]; }
     catch (e) { return this.answer(ask, { failed: `Couldn't read the pictures: ${e.message}` }); }
     const key = readKey(cfg.paintKeyFile);
     if (!key) return this.answer(ask, { failed: `The bridge has no Google key yet (${cfg.paintKeyFile} on the server, one line).` });

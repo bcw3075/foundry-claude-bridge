@@ -4,7 +4,7 @@
    themselves: a dropped session reports "down" and is started again on request, so it can't take a login someone
    else has since used. */
 import { chromium } from "playwright";
-import { launchOptions, VIEWPORT, watchConsole, joinWorld, evalOn, reloadPage } from "./foundry.mjs";
+import { launchOptions, VIEWPORT, localFoundry, watchConsole, joinWorld, evalOn, reloadPage } from "./foundry.mjs";
 
 export const SESSION_KEYS = ["gm", "player"];
 
@@ -21,7 +21,7 @@ class Session {
     this.state = "joining"; this.lastError = null;
     try {
       if (!this.ctx) {
-        this.ctx = await browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: true });
+        this.ctx = await browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: localFoundry(this.cfg.foundryUrl) });
         this.page = await this.ctx.newPage();
         watchConsole(this.page, this.console, this.log, `session ${this.key}`);
         this.page.on("crash", () => { this.state = "down"; this.lastError = "page crashed"; });

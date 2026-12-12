@@ -44,6 +44,10 @@ const comparable = v => { try { const u = new URL(String(v)); u.hash = ""; retur
 const sameResource = (a, b) => comparable(a) !== null && comparable(a) === comparable(b);
 /** The record stored under key, only when it is the table's own, well-formed entry. */
 const lookup = (t, key) => typeof key === "string" && Object.hasOwn(t, key) && isRecord(t[key]) ? t[key] : undefined;
+/* tokens are stored by their sha256 only (0.13.0), so a copy of tokens.json opens nothing; a random token never holds ":" */
+const HASHED = "s256:";
+export const tokenKey = t => HASHED + crypto.createHash("sha256").update(String(t)).digest("hex");
+const stored = (t, token) => typeof token === "string" && token ? lookup(t, tokenKey(token)) : undefined;
 
 const escape = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -61,10 +65,19 @@ export class BridgeAuthProvider {
     [this.tokens.data.access, n] = cleanTable(raw.access); dropped += n;
     [this.tokens.data.refresh, n] = cleanTable(raw.refresh); dropped += n;
     if (dropped) { this.log("auth", `dropped ${dropped} stored entr${dropped === 1 ? "y" : "ies"} with no client`); this.clients.save(); this.tokens.save(); }
+    /* tokens from before 0.13.0 were stored as they are: store their hash instead; the connections keep working */
+    let moved = 0;
+    for (const kind of ["access", "refresh"]) {
+      const t = this.tokens.data[kind];
+      for (const k of Object.keys(t)) if (!k.startsWith(HASHED)) { const v = t[k]; delete t[k]; t[tokenKey(k)] = v; moved++; }
+    }
+    for (const r of Object.values(this.tokens.data.refresh)) if (typeof r.access === "string" && !r.access.startsWith(HASHED)) r.access = tokenKey(r.access);
+    if (moved) { this.tokens.save(); this.log("auth", `stored ${moved} token${moved === 1 ? "" : "s"} by hash only`); }
     this.pending = new Map();   /* authorization requests awaiting the passphrase */
     this.codes = new Map();     /* issued authorization codes */
     this.attempts = new Map();  /* wrong passphrase times by caller address (0.12.0: one list for all let a stranger lock the owner out) */
     this.posts = new Map();     /* /approve posts by caller address, for a rate limit */
+    this.tidyClients();
     this.clientsStore = {
       getClient: id => lookup(this.clients.data, id),
       registerClient: client => {
@@ -75,11 +88,23 @@ export class BridgeAuthProvider {
         const full = { ...client, client_id: rand(16), client_id_issued_at: now() };
         /* keep the store small: one Claude registration per redirect set is plenty */
         for (const [id, c] of Object.entries(this.clients.data)) if (JSON.stringify(c.redirect_uris) === JSON.stringify(full.redirect_uris) && c.client_name === full.client_name) delete this.clients.data[id];
-        this.clients.data[full.client_id] = full; this.clients.save();
+        this.clients.data[full.client_id] = full; this.tidyClients(); this.clients.save();
         this.log("auth", `registered client ${full.client_name ?? full.client_id}`);
         return full;
       }
     };
+  }
+
+  /** Keep clients.json small (0.13.0): a client that never got a token goes after a day, and at most 50 stay (those without a token go first, oldest first). */
+  tidyClients() {
+    /* in use: a client with a token, or one in the middle of an approval */
+    const used = new Set([...Object.values(this.tokens.data.access), ...Object.values(this.tokens.data.refresh), ...this.pending.values(), ...this.codes.values()].map(r => r.client_id));
+    const c = this.clients.data, t = now(), before = Object.keys(c).length;
+    for (const [id, v] of Object.entries(c)) if (!used.has(id) && t - (Number(v.client_id_issued_at) || 0) > 86400) delete c[id];
+    const spare = Object.entries(c).filter(([id]) => !used.has(id)).sort((a, b) => (Number(a[1].client_id_issued_at) || 0) - (Number(b[1].client_id_issued_at) || 0));
+    while (Object.keys(c).length > 50 && spare.length) delete c[spare.shift()[0]];
+    const gone = before - Object.keys(c).length;
+    if (gone) { this.log("auth", `forgot ${gone} client${gone === 1 ? "" : "s"} that never connected`); this.clients.save(); }
   }
 
   /** Whether an approval may be sent to this address: exactly one of allowedRedirects. */
@@ -162,11 +187,11 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
   }
 
   async exchangeRefreshToken(client, refreshToken, scopes, resource) {
-    const r = lookup(this.tokens.data.refresh, refreshToken);
+    const r = stored(this.tokens.data.refresh, refreshToken);
     if (!r || typeof client?.client_id !== "string" || r.client_id !== client.client_id) throw new InvalidGrantError("Unknown refresh token.");
     /* check before rotating, so a refused request leaves the caller's tokens working */
     if (resource && !sameResource(resource.href, this.resource)) throw new InvalidRequestError("resource does not match.");
-    delete this.tokens.data.refresh[refreshToken];
+    delete this.tokens.data.refresh[tokenKey(refreshToken)];
     if (typeof r.access === "string" && Object.hasOwn(this.tokens.data.access, r.access)) delete this.tokens.data.access[r.access];
     return this.issue(client.client_id, scopes?.length ? scopes : r.scopes, r.resource);
   }
@@ -178,14 +203,14 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
     if (resource !== undefined && resource !== null && !sameResource(resource, this.resource)) throw new InvalidRequestError("resource does not match.");
     resource = this.resource;
     const access = rand(32), refresh = rand(32), exp = now() + this.cfg.accessTokenTtl;
-    this.tokens.data.access[access] = { client_id, scopes, resource, expires: exp };
-    this.tokens.data.refresh[refresh] = { client_id, scopes, resource, access, created: now() };
+    this.tokens.data.access[tokenKey(access)] = { client_id, scopes, resource, expires: exp };
+    this.tokens.data.refresh[tokenKey(refresh)] = { client_id, scopes, resource, access: tokenKey(access), created: now() };
     this.prune(); this.tokens.save();
     return { access_token: access, token_type: "bearer", expires_in: this.cfg.accessTokenTtl, refresh_token: refresh, scope: scopes.join(" ") || undefined };
   }
 
   async verifyAccessToken(token) {
-    const a = lookup(this.tokens.data.access, token);
+    const a = stored(this.tokens.data.access, token);
     if (!a || typeof a.resource !== "string") throw new InvalidTokenError("Unknown token.");
     if (typeof a.expires !== "number" || a.expires <= now()) throw new InvalidTokenError("Token expired.");
     return { token, clientId: a.client_id, scopes: a.scopes ?? [], expiresAt: a.expires, resource: a.resource ? new URL(a.resource) : undefined };
@@ -194,8 +219,8 @@ ${error ? `<p class="err">${escape(error)}</p>` : ""}
   async revokeToken(client, { token }) {
     if (typeof client?.client_id !== "string") return;
     let changed = false;
-    if (lookup(this.tokens.data.access, token)?.client_id === client.client_id) { delete this.tokens.data.access[token]; changed = true; }
-    if (lookup(this.tokens.data.refresh, token)?.client_id === client.client_id) { delete this.tokens.data.refresh[token]; changed = true; }
+    if (stored(this.tokens.data.access, token)?.client_id === client.client_id) { delete this.tokens.data.access[tokenKey(token)]; changed = true; }
+    if (stored(this.tokens.data.refresh, token)?.client_id === client.client_id) { delete this.tokens.data.refresh[tokenKey(token)]; changed = true; }
     if (changed) this.tokens.save();
   }
 

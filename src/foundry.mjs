@@ -14,6 +14,8 @@ export function launchOptions(cfg) {
 }
 
 export const VIEWPORT = { width: 1600, height: 1000 };
+/** Certificate errors are let through only for a Foundry on this machine (0.13.0): another machine's certificate must be good. */
+export const localFoundry = url => { try { return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname); } catch { return false; } };
 
 /** Keep the last console messages and page errors of a page in `buf` (a plain array, newest last). */
 export function watchConsole(page, buf, log, label) {
@@ -140,7 +142,7 @@ export class FoundryClient {
     let browser;
     try {
       browser = await chromium.launch(launchOptions(this.cfg));
-      const ctx = await browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: true });
+      const ctx = await browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: localFoundry(this.cfg.foundryUrl) });
       const page = await ctx.newPage();
       if (this.cfg.hideCursor !== false) await page.addInitScript(hideCursorScript);
       this.browser = browser; this.page = page;
