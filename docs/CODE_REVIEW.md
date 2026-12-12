@@ -2,7 +2,7 @@
 
 The owner asked for an in-depth review of the bridge: bugs, weak code, and ways to improve it, written down so a later chat can read the notes and act on them. This file is that review for version 0.9.0.
 
-**Progress (2026-12-11):** 0.11.0 fixes or closes most findings; each Status line says what was done and what was left, and why. 0.10.0 and 0.11.0 also carry fixes kept in the private notes.
+**Progress (2026-12-11):** 0.11.0 fixes or closes most findings; each Status line says what was done and what was left, and why. 0.10.0 to 0.13.0 also carry fixes kept in the private notes (2026-12-12: those are all done or decided).
 
 **How to use this file.** It is a working list. Each finding has an id (CR-1, CR-2...), a severity, where it is, what is wrong, why it matters, a suggested fix, and how it was checked. Nothing here has been fixed: the review changed no code. When a chat fixes a finding, it changes that finding's **Status** line to `done <date>, <commit>` in place, so the list stays true. Most findings were checked by reading the code, not by running it; each one says which. A second pass on 2026-12-11 (see "The test run" below) installed the packages, confirmed part of CR-3 by running, and added CR-14. Check a finding yourself before you build on it.
 
