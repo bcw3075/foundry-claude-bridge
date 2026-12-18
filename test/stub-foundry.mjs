@@ -136,14 +136,21 @@ export function startStub(port = 30999) {
   /* a stand-in for Google's image API (0.6.0): records each call (whether a key came, never the key) and answers by its mode; a photograph to fetch */
   const paint = { mode: "ok", calls: [] };
   const PHOTO = Buffer.from("ffd8ffe0" + "00".repeat(300) + "ffd9", "hex"), PAINTED = Buffer.from("89504e47" + "11".repeat(400), "hex");
-  app.get("/worlds/pf2-test/angel-map-generator/:f", (req, res) => { res.type("image/jpeg").send(/-paint-/.test(req.params.f) ? Buffer.concat([PHOTO, Buffer.from("painted")]) : PHOTO); });
+  /* 0.15.0: a small real PNG for a mask path; a "fake" mask is served as image/png but holds the JPEG's bytes */
+  const MASK = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+  app.get("/worlds/pf2-test/angel-map-generator/:f", (req, res) => {
+    if (/-mask/.test(req.params.f)) return res.type("image/png").send(/fake/.test(req.params.f) ? PHOTO : MASK);
+    res.type("image/jpeg").send(/-paint-/.test(req.params.f) ? Buffer.concat([PHOTO, Buffer.from("painted")]) : PHOTO); });
   app.post("/stub/paint/mode", (req, res) => { paint.mode = String(req.query.m ?? "ok"); res.json({ ok: true }); });
   app.get("/stub/paint/calls", (req, res) => res.json(paint.calls));
   app.post("/stub/paint/v1beta/interactions", (req, res) => {
     let body = null; try { body = JSON.parse(req.body); } catch {}
-    const img = body?.input?.find(x => x.type === "image");
-    paint.calls.push({ hasKey: /^AIza/.test(req.headers["x-goog-api-key"] ?? ""), revision: req.headers["api-revision"] ?? null, model: body?.model, text: body?.input?.[0]?.text, mime: img?.mime_type, photoSame: img?.data === PHOTO.toString("base64"), format: body?.response_format, mode: paint.mode,
-      images: (body?.input ?? []).filter(x => x.type === "image").length, thinking: body?.generation_config?.thinking_level ?? null });
+    const img = body?.input?.find(x => x.type === "image"), mk = body?.input?.find(x => x.annotations?.[0]?.reference_type === "mask");
+    paint.calls.push({ hasKey: /^AIza/.test(req.headers["x-goog-api-key"] ?? ""), revision: req.headers["api-revision"] ?? null, model: body?.model, text: body?.input?.find(x => x.type === "text")?.text, mime: img?.mime_type, photoSame: img?.data === PHOTO.toString("base64"), format: body?.response_format, mode: paint.mode,
+      images: (body?.input ?? []).filter(x => x.type === "image").length, thinking: body?.generation_config?.thinking_level ?? null,
+      /* 0.15.0: each input's kind, keys and annotation, and the mask's bytes (whether they are the stub's PNG), for the model and mask checks */
+      inputs: (body?.input ?? []).map(x => ({ type: x.type, keys: Object.keys(x).join(","), ref: x.annotations?.[0]?.reference_type ?? null })),
+      maskMime: mk?.mime_type ?? null, maskSame: mk ? mk.data === MASK.toString("base64") : null });
     /* a look (0.8.0): no response_format, two pictures; answers words and usage */
     if (!body?.response_format) {
       if (paint.mode === "look500") return res.status(500).json({ error: { code: 500, message: "Internal error" } });
@@ -217,7 +224,7 @@ export function startStub(port = 30999) {
   app.get("/stub/world", (req, res) => res.json(world));
   app.use("/stub/gh", (req, res) => { const f = files.get(req.path); if (f === undefined) return res.status(404).send("not found"); res.send(f); });
   app.post("/stub/restart", (req, res) => { world.active = false; online.clear(); setTimeout(() => { world.active = true; }, 5000); res.json({ ok: true }); });
-  return new Promise(resolve => { const s = app.listen(port, "127.0.0.1", () => resolve({ port, files, adminPassword: ADMIN_PW, painted: PAINTED, close: () => s.close() })); });
+  return new Promise(resolve => { const s = app.listen(port, "127.0.0.1", () => resolve({ port, files, adminPassword: ADMIN_PW, painted: PAINTED, mask: MASK, close: () => s.close() })); });
 }
 
 if (process.argv[1]?.endsWith("stub-foundry.mjs")) startStub().then(s => console.log("stub foundry on", s.port));

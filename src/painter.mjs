@@ -8,7 +8,9 @@
    a loop; a GM's grant from the module (the ask's `grant`, `{ id, extra }`) adds up to paintMaxGrant for one hour from when the painter first sees it.
    0.14.0: the cost of each answer is read from Google's usage (input, thinking and image tokens, paintTokenPrices), the flat price only when an
    answer has none; an optional daily dollar ceiling (paintMaxDollarsPerDay, off by default, the owner's config only); thinking is set
-   (paintThinking, minimal); a failed try is counted against the hour but not charged; asks marked `batch` go to Google's Batch at half price. */
+   (paintThinking, minimal); a failed try is counted against the hour but not charged; asks marked `batch` go to Google's Batch at half price.
+   0.15.0: an ask may name its model (`model`, one of paintModelsAllowed, else paintModel is used and the answer says so) and a mask (`mask`, a PNG
+   in the module's folder) on a model of paintMaskModels: sent as the base image, the mask and the prompt; a masked ask never goes to Batch. */
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "./config.mjs";
@@ -140,6 +142,20 @@ export function photoUrl(foundryUrl, ask) {
   if (!src.startsWith(`${ask.dir}/`) || src.includes("..") || /[\\]/.test(src)) throw new Error("The photograph isn't in the module's folder.");
   return `${foundryUrl.replace(/\/+$/, "")}/${src.split("/").map(encodeURIComponent).join("/")}`;
 }
+/** The model for an ask (0.15.0): the ask's `model` when it is one of paintModelsAllowed, else the config's paintModel. */
+export function modelOf(cfg, ask) {
+  const m = ask?.model;
+  return typeof m === "string" && Array.isArray(cfg?.paintModelsAllowed) && cfg.paintModelsAllowed.includes(m) ? m : cfg?.paintModel;
+}
+/** Whether an ask carries a mask (0.15.0): a non-empty string. */
+export function hasMask(ask) { return typeof ask?.mask === "string" && ask.mask !== ""; }
+/** The mask's address on this machine's Foundry (0.15.0): like photoUrl, for `ask.mask`, and only a .png. */
+export function maskUrl(foundryUrl, ask) {
+  const src = String(ask.mask ?? "").replace(/\?.*$/, "");
+  if (!src.startsWith(`${ask.dir}/`) || src.includes("..") || /[\\]/.test(src) || !/\.png$/i.test(src)) throw new Error("The mask isn't a PNG in the module's folder.");
+  return `${foundryUrl.replace(/\/+$/, "")}/${src.split("/").map(encodeURIComponent).join("/")}`;
+}
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 export class Painter {
   constructor(cfg, foundry, log, audit) {
@@ -191,7 +207,7 @@ export class Painter {
   limit(grant, peek = false) { return (+this.cfg.paintMaxPerHour || 0) + grantExtra(grant, this.grants, this.cfg.paintMaxGrant, Date.now(), { peek }); }
   get hasKey() { return !!readKey(this.cfg.paintKeyFile); }
   status() { const hour = Date.now() - 3600e3, day = Date.now() - 86400e3, max = +this.cfg.paintMaxDollarsPerDay > 0 ? +this.cfg.paintMaxDollarsPerDay : null, today = this.spentToday();
-    return { key: this.hasKey, model: this.cfg.paintModel, thinking: thinkingOf(this.cfg, null), paintsLastHour: this.ledger.filter(x => x.kind !== "look" && x.t > hour).length, limitThisHour: this.limit(this.lastGrant, true),
+    return { key: this.hasKey, model: this.cfg.paintModel, models: this.cfg.paintModelsAllowed, maskModels: this.cfg.paintMaskModels, thinking: thinkingOf(this.cfg, null), paintsLastHour: this.ledger.filter(x => x.kind !== "look" && x.t > hour).length, limitThisHour: this.limit(this.lastGrant, true),
       spentToday: today, ceilingPerDay: max, leftToday: max == null ? null : +Math.max(0, max - today).toFixed(4),
       spentLast24h: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4),
       spentInAll: { dollars: +this.spend.total.toFixed(4), since: this.spend.since }, spent: +this.spent.toFixed(4), last: this.last,
@@ -217,7 +233,7 @@ export class Painter {
       /* an ask painted (or failed) whose answer didn't reach the module: answer it again, without painting again */
       const owed = this.owed.get(k);
       if (owed) { await this.answer(ask, owed); return; }
-      if (ask.kind === "look") await this.lookOnly(ask); else if (ask.batch === true && this.cfg.paintBatch !== false) await this.submitBatch(ask); else await this.paint(ask);
+      if (ask.kind === "look") await this.lookOnly(ask); else if (ask.batch === true && this.cfg.paintBatch !== false && !hasMask(ask)) await this.submitBatch(ask);   /* a masked ask: Interactions only (0.15.0) */ else await this.paint(ask);
     } finally { this.busy = false; }
   }
 
@@ -228,22 +244,23 @@ export class Painter {
     catch (e) { this.log("paint", `answer failed, will hand it in again: ${e.message}`); this.owed.set(k, result); return { error: e.message }; }
   }
 
-  /* the checks every painting starts with: the folder, the key, a picture already on disk. `{ url, key }`, or `{ done }` when answered already */
-  async prepare(ask, fail) {
-    const cfg = this.cfg; let url;
+  /* the checks every painting starts with: the folder, the mask's path, the key, a picture already on disk. `{ url, mask, key }`, or `{ done }` when answered already */
+  async prepare(ask, fail, model = this.cfg.paintModel) {
+    const cfg = this.cfg; let url, mask = null;
     try { url = photoUrl(cfg.foundryUrl, ask); paintTarget(cfg.foundryDataPath, ask, "png"); } catch (e) { await fail(`Couldn't read the photograph: ${e.message}`); return { done: true }; }
+    if (hasMask(ask)) try { mask = maskUrl(cfg.foundryUrl, ask); } catch (e) { await fail(`Couldn't read the mask: ${e.message}`); return { done: true }; }
     const key = readKey(cfg.paintKeyFile);
     if (!key) { await fail(`The bridge has no Google image key yet (${cfg.paintKeyFile} on the server, one line).`); return { done: true }; }
     /* painted already (a restart lost the answer): hand the picture in again rather than pay twice */
     const done = ["png", "jpg", "webp"].map(e => paintTarget(cfg.foundryDataPath, ask, e)).find(t => fs.existsSync(t.file));
-    if (done) { await this.answer(ask, { path: done.rel, model: cfg.paintModel, cost: 0, seconds: 0 }); this.log("paint", `${ask.sceneId}: already painted, handed in again (${done.rel})`); return { done: true }; }
-    return { url, key };
+    if (done) { await this.answer(ask, { path: done.rel, model, cost: 0, seconds: 0, ...(hasMask(ask) ? { mask: true } : {}) }); this.log("paint", `${ask.sceneId}: already painted, handed in again (${done.rel})`); return { done: true }; }
+    return { url, mask, key };
   }
-  async fetchPhoto(url) {
+  async fetchPhoto(url, what = "photograph") {
     const r = await fetch(url, { signal: AbortSignal.timeout(30000) });
-    if (!r.ok) throw new Error(`Foundry answered ${r.status} for the photograph`);
+    if (!r.ok) throw new Error(`Foundry answered ${r.status} for the ${what}`);
     const photo = { mime: (r.headers.get("content-type") || "image/jpeg").split(";")[0], data: Buffer.from(await r.arrayBuffer()) };
-    if (photo.data.length > 20e6) throw new Error("the photograph is over 20 MB");
+    if (photo.data.length > 20e6) throw new Error(`the ${what} is over 20 MB`);
     return photo;
   }
   failer(ask, t0, model, size, key) {
@@ -251,18 +268,30 @@ export class Painter {
       const why = scrubKey(words, key());
       this.last = { at: new Date().toISOString(), ok: false, why };
       const res = await this.answer(ask, { failed: why, model, seconds: (Date.now() - t0) / 1000, ...extra });
-      this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size }, ok: false, error: why, ms: Date.now() - t0, state: res?.state ?? null, ...(extra.tries ? { tries: extra.tries } : {}), ...(extra.failedTries?.length ? { failedTries: extra.failedTries, charged: "nothing for an error answer" } : {}), ...(extra.limit ? { limit: extra.limit } : {}), ...(extra.batch ? { batch: extra.batch } : {}) });
+      this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size, ...(hasMask(ask) ? { mask: true } : {}) }, ok: false, error: why, ms: Date.now() - t0, state: res?.state ?? null, ...(extra.tries ? { tries: extra.tries } : {}), ...(extra.failedTries?.length ? { failedTries: extra.failedTries, charged: "nothing for an error answer" } : {}), ...(extra.limit ? { limit: extra.limit } : {}), ...(extra.batch ? { batch: extra.batch } : {}) });
       this.log("paint", `${ask.sceneId}: not painted (${why})`);
     };
   }
 
   async paint(ask) {
-    const t0 = Date.now(), cfg = this.cfg, model = cfg.paintModel, size = ask.size === "2K" ? "2K" : "1K";   /* the module offers 1K and 2K only */
+    const t0 = Date.now(), cfg = this.cfg, model = modelOf(cfg, ask), size = ask.size === "2K" ? "2K" : "1K", masked = hasMask(ask);   /* the module offers 1K and 2K only */
     let key = null; const fail = this.failer(ask, t0, model, size, () => key);
-    const prep = await this.prepare(ask, fail); if (prep.done) return; key = prep.key;
+    /* 0.15.0: a mask needs a model that takes one; refused before anything is fetched, sent or counted */
+    const maskModels = Array.isArray(cfg.paintMaskModels) ? cfg.paintMaskModels : [];
+    if (masked && !maskModels.includes(model)) return fail(`A masked painting needs a model that takes masks (${maskModels.join(", ") || "none set"}); this ask would be painted on ${model}.`);
+    const prep = await this.prepare(ask, fail, model); if (prep.done) return; key = prep.key;
     const est = paintCost(cfg.paintPrices, model, size), thinking = thinkingOf(cfg, ask);
     let photo; try { photo = await this.fetchPhoto(prep.url); } catch (e) { return fail(`Couldn't read the photograph: ${e.message}`); }
-    const body = { model, input: [{ type: "text", text: String(ask.prompt ?? "").slice(0, 8000) }, { type: "image", mime_type: photo.mime, data: photo.data.toString("base64") }],
+    let mask = null;
+    if (masked) {
+      try { mask = await this.fetchPhoto(prep.mask, "mask"); } catch (e) { return fail(`Couldn't read the mask: ${e.message}`); }
+      if (mask.data.length < 8 || !mask.data.subarray(0, 8).equals(PNG_SIGNATURE)) return fail("The mask isn't a PNG.");
+    }
+    const prompt = { type: "text", text: String(ask.prompt ?? "").slice(0, 8000) };
+    /* a plain ask: the prompt, then the photograph. A masked ask (0.15.0): the photograph as the base image, the mask, then the prompt */
+    const input = mask ? [{ type: "image", mime_type: photo.mime, data: photo.data.toString("base64"), annotations: [{ reference_type: "base_image" }] }, { type: "image", mime_type: "image/png", data: mask.data.toString("base64"), annotations: [{ reference_type: "mask" }] }, prompt]
+      : [prompt, { type: "image", mime_type: photo.mime, data: photo.data.toString("base64") }];
+    const body = { model, input,
       response_format: { type: "image", ...(ask.aspect ? { aspect_ratio: String(ask.aspect) } : {}), image_size: size }, ...(thinking ? { generation_config: { thinking_level: thinking } } : {}) };
     /* every try counts against the hour's limit (a guard against a loop of requests); its cost against the day only when Google may have charged
        it: an answered request at its real cost, a timed-out one at the flat price (it may have been painted), an error answer (429, 5xx) at none */
@@ -292,11 +321,11 @@ export class Painter {
     }
     const tokens = tokensOf(json), real = usageCost(cfg.paintTokenPrices, model, tokens), cost = real ?? est;
     this.settle(lastEntry, cost, real != null ? { real: true, est: undefined, pending: undefined } : { pending: undefined });
-    return this.finish(ask, json, { t0, model, size, key, photo, cost, costFrom: real != null ? "usage" : "flat", tokens, tries, failedTries, thinking: thinkingDropped ? "refused" : thinking, fail });
+    return this.finish(ask, json, { t0, model, size, key, photo, mask: masked, cost, costFrom: real != null ? "usage" : "flat", tokens, tries, failedTries, thinking: thinkingDropped ? "refused" : thinking, fail });
   }
 
   /* after Google's answer (direct or Batch): save the picture, check Foundry serves it, the look if asked, hand it in, audit */
-  async finish(ask, json, { t0, model, size, key, photo, cost, costFrom, tokens, tries, failedTries = [], thinking, batch = null, fail }) {
+  async finish(ask, json, { t0, model, size, key, photo, mask = false, cost, costFrom, tokens, tries, failedTries = [], thinking, batch = null, fail }) {
     const cfg = this.cfg;
     const img = imageOf(json);
     if (!img) return fail(`Google sent no picture back${json?.steps || json?.candidates ? "" : " (an answer of an unknown shape)"}.`, { cost });
@@ -319,10 +348,10 @@ export class Painter {
         look = await this.judge([render, { mime: img.mime, data: Buffer.from(img.data, "base64") }], ask.look, key);
       } catch (e) { look = { failed: scrubKey(`The look couldn't be made: ${e.message}`, key), model: cfg.lookModel }; }   /* never left unanswered: that would paint again */
     }
-    const res = await this.answer(ask, { path: target.rel, model, cost, costFrom, seconds, ...(batch ? { batch: true } : {}), ...(look ? { look } : {}) });
+    const res = await this.answer(ask, { path: target.rel, model, cost, costFrom, seconds, ...(mask ? { mask: true } : {}), ...(batch ? { batch: true } : {}), ...(look ? { look } : {}) });
     this.last = { at: new Date().toISOString(), ok: !res?.error, scene: ask.sceneId, seconds: +seconds.toFixed(1), cost, costFrom };
-    this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size }, ok: !res?.error, ms: Date.now() - t0, seconds, cost, costFrom, flat: paintCost(cfg.paintPrices, model, size), tokens, thinking, tries, ...(failedTries.length ? { failedTries, charged: "only the answered try" } : {}), ...(batch ? { batch } : {}), bytes: fs.statSync(target.file).size, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
-    this.log("paint", `${ask.sceneId}: painted in ${seconds.toFixed(1)} s, ${model} ${size}${batch ? " (Batch)" : ""}, $${cost.toFixed(4)} ${costFrom === "usage" ? "from Google's usage" : "at the flat price"}${failedTries.length ? `, ${failedTries.length} failed tries not charged` : ""} (${target.rel})`);
+    this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model, size, ...(mask ? { mask: true } : {}) }, ok: !res?.error, ms: Date.now() - t0, seconds, cost, costFrom, flat: paintCost(cfg.paintPrices, model, size), tokens, thinking, tries, ...(failedTries.length ? { failedTries, charged: "only the answered try" } : {}), ...(batch ? { batch } : {}), bytes: fs.statSync(target.file).size, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
+    this.log("paint", `${ask.sceneId}: painted in ${seconds.toFixed(1)} s, ${model} ${size}${mask ? " (masked)" : ""}${batch ? " (Batch)" : ""}, $${cost.toFixed(4)} ${costFrom === "usage" ? "from Google's usage" : "at the flat price"}${failedTries.length ? `, ${failedTries.length} failed tries not charged` : ""} (${target.rel})`);
   }
 
   /* ---------- Batch (0.14.0): an ask marked `batch: true` goes to Google's Batch at half price, one job per ask (generateContent, the only API
@@ -330,9 +359,10 @@ export class Painter {
      like a direct one. The estimate is counted against the day at submission and settled to the real cost. A job past paintBatchMaxH, failed,
      cancelled or expired is answered failed. ---------- */
   async submitBatch(ask) {
-    const t0 = Date.now(), cfg = this.cfg, model = cfg.paintModel, size = ask.size === "2K" ? "2K" : "1K", factor = +cfg.paintBatchDiscount || 0.5;
+    if (hasMask(ask)) return this.paint(ask);   /* 0.15.0: Batch takes only generateContent; masks are Interactions-only */
+    const t0 = Date.now(), cfg = this.cfg, model = modelOf(cfg, ask), size = ask.size === "2K" ? "2K" : "1K", factor = +cfg.paintBatchDiscount || 0.5;
     let key = null; const fail = this.failer(ask, t0, model, size, () => key);
-    const prep = await this.prepare(ask, fail); if (prep.done) return; key = prep.key;
+    const prep = await this.prepare(ask, fail, model); if (prep.done) return; key = prep.key;
     const est = +(paintCost(cfg.paintPrices, model, size) * factor).toFixed(5), thinking = thinkingOf(cfg, ask);
     const capped = this.capped(ask.grant, est); if (capped) return fail(capped.why, { limit: capped.limit });
     let photo; try { photo = await this.fetchPhoto(prep.url); } catch (e) { return fail(`Couldn't read the photograph: ${e.message}`); }

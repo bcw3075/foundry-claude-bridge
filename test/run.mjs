@@ -10,7 +10,7 @@ import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
-import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf } from "../src/painter.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask } from "../src/painter.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
@@ -25,7 +25,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
-  paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.6,
+  paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.8,
   bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
   bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"`,
   bridgeBrowserCommand: `"${process.execPath}" -e "require('fs').writeFileSync('browser-ran.txt', '1'); if (require('fs').existsSync('browser-fail.txt')) process.exit(4)"` }));
@@ -528,6 +528,8 @@ try {
       got?.path === `${DIR}/sMap1-ground-paint-602.png` && fs.existsSync(file) && fs.readFileSync(file).equals(stub.painted) && pc?.hasKey && pc.revision === "2026-05-20" && pc.model === "gemini-nano-banana-2.1"
       && pc.photoSame && pc.mime === "image/jpeg" && pc.format?.aspect_ratio === "5:4" && pc.format?.image_size === "1K" && pc.format?.type === "image" && /No black ink/.test(pc.text) && Math.abs(got.cost - (1300 * 1.5 + 200 * 7.5 + 1120 * 30) / 1e6) < 1e-9 && got.costFrom === "usage" && got.model === "gemini-nano-banana-2.1" && pc.thinking === "minimal",
       JSON.stringify({ got, pc }).slice(0, 400));
+    check("painter: a plain ask's input is unchanged (0.15.0): the prompt, then the photograph, no annotations, and the answer carries no mask",
+      JSON.stringify(pc?.inputs) === '[{"type":"text","keys":"type,text","ref":null},{"type":"image","keys":"type,mime_type,data","ref":null}]' && pc.maskSame === null && !("mask" in (got ?? {})), JSON.stringify(pc?.inputs));
     await new Promise(x => setTimeout(x, 2500));
     check("painter: an ask is painted once, and the module is told which asks the painter has taken", (await answers()).length === 2 && (await pcalls()).length === 1
       && (await call("run_script", { code: "return window.__stubPaint.skips" })).data?.includes("sMap1|602"));
@@ -657,15 +659,62 @@ try {
     await pmode("batchfail"); await ask(625, G + ", batch: true"); await waitFor(async () => (await answers()).length > 5, 30);
     a = await answers(); await pmode("ok");
     check("painter: a Batch job that fails is answered failed in words and charged nothing", /Batch job ended failed/.test(a[5]?.res?.failed ?? "") && ledger().find(x => x.batch === "batches/b2")?.cost === 0, JSON.stringify(a[5]?.res));
-    /* the daily ceiling: paintMaxDollarsPerDay 0.6 in the tests; a dear answer (lots of thinking) passes it, the next ask is refused in words */
-    await pmode("pricey"); await ask(626, G); await waitFor(async () => (await answers()).length > 6);
-    await pmode("ok"); nCalls = (await pcalls()).length; await ask(627, G); await waitFor(async () => (await answers()).length > 7);
+    /* 0.15.0: a model and a mask per ask */
+    await call("run_script", { code: "window.__stubPaint.answers = []; return 1" });
+    const bySeq = async s => (await answers()).find(x => x.seq === s)?.res, MASK = `${DIR}/sMap1-ground-mask-1.png`, B3 = "gemini-nano-banana-3";
+    nCalls = (await pcalls()).length;
+    await ask(630, G + `, model: '${B3}'`); await waitFor(async () => !!(await bySeq(630)));
+    await ask(631, G + ", model: 'gemini-made-up-9'"); await waitFor(async () => !!(await bySeq(631)));
+    lc = (await pcalls()).slice(nCalls); let r630 = await bySeq(630), r631 = await bySeq(631);
+    check("painter: an ask's model is used when it is on paintModelsAllowed; one that isn't is painted on the config's model, not failed, and the answer says which",
+      r630?.path && r630.model === B3 && r631?.path && r631.model === "gemini-nano-banana-2.1" && lc.length === 2 && lc[0].model === B3 && lc[1].model === "gemini-nano-banana-2.1" && lc[0].inputs?.[0]?.type === "text",
+      JSON.stringify({ r630, r631, lc: lc.map(c => c.model) }).slice(0, 400));
+    nCalls = (await pcalls()).length;
+    await ask(632, G + `, model: '${B3}', mask: '${MASK}'`); await waitFor(async () => !!(await bySeq(632)));
+    lc = (await pcalls()).slice(nCalls); let r632 = await bySeq(632); au = auditRecs().filter(x => x.tool === "painter" && x.args?.seq === 632).pop();
+    check("painter: a masked ask sends the photograph as base image, the mask, then the prompt, on nano-banana-3 with aspect, size and thinking; the answer and audit say mask, the audit holds no picture",
+      r632?.path === `${DIR}/sMap1-ground-paint-632.png` && r632.mask === true && r632.model === B3 && lc.length === 1 && lc[0].model === B3
+      && JSON.stringify(lc[0].inputs) === '[{"type":"image","keys":"type,mime_type,data,annotations","ref":"base_image"},{"type":"image","keys":"type,mime_type,data,annotations","ref":"mask"},{"type":"text","keys":"type,text","ref":null}]'
+      && lc[0].photoSame && lc[0].mime === "image/jpeg" && lc[0].maskSame === true && lc[0].maskMime === "image/png" && /No black ink/.test(lc[0].text) && lc[0].format?.aspect_ratio === "5:4" && lc[0].format?.image_size === "1K" && lc[0].thinking === "minimal"
+      && au?.args?.mask === true && au.args.model === B3 && !JSON.stringify(au).includes(stub.mask.toString("base64")), JSON.stringify({ r632, lc, au }).slice(0, 600));
+    nCalls = (await pcalls()).length;
+    await ask(633, G + `, model: '${B3}', mask: '${MASK}', batch: true`); await waitFor(async () => !!(await bySeq(633)));
+    lc = (await pcalls()).slice(nCalls); const r633 = await bySeq(633);
+    check("painter: a masked ask marked batch is painted directly, not sent to Batch", r633?.path === `${DIR}/sMap1-ground-paint-633.png` && r633.mask === true && !r633.batch && lc.length === 1 && !lc[0].batch && lc[0].inputs?.[1]?.ref === "mask"
+      && (await call("foundry_status", {})).data?.paint?.batch?.waiting === 0, JSON.stringify({ r633, lc }).slice(0, 400));
+    nCalls = (await pcalls()).length; nLedger = ledger().length;
+    await ask(634, G + `, mask: '${MASK}'`); await waitFor(async () => !!(await bySeq(634)));
+    await ask(635, G + `, model: 'gemini-made-up-9', mask: '${MASK}', batch: true`); await waitFor(async () => !!(await bySeq(635)));
+    const r634 = await bySeq(634), r635 = await bySeq(635);
+    check("painter: a masked ask on a model that doesn't take masks is failed in words, without calling Google or counting against the hour",
+      /A masked painting needs a model that takes masks \(gemini-nano-banana-3\); this ask would be painted on gemini-nano-banana-2\.1\./.test(r634?.failed ?? "") && /needs a model that takes masks/.test(r635?.failed ?? "") && !r634.limit
+      && (await pcalls()).length === nCalls && ledger().length === nLedger, JSON.stringify({ r634, r635 }).slice(0, 400));
+    await ask(636, G + `, model: '${B3}', mask: 'worlds/pf2-test/other/m-mask.png'`); await waitFor(async () => !!(await bySeq(636)));
+    await ask(637, G + `, model: '${B3}', mask: '${DIR}/sMap1-ground-mask-1.jpg'`); await waitFor(async () => !!(await bySeq(637)));
+    await ask(638, G + `, model: '${B3}', mask: '${DIR}/sMap1-ground-mask-fake.png'`); await waitFor(async () => !!(await bySeq(638)));
+    const r636 = await bySeq(636), r637 = await bySeq(637), r638 = await bySeq(638);
+    check("painter: a mask outside the module's folder, not named .png, or whose bytes aren't a PNG is refused in words without calling Google",
+      /mask isn't a PNG in the module's folder/.test(r636?.failed ?? "") && /mask isn't a PNG in the module's folder/.test(r637?.failed ?? "") && /The mask isn't a PNG\./.test(r638?.failed ?? "") && !/folder/.test(r638.failed)
+      && (await pcalls()).length === nCalls && ledger().length === nLedger, JSON.stringify({ r636, r637, r638 }).slice(0, 400));
+    const MC = { paintModel: "m1", paintModelsAllowed: ["m1", "m2"] }, MD = "worlds/w/angel-map-generator";
+    const throwsOn = f => { try { f(); return false; } catch (e) { return /PNG in the module's folder/.test(e.message); } };
+    check("painter: modelOf, maskUrl and hasMask", modelOf(MC, { model: "m2" }) === "m2" && modelOf(MC, { model: "m3" }) === "m1" && modelOf(MC, { model: 2 }) === "m1" && modelOf(MC, null) === "m1" && modelOf({ paintModel: "m1" }, { model: "m2" }) === "m1"
+      && maskUrl("http://f/", { dir: MD, mask: `${MD}/a b.PNG?v=2` }) === "http://f/worlds/w/angel-map-generator/a%20b.PNG"
+      && throwsOn(() => maskUrl("http://f", { dir: MD, mask: `${MD}/../x.png` })) && throwsOn(() => maskUrl("http://f", { dir: MD, mask: "worlds/w/other/x.png" })) && throwsOn(() => maskUrl("http://f", { dir: MD, mask: `${MD}/x.jpg` }))
+      && throwsOn(() => maskUrl("http://f", { dir: MD, mask: `${MD}\\x.png` })) && throwsOn(() => maskUrl("http://f", { dir: MD, mask: `${MD}/x.png.jpg?y=.png` }))
+      && hasMask({ mask: "a.png" }) && !hasMask({ mask: "" }) && !hasMask({ mask: true }) && !hasMask(null));
+    const stM = await call("foundry_status", {});
+    check("painter: foundry_status shows the models an ask may name and the models that take masks", JSON.stringify(stM.data?.paint?.models) === '["gemini-nano-banana-2.1","gemini-nano-banana-3"]' && JSON.stringify(stM.data.paint.maskModels) === '["gemini-nano-banana-3"]', JSON.stringify(stM.data?.paint));
+    await call("run_script", { code: "window.__stubPaint.answers = []; return 1" });
+    /* the daily ceiling: paintMaxDollarsPerDay 0.8 in the tests (0.6 before 0.15.0 added four paintings); a dear answer (lots of thinking) passes it, the next ask is refused in words */
+    await pmode("pricey"); await ask(626, G); await waitFor(async () => (await answers()).length > 0);
+    await pmode("ok"); nCalls = (await pcalls()).length; await ask(627, G); await waitFor(async () => (await answers()).length > 1);
     a = await answers(); const stC = await call("foundry_status", {});
     check("painter: past the daily dollar ceiling a painting is refused in words, marked as the day's limit, and Google isn't called; no grant raises it",
-      a[6]?.res?.path && a[6].res.cost > 0.45 && a[7]?.res?.limit === "day" && /daily ceiling/.test(a[7].res.failed ?? "") && /paintMaxDollarsPerDay/.test(a[7].res.failed) && (await pcalls()).length === nCalls,
-      JSON.stringify(a.slice(6)).slice(0, 400));
+      a[0]?.res?.path && a[0].res.cost > 0.45 && a[1]?.res?.limit === "day" && /daily ceiling/.test(a[1].res.failed ?? "") && /paintMaxDollarsPerDay/.test(a[1].res.failed) && (await pcalls()).length === nCalls,
+      JSON.stringify(a).slice(0, 400));
     check("painter: foundry_status shows today's real spend, the ceiling, what is left, the spend in all and the thinking level",
-      stC.data?.paint?.spentToday > 0.6 && stC.data.paint.ceilingPerDay === 0.6 && stC.data.paint.leftToday === 0 && stC.data.paint.spentInAll?.dollars >= stC.data.paint.spentToday - 1e-3 && typeof stC.data.paint.spentInAll.since === "string" && stC.data.paint.thinking === "minimal", JSON.stringify(stC.data?.paint));
+      stC.data?.paint?.spentToday > 0.8 && stC.data.paint.ceilingPerDay === 0.8 && stC.data.paint.leftToday === 0 && stC.data.paint.spentInAll?.dollars >= stC.data.paint.spentToday - 1e-3 && typeof stC.data.paint.spentInAll.since === "string" && stC.data.paint.thinking === "minimal", JSON.stringify(stC.data?.paint));
     await call("run_script", { code: "window.__stubPaint.answers = []; return 1" });
     await call("run_script", { code: `window.__stubPaint.ask = { kind: 'look', sceneId: 'sMap1', seq: 628, floor: 'ground', src: '${DIR}/sMap1-ground-model-x.jpg', painted: '${DIR}/sMap1-ground-paint-612.png', prompt: 'Look.', world: 'pf2-test', dir: '${DIR}' }; return 1` });
     await waitFor(async () => (await answers()).length > 0);

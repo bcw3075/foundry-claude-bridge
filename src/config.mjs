@@ -105,8 +105,13 @@ const DEFAULTS = {
   paintApiRevision: "2026-05-20",
   /* the image model (Google's recommended one in 2026-10); change it here when a newer one comes, no code change needed */
   paintModel: "gemini-nano-banana-2.1",
-  /* dollars per picture by size, from Google's pricing page (read 2026-12-06), for the cost the module shows */
-  paintPrices: { "gemini-nano-banana-2.1": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 }, "gemini-3.1-flash-image": { "1K": 0.067, "2K": 0.101, "4K": 0.151 }, "gemini-3-pro-image": { "1K": 0.134, "2K": 0.134, "4K": 0.24 } },
+  /* 0.15.0: the models an ask may name (its `model`); any other is painted on paintModel. A masked ask (its `mask`, a PNG in the module's
+     folder) needs one of paintMaskModels: masks go only through the Interactions API, so a masked ask is never sent to Batch. */
+  paintModelsAllowed: ["gemini-nano-banana-2.1", "gemini-nano-banana-3"],
+  paintMaskModels: ["gemini-nano-banana-3"],
+  /* dollars per picture by size, from Google's pricing page (read 2026-12-06), for the cost the module shows; nano-banana-3's (0.15.0) is
+     taken as nano-banana-2.1's, as its token prices are */
+  paintPrices: { "gemini-nano-banana-2.1": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 }, "gemini-nano-banana-3": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 },"gemini-3.1-flash-image": { "1K": 0.067, "2K": 0.101, "4K": 0.151 }, "gemini-3-pro-image": { "1K": 0.134, "2K": 0.134, "4K": 0.24 } },
   /* 0.14.0: dollars per million tokens by model, for the real cost read from Google's usage in each answer: `in` (text and image input),
      `out` (text and thinking output), `image` (image output). Read 2026-12-18 (third-party pages; Google's own page agreed per picture:
      1,120 image tokens = $0.0336 at 1K). paintPrices above is only the fallback when an answer carries no usage. Batch is paintBatchDiscount of it. */
