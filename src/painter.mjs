@@ -288,8 +288,10 @@ export class Painter {
       if (mask.data.length < 8 || !mask.data.subarray(0, 8).equals(PNG_SIGNATURE)) return fail("The mask isn't a PNG.");
     }
     const prompt = { type: "text", text: String(ask.prompt ?? "").slice(0, 8000) };
+    /* 0.15.1 live: Google refused an annotation without its `type` ("The 'type' parameter is required at 'input[1].annotations[0]'"); paintAnnotationType names it */
+    const note = String(cfg.paintAnnotationType || "image_metadata");
     /* a plain ask: the prompt, then the photograph. A masked ask (0.15.0): the photograph as the base image, the mask, then the prompt */
-    const input = mask ? [{ type: "image", mime_type: photo.mime, data: photo.data.toString("base64"), annotations: [{ reference_type: "base_image" }] }, { type: "image", mime_type: "image/png", data: mask.data.toString("base64"), annotations: [{ reference_type: "mask" }] }, prompt]
+    const input = mask ? [{ type: "image", mime_type: photo.mime, data: photo.data.toString("base64"), annotations: [{ type: note, reference_type: "base_image" }] }, { type: "image", mime_type: "image/png", data: mask.data.toString("base64"), annotations: [{ type: note, reference_type: "mask" }] }, prompt]
       : [prompt, { type: "image", mime_type: photo.mime, data: photo.data.toString("base64") }];
     const body = { model, input,
       response_format: { type: "image", ...(ask.aspect ? { aspect_ratio: String(ask.aspect) } : {}), image_size: size }, ...(thinking ? { generation_config: { thinking_level: thinking } } : {}) };

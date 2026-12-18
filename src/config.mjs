@@ -109,6 +109,8 @@ const DEFAULTS = {
      folder) needs one of paintMaskModels: masks go only through the Interactions API, so a masked ask is never sent to Batch. */
   paintModelsAllowed: ["gemini-nano-banana-2.1", "gemini-nano-banana-3"],
   paintMaskModels: ["gemini-nano-banana-3"],
+  /* 0.15.1: the `type` Google wants on a masked ask's image annotations (its SDK's ImageMetadata) */
+  paintAnnotationType: "image_metadata",
   /* dollars per picture by size, from Google's pricing page (read 2026-12-06), for the cost the module shows; nano-banana-3's (0.15.0) is
      taken as nano-banana-2.1's, as its token prices are */
   paintPrices: { "gemini-nano-banana-2.1": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 }, "gemini-nano-banana-3": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 },"gemini-3.1-flash-image": { "1K": 0.067, "2K": 0.101, "4K": 0.151 }, "gemini-3-pro-image": { "1K": 0.134, "2K": 0.134, "4K": 0.24 } },
