@@ -107,9 +107,26 @@ const DEFAULTS = {
   paintModel: "gemini-nano-banana-2.1",
   /* dollars per picture by size, from Google's pricing page (read 2026-12-06), for the cost the module shows */
   paintPrices: { "gemini-nano-banana-2.1": { "1K": 0.0336, "2K": 0.0504, "4K": 0.113 }, "gemini-3.1-flash-image": { "1K": 0.067, "2K": 0.101, "4K": 0.151 }, "gemini-3-pro-image": { "1K": 0.134, "2K": 0.134, "4K": 0.24 } },
-  /* a guard against a fault that repaints in a loop, kept across restarts (data/paint-ledger.json): at most this many requests an hour. The owner
-     caps money on Google's side (0.6.1 dropped the daily dollar cap). A GM can raise the hour's limit from the module ("Allow 30 more this hour"),
-     never past paintMaxGrant more; the bridge never raises it by itself. */
+  /* 0.14.0: dollars per million tokens by model, for the real cost read from Google's usage in each answer: `in` (text and image input),
+     `out` (text and thinking output), `image` (image output). Read 2026-12-18 (third-party pages; Google's own page agreed per picture:
+     1,120 image tokens = $0.0336 at 1K). paintPrices above is only the fallback when an answer carries no usage. Batch is paintBatchDiscount of it. */
+  paintTokenPrices: { "gemini-nano-banana-2.1": { in: 1.5, out: 7.5, image: 30 }, "gemini-nano-banana-3": { in: 1.5, out: 7.5, image: 30 }, "gemini-3.1-flash-image": { in: 0.5, out: 3, image: 60 } },
+  /* 0.14.0: the image model's thinking level ("minimal", "medium" (Google's default), "high"); an ask may name one of these for a trial */
+  paintThinking: "minimal",
+  /* 0.14.0: an optional ceiling on Google spend (paintings and looks) per day, the server's own calendar day, in dollars, counted from real
+     usage. Off (0) by the owner's choice (2026-12-18: "I don't need a $ limit"); only she turns it on, here in config.json; no tool, thread or
+     GM button can change it. */
+  paintMaxDollarsPerDay: 0,
+  /* 0.14.0: Batch (half price, Google's turnaround up to 24 h, usually much less) for asks marked `batch: true`; Batch runs only through
+     generateContent, not the Interactions API. paintBatchUrl is the API's base address (tests point it at a stand-in). */
+  paintBatch: true,
+  paintBatchUrl: "https://generativelanguage.googleapis.com/v1beta",
+  paintBatchDiscount: 0.5,
+  paintBatchPollS: 60,
+  paintBatchMaxH: 26,
+  /* a guard against a fault that repaints in a loop, kept across restarts (data/paint-ledger.json): at most this many requests an hour. A GM
+     can raise the hour's limit from the module ("Allow 30 more this hour"), never past paintMaxGrant more; the bridge never raises it by
+     itself. The daily dollar ceiling (paintMaxDollarsPerDay) is apart from it, and no grant touches it. */
   /* ---- bridge_update (0.7.0): the bridge updates itself (with allowAdmin). The release zip's address must start with one of swapSources. ---- */
   bridgeUpdateZip: "https://raw.githubusercontent.com/bcw3075/foundry-claude-bridge/main/dist/foundry-claude-bridge.zip",
   /* the install to update (default: this folder), where its backups go (default: "<folder>-backups" beside it), the command run when the

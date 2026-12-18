@@ -150,10 +150,34 @@ export function startStub(port = 30999) {
       return res.json({ id: "l1", status: "completed", steps: [{ type: "thought", summary: [] }, { type: "model_output", content: [{ type: "text", text: '{"added": [{"what": "a washstand", "x": 20, "y": 60, "w": 5, "h": 4, "furniture": true}], "missing": []}' }] }],
         usage: { total_input_tokens: 4000, total_output_tokens: 200, total_thought_tokens: 800, total_tokens: 5000 } });
     }
+    /* 0.14.0: a model that refuses the thinking setting; one failure then success; an answer whose thinking is dear (for the daily ceiling) */
+    if (paint.mode === "nothinking" && body?.generation_config) return res.status(400).json({ error: { code: 400, message: "thinking_level is not supported for this model.", status: "INVALID_ARGUMENT" } });
+    if (paint.mode === "500once") { paint.mode = "ok"; return res.status(503).json({ error: { code: 503, message: "The model is overloaded." } }); }
     if (paint.mode === "401") return res.status(400).json({ error: { code: 400, message: "API key not valid. Please pass a valid API key.", status: "INVALID_ARGUMENT" } });
     if (paint.mode === "500") return res.status(500).json({ error: { code: 500, message: "Internal error" } });
     if (paint.mode === "noimage") return res.json({ id: "i1", steps: [{ type: "model_output", content: [{ type: "text", text: "I can't." }] }] });
-    res.json({ id: "i1", status: "completed", steps: [{ type: "thought", summary: [] }, { type: "model_output", content: [{ type: "image", mime_type: "image/png", data: PAINTED.toString("base64") }] }] });
+    res.json({ id: "i1", status: "completed", steps: [{ type: "thought", summary: [] }, { type: "model_output", content: [{ type: "image", mime_type: "image/png", data: PAINTED.toString("base64") }] }],
+      ...(paint.mode === "nousage" ? {} : { usage: { total_input_tokens: 1300, total_output_tokens: 1120, total_thought_tokens: paint.mode === "pricey" ? 60000 : 200, total_tokens: 2620, output_tokens_by_modality: [{ modality: "image", tokens: 1120 }] } }) });
+  });
+  /* 0.14.0: a stand-in for Google's Batch (generateContent): a job is made, then RUNNING, then SUCCEEDED (or FAILED in mode "batchfail") */
+  const batches = new Map();
+  app.post(/^\/stub\/paint\/v1beta\/models\/([^/]+):batchGenerateContent$/, (req, res) => {
+    let body = null; try { body = JSON.parse(req.body); } catch {}
+    const r = body?.batch?.input_config?.requests?.requests?.[0], g = r?.request?.generationConfig, part = r?.request?.contents?.[0]?.parts?.find(p => p.inline_data);
+    const name = `batches/b${batches.size + 1}`;
+    paint.calls.push({ batch: true, hasKey: /^AIza/.test(req.headers["x-goog-api-key"] ?? ""), model: decodeURIComponent(req.params[0]), key: r?.metadata?.key, text: r?.request?.contents?.[0]?.parts?.[0]?.text, photoSame: part?.inline_data?.data === PHOTO.toString("base64"),
+      modalities: g?.responseModalities, imageSize: g?.imageConfig?.imageSize, aspect: g?.imageConfig?.aspectRatio, thinking: g?.thinkingConfig?.thinkingLevel ?? null, mode: paint.mode });
+    batches.set(name, { polls: 0, fail: paint.mode === "batchfail", key: r?.metadata?.key });
+    res.json({ name, metadata: { "@type": "type.googleapis.com/google.ai.generativelanguage.v1main.GenerateContentBatch", state: "BATCH_STATE_PENDING" } });
+  });
+  app.get("/stub/paint/v1beta/batches/:id", (req, res) => {
+    const b = batches.get(`batches/${req.params.id}`); if (!b) return res.status(404).json({ error: { code: 404, message: "No such batch." } });
+    paint.calls.push({ batchPoll: true, hasKey: /^AIza/.test(req.headers["x-goog-api-key"] ?? "") });
+    b.polls++;
+    if (b.polls < 2) return res.json({ name: `batches/${req.params.id}`, metadata: { state: "BATCH_STATE_RUNNING" } });
+    if (b.fail) return res.json({ name: `batches/${req.params.id}`, done: true, metadata: { state: "BATCH_STATE_FAILED" }, error: { code: 13, message: "Internal" } });
+    res.json({ name: `batches/${req.params.id}`, done: true, metadata: { state: "BATCH_STATE_SUCCEEDED" }, response: { "@type": "x", inlinedResponses: { inlinedResponses: [{ metadata: { key: b.key },
+      response: { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: PAINTED.toString("base64") } }] } }], usageMetadata: { promptTokenCount: 1300, candidatesTokenCount: 1120, thoughtsTokenCount: 200, candidatesTokensDetails: [{ modality: "IMAGE", tokenCount: 1120 }] } } }] } } });
   });
   /* a stand-in for the Notion API (0.4.4): search and blocks, recording whether a key and the version came (never the key) */
   const notion = { calls: [] };

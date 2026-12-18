@@ -10,7 +10,7 @@ import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
-import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost } from "../src/painter.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf } from "../src/painter.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
@@ -25,6 +25,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
+  paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.6,
   bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
   bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"`,
   bridgeBrowserCommand: `"${process.execPath}" -e "require('fs').writeFileSync('browser-ran.txt', '1'); if (require('fs').existsSync('browser-fail.txt')) process.exit(4)"` }));
@@ -523,9 +524,9 @@ try {
     fs.mkdirSync(path.dirname(keyFile), { recursive: true }); fs.writeFileSync(keyFile, GKEY + "\n");
     await ask(602); await waitFor(async () => (await answers()).length > 1);
     a = await answers(); const pc = (await pcalls())[0], got = a[1]?.res, file = path.join(ROOT, "test", ".foundry", "Data", ...(got?.path ?? "x").split("/"));
-    check("painter: an ask is painted: the photograph and prompt go to Google with the key, the model, aspect and size; the picture is saved in the world's module folder and its path handed back",
+    check("painter: an ask is painted: the photograph and prompt go to Google with the key, the model, aspect, size and minimal thinking; the picture is saved in the world's module folder, its path handed back, its cost read from Google's usage",
       got?.path === `${DIR}/sMap1-ground-paint-602.png` && fs.existsSync(file) && fs.readFileSync(file).equals(stub.painted) && pc?.hasKey && pc.revision === "2026-05-20" && pc.model === "gemini-nano-banana-2.1"
-      && pc.photoSame && pc.mime === "image/jpeg" && pc.format?.aspect_ratio === "5:4" && pc.format?.image_size === "1K" && pc.format?.type === "image" && /No black ink/.test(pc.text) && Math.abs(got.cost - 0.0336) < 1e-9 && got.model === "gemini-nano-banana-2.1",
+      && pc.photoSame && pc.mime === "image/jpeg" && pc.format?.aspect_ratio === "5:4" && pc.format?.image_size === "1K" && pc.format?.type === "image" && /No black ink/.test(pc.text) && Math.abs(got.cost - (1300 * 1.5 + 200 * 7.5 + 1120 * 30) / 1e6) < 1e-9 && got.costFrom === "usage" && got.model === "gemini-nano-banana-2.1" && pc.thinking === "minimal",
       JSON.stringify({ got, pc }).slice(0, 400));
     await new Promise(x => setTimeout(x, 2500));
     check("painter: an ask is painted once, and the module is told which asks the painter has taken", (await answers()).length === 2 && (await pcalls()).length === 1
@@ -618,6 +619,66 @@ try {
     check("painter: textOf and lookCost", textOf({ steps: [{ type: "thought", summary: [{ type: "text", text: "no" }] }, { type: "model_output", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }] }) === "a\nb"
       && textOf({ candidates: [{ content: { parts: [{ text: "t", thought: true }, { text: "u" }] } }] }) === "u" && textOf({}) === ""
       && lookCost({ m: { in: 1, out: 2 } }, "m", { total_input_tokens: 1e6, total_output_tokens: 5e5, total_thought_tokens: 5e5 }) === 3 && lookCost({}, "x", null) === 0);
+    /* 0.14.0: real cost, honest retries, thinking, Batch and the daily dollar ceiling */
+    const ledger = () => JSON.parse(fs.readFileSync(path.join(ROOT, "test", ".data", "paint-ledger.json"), "utf8"));
+    const auditRecs = () => fs.readFileSync(path.join(ROOT, "test", ".data", "audit.log"), "utf8").trim().split("\n").map(l => { try { return JSON.parse(l); } catch { return {}; } });
+    const G = ", grant: { id: 'g3', extra: 40 }";
+    await call("run_script", { code: "window.__stubPaint.answers = []; return 1" });
+    await pmode("500once"); nCalls = (await pcalls()).length; let nLedger = ledger().length;
+    await ask(620, G); await waitFor(async () => (await answers()).length > 0, 60);
+    a = await answers(); let L = ledger().slice(nLedger), au = auditRecs().filter(x => x.tool === "painter" && x.args?.seq === 620).pop();
+    check("painter: a busy answer then a picture: both tries count against the hour, only the answered one is charged, and the audit says so",
+      a[0]?.res?.path && Math.abs(a[0].res.cost - 0.03705) < 1e-9 && L.length === 2 && L[0].failed === 503 && L[0].cost === 0 && L[1].real && Math.abs(L[1].cost - 0.03705) < 1e-9 && au?.tries === 2 && JSON.stringify(au?.failedTries) === "[503]" && /only the answered/.test(au?.charged ?? ""),
+      JSON.stringify({ res: a[0]?.res, L, au }).slice(0, 500));
+    await pmode("nousage"); await ask(621, G); await waitFor(async () => (await answers()).length > 1);
+    a = await answers(); L = ledger().pop();
+    check("painter: an answer with no usage is charged the flat price, and says so", Math.abs(a[1]?.res?.cost - 0.0336) < 1e-9 && a[1].res.costFrom === "flat" && L.est === true, JSON.stringify({ res: a[1]?.res, L }));
+    await pmode("ok"); nCalls = (await pcalls()).length;
+    await ask(622, G + ", thinking: 'high'"); await waitFor(async () => (await answers()).length > 2);
+    lc = (await pcalls()).slice(nCalls);
+    check("painter: an ask may name a thinking level for a trial (minimal, medium, high only)", lc[0]?.thinking === "high" && thinkingOf({ paintThinking: "minimal" }, { thinking: "silly" }) === "minimal" && thinkingOf({ paintThinking: "x" }, null) === null, JSON.stringify(lc));
+    await pmode("nothinking"); nCalls = (await pcalls()).length;
+    await ask(623, G); await waitFor(async () => (await answers()).length > 3);
+    a = await answers(); lc = (await pcalls()).slice(nCalls); au = auditRecs().filter(x => x.tool === "painter" && x.args?.seq === 623).pop();
+    check("painter: a model that refuses the thinking setting is asked once more without it, and the audit says so", a[3]?.res?.path && lc.length === 2 && lc[0].thinking === "minimal" && lc[1].thinking === null && au?.thinking === "refused", JSON.stringify({ lc, au }).slice(0, 400));
+    /* Batch: one job per ask through generateContent's batchGenerateContent; the estimate at half the flat price, settled to the real cost */
+    await pmode("ok"); nCalls = (await pcalls()).length; nLedger = ledger().length;
+    await ask(624, G + ", batch: true, size: '2K'"); await waitFor(async () => (await pcalls()).slice(nCalls).some(c => c.batch));
+    let bc = (await pcalls()).slice(nCalls).find(c => c.batch), stB = await call("foundry_status", {});
+    check("painter: a batch ask is sent to Google's Batch (model, prompt, photograph, image only, size, aspect, thinking, its key), counted at half the flat price while it waits",
+      bc?.hasKey && bc.model === "gemini-nano-banana-2.1" && bc.key === "sMap1|624" && /No black ink/.test(bc.text) && bc.photoSame && JSON.stringify(bc.modalities) === '["IMAGE"]' && bc.imageSize === "2K" && bc.aspect === "5:4" && bc.thinking === "minimal"
+      && stB.data?.paint?.batch?.waiting === 1 && ledger().slice(nLedger).some(x => x.kind === "batch" && x.est && Math.abs(x.cost - 0.0252) < 1e-9), JSON.stringify({ bc, b: stB.data?.paint?.batch }).slice(0, 400));
+    await waitFor(async () => (await answers()).length > 4, 30);
+    a = await answers(); const bl = ledger().find(x => x.kind === "batch" && x.batch === "batches/b1");
+    const batchCost = +(((1300 * 1.5 + 200 * 7.5 + 1120 * 30) / 1e6) * 0.5).toFixed(5);
+    check("painter: when the job is done, the picture is saved and handed in like a direct one, at the real Batch cost",
+      a[4]?.seq === 624 && a[4].res?.path === `${DIR}/sMap1-ground-paint-624.png` && a[4].res.batch === true && Math.abs(a[4].res.cost - batchCost) < 1e-9 && a[4].res.costFrom === "usage" && bl?.real && Math.abs(bl.cost - batchCost) < 1e-9
+      && (await call("foundry_status", {})).data?.paint?.batch?.waiting === 0 && (await pcalls()).filter(c => c.batch && c.key === "sMap1|624").length === 1 && (await pcalls()).filter(c => c.batchPoll).every(c => c.hasKey), JSON.stringify({ res: a[4]?.res, bl }).slice(0, 400));
+    await pmode("batchfail"); await ask(625, G + ", batch: true"); await waitFor(async () => (await answers()).length > 5, 30);
+    a = await answers(); await pmode("ok");
+    check("painter: a Batch job that fails is answered failed in words and charged nothing", /Batch job ended failed/.test(a[5]?.res?.failed ?? "") && ledger().find(x => x.batch === "batches/b2")?.cost === 0, JSON.stringify(a[5]?.res));
+    /* the daily ceiling: paintMaxDollarsPerDay 0.6 in the tests; a dear answer (lots of thinking) passes it, the next ask is refused in words */
+    await pmode("pricey"); await ask(626, G); await waitFor(async () => (await answers()).length > 6);
+    await pmode("ok"); nCalls = (await pcalls()).length; await ask(627, G); await waitFor(async () => (await answers()).length > 7);
+    a = await answers(); const stC = await call("foundry_status", {});
+    check("painter: past the daily dollar ceiling a painting is refused in words, marked as the day's limit, and Google isn't called; no grant raises it",
+      a[6]?.res?.path && a[6].res.cost > 0.45 && a[7]?.res?.limit === "day" && /daily ceiling/.test(a[7].res.failed ?? "") && /paintMaxDollarsPerDay/.test(a[7].res.failed) && (await pcalls()).length === nCalls,
+      JSON.stringify(a.slice(6)).slice(0, 400));
+    check("painter: foundry_status shows today's real spend, the ceiling, what is left, the spend in all and the thinking level",
+      stC.data?.paint?.spentToday > 0.6 && stC.data.paint.ceilingPerDay === 0.6 && stC.data.paint.leftToday === 0 && stC.data.paint.spentInAll?.dollars >= stC.data.paint.spentToday - 1e-3 && typeof stC.data.paint.spentInAll.since === "string" && stC.data.paint.thinking === "minimal", JSON.stringify(stC.data?.paint));
+    await call("run_script", { code: "window.__stubPaint.answers = []; return 1" });
+    await call("run_script", { code: `window.__stubPaint.ask = { kind: 'look', sceneId: 'sMap1', seq: 628, floor: 'ground', src: '${DIR}/sMap1-ground-model-x.jpg', painted: '${DIR}/sMap1-ground-paint-612.png', prompt: 'Look.', world: 'pf2-test', dir: '${DIR}' }; return 1` });
+    await waitFor(async () => (await answers()).length > 0);
+    a = await answers();
+    check("painter: past the ceiling a look is refused in words too", a[0]?.kind === "look" && a[0].res?.limit === "day" && /daily ceiling/.test(a[0].res.failed ?? ""), JSON.stringify(a[0]));
+    check("painter: tokensOf, usageCost, batchStateOf, batchResultOf, dayOf",
+      JSON.stringify(tokensOf({ usage: { total_input_tokens: 10, total_output_tokens: 1130, total_thought_tokens: 5, output_tokens_by_modality: [{ modality: "IMAGE", tokens: 1120 }, { modality: "TEXT", tokens: 10 }] } })) === '{"input":10,"thought":5,"image":1120,"text":10}'
+      && JSON.stringify(tokensOf({ usage: { total_input_tokens: 10, total_output_tokens: 1120 } })) === '{"input":10,"thought":0,"image":1120,"text":0}'
+      && JSON.stringify(tokensOf({ usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 1120, thoughtsTokenCount: 3 } })) === '{"input":7,"thought":3,"image":1120,"text":0}' && tokensOf({}) === null
+      && usageCost({ m: { in: 1, out: 2, image: 3 } }, "m", { input: 1e6, thought: 1e6, image: 1e6, text: 0 }) === 6 && usageCost({ m: { in: 1, out: 2, image: 3 } }, "m", { input: 1e6, thought: 1e6, image: 1e6, text: 0 }, 0.5) === 3 && usageCost({}, "m", { input: 1 }) === null && usageCost({ m: {} }, "m", null) === null
+      && batchStateOf({ metadata: { state: "JOB_STATE_RUNNING" } }) === "running" && batchStateOf({ metadata: { state: "BATCH_STATE_SUCCEEDED" } }) === "succeeded" && batchStateOf({}) === "unknown"
+      && batchResultOf({ dest: { inlinedResponses: [{ error: { message: "x" } }] } })?.error?.message === "x" && batchResultOf({ response: { inlinedResponses: { inlinedResponses: [{ response: { candidates: [] } }] } } })?.response != null && batchResultOf({ metadata: {} }) === null
+      && /^\d{4}-\d\d-\d\d$/.test(dayOf()));
     await call("run_script", { code: "window.__stubPaint.ask = null; return 1" });
   }
 

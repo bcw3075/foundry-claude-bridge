@@ -16,7 +16,7 @@ for f in files:
     except Exception: pass
 code += "\n".join(files)
 # names from outside this repo: Foundry, the MCP SDK, Encounter Builder, HTTP
-EXTERNAL = {"WWW-Authenticate", "pullToScene", "updateCombat", "turns.requests", "api.fight.checkPlan"}
+EXTERNAL = {"WWW-Authenticate", "pullToScene", "updateCombat", "turns.requests", "api.fight.checkPlan", "generation_config.thinking_level", "generationConfig.responseModalities", "thinkingConfig.thinkingLevel"}
 seen, missing = set(["python3", "node", "npm", "npx", "git"]), []
 for raw in re.findall(r"`([^`\n]{2,80})`", text):
     for name in re.split(r"[\s,/()=:;\[\]\"']+|\.\.\.", raw):
