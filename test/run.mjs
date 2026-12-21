@@ -10,12 +10,15 @@ import { startStub } from "./stub-foundry.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
-import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask } from "../src/painter.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask, isDraft, draftFacts, draftWait, Painter } from "../src/painter.mjs";
+import { verifyDraft, helperKey } from "../src/draft.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8790, PUB = `http://127.0.0.1:${PORT}`, PASS = "open sesame 2026", KEY = "sk-ant-test-" + crypto.randomBytes(8).toString("hex"), NKEY = "secret_test" + crypto.randomBytes(8).toString("hex"), GKEY = "AIzaTest" + crypto.randomBytes(12).toString("hex");
+/* the draft painter's helper key (0.16.0): the bridge gets the public half, base64 of its raw 32 bytes */
+const { publicKey: DPUB, privateKey: DPRIV } = crypto.generateKeyPairSync("ed25519"), DKEY = DPUB.export({ format: "der", type: "spki" }).subarray(12).toString("base64");
 const dataDir = path.join(ROOT, "test", ".data"); fs.rmSync(dataDir, { recursive: true, force: true }); fs.mkdirSync(dataDir, { recursive: true });
 /* the tests' own config file (FOUNDRY_BRIDGE_CONFIG, 0.11.0): the owner's config.json is never read or written */
 const cfgPath = path.join(ROOT, "test", ".config.json"); process.env.FOUNDRY_BRIDGE_CONFIG = cfgPath;
@@ -26,6 +29,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
   paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.8,
+  draftPainter: true, draftHelperKey: DKEY, draftJobS: 3, draftMaxMB: 1,
   bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
   bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"`,
   bridgeBrowserCommand: `"${process.execPath}" -e "require('fs').writeFileSync('browser-ran.txt', '1'); if (require('fs').existsSync('browser-fail.txt')) process.exit(4)"` }));
@@ -731,6 +735,127 @@ try {
     await call("run_script", { code: "window.__stubPaint.ask = null; return 1" });
   }
 
+  /* ---- the draft painter (0.16.0): the helper on the owner's PC fetches draft jobs through a signed door; never Google, never counted ---- */
+  {
+    const DIR = "worlds/pf2-test/angel-map-generator", DM = "local-klein";
+    const sha = b => crypto.createHash("sha256").update(b).digest("hex");
+    const dsign = (url, body, { key = DPRIV, time = Date.now(), nonce = crypto.randomBytes(16).toString("hex") } = {}) =>
+      ({ "x-draft-time": String(time), "x-draft-nonce": nonce, "x-draft-sig": crypto.sign(null, Buffer.from(`POST\n${url}\n${time}\n${nonce}\n${sha(body)}`), key).toString("base64") });
+    const dpost = async (url, body, o = {}) => {
+      const b = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+      const headers = o.headers ?? (o.unsigned ? {} : dsign(url, o.signBody ?? b, o));
+      const r = await fetch(PUB + url, { method: "POST", headers: { "content-type": o.type ?? "application/json", ...headers }, body: b });
+      const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
+      return { status: r.status, text, json, headers };
+    };
+    const dask = (seq, extra = "") => call("run_script", { code: `window.__stubPaint.asks.push({ kind: 'paint', sceneId: 'sDraft', seq: ${seq}, floor: 'ground', src: '${DIR}/sDraft-ground-model-x.jpg', prompt: 'Repaint this.', aspect: '5:4', size: '1K', world: 'pf2-test', dir: '${DIR}', model: '${DM}' ${extra} }); return 1` });
+    const bySeq = async s => (await call("run_script", { code: `return JSON.parse(JSON.stringify(window.__stubPaint.answers.find(x => x.seq === ${s}) ?? null))` })).data?.res ?? null;
+    const pcalls = async () => (await (await fetch("http://127.0.0.1:30999/stub/paint/calls")).json()).length;
+    const pstat = async () => (await call("foundry_status", {})).data?.paint;
+    const ledgerLen = () => { try { return JSON.parse(fs.readFileSync(path.join(dataDir, "paint-ledger.json"), "utf8")).length; } catch { return 0; } };
+    const st0 = await pstat(), calls0 = await pcalls(), ledger0 = ledgerLen();
+    /* nobody polls: after the ask's own wait it is answered failed, in words, as away */
+    await dask(701, ", draftWaitS: 2"); await waitFor(async () => !!(await bySeq(701)), 40);
+    const r701 = await bySeq(701);
+    check("draft: an ask nobody takes is answered failed after its wait, in plain words, with draft.away", /^The draft painter on the PC is away \(no answer in 2 s\)\.$/.test(r701?.failed ?? "") && r701.draft?.away === true && r701.draft.state === "away" && r701.model === DM, JSON.stringify(r701));
+    /* an ask waits; the door refuses anything not signed by the helper's key, and nothing changes */
+    await dask(700, ", look: 'Compare.', draft: { setting: 'indoor', walls: 'grey stone', floor: 'wood; rm -rf /', stairs: true, evil: 'x' }");
+    await waitFor(async () => (await pstat())?.draft?.waiting === 1);
+    const stQ = await pstat();
+    check("draft: a draft ask is queued, never sent to Google, and foundry_status shows it waiting and the helper never seen",
+      stQ?.draft?.on === true && stQ.draft.model === DM && stQ.draft.key === true && stQ.draft.waiting === 1 && stQ.draft.taken === 0 && stQ.draft.helper?.state === "never" && (await pcalls()) === calls0 && ledgerLen() === ledger0, JSON.stringify(stQ?.draft));
+    const take = { state: "ready", round: "r7", take: true };
+    const u = await dpost("/draft/next", take, { unsigned: true });
+    const stale = await dpost("/draft/next", take, { time: Date.now() - 120e3 });
+    const wrong = await dpost("/draft/next", take, { key: crypto.generateKeyPairSync("ed25519").privateKey });
+    const tamper = await dpost("/draft/next", { ...take, round: "r8" }, { signBody: Buffer.from(JSON.stringify(take)) });
+    const badHdr = await dpost("/draft/next", take, { headers: { "x-draft-time": "abc", "x-draft-nonce": "zz", "x-draft-sig": "!!" } });
+    const stR = await pstat();
+    check("draft: unsigned, stale, wrong-key, tampered and malformed requests are refused 401 \"no\", and nothing changes",
+      [u, stale, wrong, tamper, badHdr].every(x => x.status === 401 && x.text === "no") && stR.draft.waiting === 1 && stR.draft.taken === 0 && stR.draft.helper.state === "never" && stR.draft.refused >= 5,
+      JSON.stringify([u, stale, wrong, tamper, badHdr].map(x => x.status)) + JSON.stringify(stR.draft));
+    /* take:false reports waiting without taking; a replayed request is refused */
+    const peek = await dpost("/draft/next", { state: "ready", round: "r7", take: false });
+    const replay = await dpost("/draft/next", { state: "ready", round: "r7", take: false }, { headers: peek.headers });
+    check("draft: take:false says how many wait and takes nothing; the same signed request sent again is refused", peek.status === 200 && peek.json?.waiting === 1 && peek.json.job === null && replay.status === 401 && (await pstat()).draft.waiting === 1, JSON.stringify([peek.json, replay.status]));
+    const t1 = await dpost("/draft/next", take), t2 = await dpost("/draft/next", take), job = t1.json?.job;
+    const photo = Buffer.from(await (await fetch(`http://127.0.0.1:30999/${DIR}/sDraft-ground-model-x.jpg`)).arrayBuffer());
+    check("draft: take:true hands the job once, with the photograph's bytes, the cleaned facts (a hostile value and an extra key dropped), size, aspect and a safe name",
+      t1.status === 200 && /^[0-9a-f]{32}$/.test(job?.id ?? "") && JSON.stringify(job.facts) === '{"setting":"indoor","walls":"grey stone","stairs":true}' && job.size === "1K" && job.aspect === "5:4" && job.name === "sDraft-ground-700"
+      && job.photo?.mime === "image/jpeg" && Buffer.from(job.photo.data, "base64").equals(photo) && t2.json?.job === null && t2.json.waiting === 0 && (await pstat()).draft.taken === 1,
+      JSON.stringify({ job: job && { ...job, photo: job.photo?.mime }, t2: t2.json }));
+    /* the answer: not a picture 415, an unknown job 404, a PNG saved at the paint target and handed in with cost 0 and no look */
+    const PNG = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), crypto.randomBytes(200)]);
+    const notPic = await dpost(`/draft/answer?job=${job?.id}&round=r7`, Buffer.from("GIF89a not a picture"), { type: "application/octet-stream" });
+    const unknown = await dpost(`/draft/answer?job=${crypto.randomBytes(16).toString("hex")}`, PNG, { type: "image/png" });
+    const huge = await dpost(`/draft/answer?job=${job?.id}`, Buffer.concat([PNG, Buffer.alloc(1048576 + 10)]), { type: "image/png" });
+    const good = await dpost(`/draft/answer?job=${job?.id}&round=r7`, PNG, { type: "image/png" });
+    await waitFor(async () => !!(await bySeq(700)));
+    const r700 = await bySeq(700), saved = path.join(ROOT, "test", ".foundry", "Data", ...`${DIR}/sDraft-ground-paint-700.png`.split("/")), stA = await pstat();
+    check("draft: an answer that isn't a picture is 415, one for an unknown job 404, one over draftMaxMB 413",
+      notPic.status === 415 && unknown.status === 404 && huge.status === 413, JSON.stringify([notPic.status, unknown.status, huge.status]));
+    check("draft: a PNG answer is saved at the paint target and handed to the module: path, model local-klein, cost 0, costFrom draft, the round, no look though the ask carried one",
+      good.status === 200 && good.json?.ok === true && r700?.path === `${DIR}/sDraft-ground-paint-700.png` && fs.existsSync(saved) && fs.readFileSync(saved).equals(PNG) && r700.model === DM && r700.cost === 0 && r700.costFrom === "draft" && r700.draft?.round === "r7" && !("look" in r700) && stA.draft.painted === 1 && stA.draft.taken === 0,
+      JSON.stringify({ good: good.json, r700 }));
+    check("draft: Google, the hourly guard and the spend are untouched by draft paintings", (await pcalls()) === calls0 && ledgerLen() === ledger0 && stA.paintsLastHour === st0.paintsLastHour && stA.spentToday === st0.spentToday && stA.spentInAll?.dollars === st0.spentInAll?.dollars && stA.spent === st0.spent,
+      JSON.stringify({ before: [st0.paintsLastHour, st0.spentToday, st0.spent], after: [stA.paintsLastHour, stA.spentToday, stA.spent] }));
+    const au = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").trim().split("\n").map(l => { try { return JSON.parse(l); } catch { return {}; } }).filter(x => x.tool === "painter" && x.args?.draft === true);
+    check("draft: draft answers are audited as the painter's, marked draft, without the picture", au.some(x => x.args.seq === 700 && x.ok && x.cost === 0) && au.some(x => x.args.seq === 701 && !x.ok) && !au.some(x => JSON.stringify(x).includes(PNG.toString("base64").slice(0, 40))), JSON.stringify(au.slice(-2)));
+    const h = await (await fetch(PUB + "/health")).json();
+    check("draft: /health says how the helper stands, nothing more", h.draft === "ready" && !JSON.stringify(h).includes(DKEY), JSON.stringify(h));
+    /* the helper polls paused: an ask past its wait is answered with the helper's words */
+    await dpost("/draft/next", { state: "paused", round: "r7", why: "the owner is playing\u0007", take: true });
+    await dask(702, ", draftWaitS: 2"); await waitFor(async () => !!(await bySeq(702)), 40);
+    const r702 = await bySeq(702);
+    check("draft: with the helper paused, an ask not taken in time says the PC is paused, with its words", /^The draft painter on the PC is paused \(the owner is playing\) \(no answer in 2 s\)\.$/.test(r702?.failed ?? "") && r702.draft?.away === true && r702.draft.state === "paused", JSON.stringify(r702));
+    /* the helper gives a taken job up */
+    await dask(703); await waitFor(async () => (await pstat())?.draft?.waiting === 1);
+    const j3 = (await dpost("/draft/next", take)).json?.job;
+    const f3 = await dpost("/draft/fail", { job: j3?.id, why: "paused for the PC's owner", state: "paused" });
+    await waitFor(async () => !!(await bySeq(703)));
+    const r703 = await bySeq(703), f3b = await dpost("/draft/fail", { job: j3?.id, why: "again" });
+    check("draft: /draft/fail answers the ask failed with the helper's words; the job can't be failed twice", f3.status === 200 && r703?.failed === "The draft painter on the PC stopped: paused for the PC's owner" && r703.draft?.away === true && r703.draft.state === "paused" && f3b.status === 404, JSON.stringify({ r703, f3b: f3b.status }));
+    /* a taken job never answered: given up after draftJobS (3 s in the tests) */
+    await dask(704); await waitFor(async () => (await pstat())?.draft?.waiting === 1);
+    const j4 = (await dpost("/draft/next", take)).json?.job; await waitFor(async () => !!(await bySeq(704)), 40);
+    const r704 = await bySeq(704), late = await dpost(`/draft/answer?job=${j4?.id}`, PNG, { type: "image/png" });
+    check("draft: a taken job never answered is answered failed after draftJobS, and a late painting is refused", !!j4 && /took too long \(no painting in 3 s\)/.test(r704?.failed ?? "") && r704.draft?.away === true && late.status === 404, JSON.stringify({ r704, late: late.status }));
+    /* a paid ask behind a waiting draft is still served (painted, or refused by the daily ceiling the painter's tests used up: either way not held) */
+    await dask(705, ", draftWaitS: 6"); await waitFor(async () => (await pstat())?.draft?.waiting === 1);
+    await call("run_script", { code: `window.__stubPaint.asks.push({ kind: 'paint', sceneId: 'sDraft', seq: 706, floor: 'ground', src: '${DIR}/sDraft-ground-model-x.jpg', prompt: 'Repaint this.', aspect: '5:4', size: '1K', world: 'pf2-test', dir: '${DIR}', grant: { id: 'g3', extra: 40 } }); return 1` });
+    await waitFor(async () => !!(await bySeq(706)), 40);
+    const r706 = await bySeq(706), r705early = await bySeq(705), stP = await pstat();
+    check("draft: a paid ask queued while a draft waits is still served (the draft doesn't hold the painter)", !!(r706?.path || r706?.limit === "day") && r706.model !== DM && r705early === null && stP.draft.waiting === 1, JSON.stringify({ r706, r705early, w: stP.draft.waiting }));
+    await waitFor(async () => !!(await bySeq(705)), 40);
+    /* the helpers, and a painter with the door on but no key, or off */
+    const { publicKey: pk2 } = crypto.generateKeyPairSync("ed25519"), pem = pk2.export({ format: "pem", type: "spki" }), der = pk2.export({ format: "der", type: "spki" });
+    const vcfg = { draftHelperKey: DKEY }, now = Date.now(), seen = new Map(), body = Buffer.from('{"a":1}');
+    const vreq = (hd, url = "/draft/next") => ({ method: "POST", originalUrl: url, headers: hd });
+    const h1 = dsign("/draft/next", body, { time: now });
+    check("draft: verifyDraft, helperKey, draftFacts and draftWait", verifyDraft(vcfg, vreq(h1), body, seen, now) === null && /used before/.test(verifyDraft(vcfg, vreq(h1), body, seen, now)) && /no helper key/.test(verifyDraft({}, vreq(h1), body, new Map(), now))
+      && /signature/.test(verifyDraft(vcfg, vreq(h1, "/draft/next?x=1"), body, new Map(), now)) && /signature/.test(verifyDraft(vcfg, vreq(h1), Buffer.from('{"a":2}'), new Map(), now)) && /60 s/.test(verifyDraft(vcfg, vreq(h1), body, new Map(), now + 61e3))
+      && /headers/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-nonce": "abc" }), body, new Map(), now)) && /headers/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-sig": [h1["x-draft-sig"]] }), body, new Map(), now))
+      && helperKey(pem)?.asymmetricKeyType === "ed25519" && helperKey(der.toString("base64"))?.asymmetricKeyType === "ed25519" && helperKey(der.subarray(12).toString("base64"))?.asymmetricKeyType === "ed25519" && helperKey("not a key") === null && helperKey("") === null
+      && helperKey(crypto.generateKeyPairSync("x25519").publicKey.export({ format: "der", type: "spki" }).toString("base64")) === null
+      && JSON.stringify(draftFacts({ setting: "Outdoor", walls: "x".repeat(41), floor: "a<b", stairs: "yes", other: 1 })) === '{"setting":"Outdoor"}' && JSON.stringify(draftFacts(["x"])) === "{}" && JSON.stringify(draftFacts(null)) === "{}"
+      && draftWait({ draftWaitS: 420 }, { draftWaitS: 2 }) === 2 && draftWait({ draftWaitS: 420 }, { draftWaitS: 0 }) === 420 && draftWait({ draftWaitS: 420 }, { draftWaitS: "5" }) === 420 && draftWait({ draftWaitS: 420 }, { draftWaitS: 4000 }) === 420
+      && isDraft({ draftModel: DM }, { model: DM }) && !isDraft({ draftModel: DM }, { model: DM, kind: "look" }) && !isDraft({ draftModel: "" }, { model: "" }));
+    { const got = [], tmp = path.join(dataDir, "draft-unit"); fs.mkdirSync(tmp, { recursive: true });
+      const fake = { state: "ready", eval: async (fn, a) => { got.push(a?.result ?? null); return { state: "failed" }; } };
+      const base = { dataDir: tmp, draftModel: DM, foundryUrl: "http://127.0.0.1:30999", foundryDataPath: path.join(ROOT, "test", ".foundry", "Data"), paintKeyFile: "test/.secrets/none.txt" };
+      const dq = { kind: "paint", sceneId: "sUnit", seq: 1, floor: "ground", src: `${DIR}/sUnit-ground-model-x.jpg`, world: "pf2-test", dir: DIR, model: DM };
+      await new Painter({ ...base, draftPainter: true, draftHelperKey: "" }, fake, () => {}, () => {}).draftAsk(dq);
+      await new Painter({ ...base, draftPainter: false, draftHelperKey: DKEY }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 2 });
+      await new Painter({ ...base, draftPainter: true, draftHelperKey: "bm90IGEga2V5" }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 3 });
+      check("draft: with the door on but no helper key (or a bad one), or the door off, a draft ask fails in words", /no helper key in the bridge's config \(draftHelperKey\)/.test(got[0]?.failed ?? "") && /The draft painter is off in the bridge's config \(draftPainter\)\./.test(got[1]?.failed ?? "") && /isn't an Ed25519 public key/.test(got[2]?.failed ?? "") && got.every(g => g?.model === DM), JSON.stringify(got)); }
+    /* 30 refusals in 10 minutes shut the door for 10 minutes, even to a good signature (last: the door stays shut for the rest of the run) */
+    const sts = []; for (let i = 0; i < 31; i++) sts.push((await dpost("/draft/next", take, { unsigned: true })).status);
+    const after = await dpost("/draft/next", { state: "ready", round: null, take: false });
+    check("draft: after 30 refusals the door answers 429 without verifying, even a good signature", sts.filter(x => x === 401).length <= 30 && sts.at(-1) === 429 && after.status === 429 && (await (await fetch(PUB + "/health")).json()).ok === true, sts.join(",") + " then " + after.status);
+    check("draft: the helper's key and signatures are in no log", !out.includes(h1["x-draft-sig"]) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(t1.headers["x-draft-sig"]));
+    await call("run_script", { code: "window.__stubPaint.asks = []; return 1" });
+  }
+
   /* ---- the admin tools (0.5.0): module_swap and world_switch ---- */
   check("admin: the zip reader reads stored and deflated zips and refuses unsafe names", (() => {
     const a = readZip(makeZip([{ name: "x/module.json", data: "{}" }, { name: "x/a/b.txt", data: "hello".repeat(50) }])), b = readZip(makeZip([{ name: "module.json", data: "{}" }], false));
@@ -934,6 +1059,9 @@ try {
     finally { chromium.launch = real; } }
   check("the owner's config.json is never touched by the tests", (fs.existsSync(ownCfg) ? fs.readFileSync(ownCfg, "utf8") : null) === ownBefore);
   check("bridge restarts with ui off", await until(() => /joined "PF2 Test" as Angel Bridge/.test(out2)) && /ui off/.test(out2), out2.split("\n").slice(-2).join(" | "));
+  { const d = await fetch(PUB + "/draft/next", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }), z = await fetch(PUB + "/draft/zzzz", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    const dt = await d.text(), zt = await z.text(), hz = await (await fetch(PUB + "/health")).json();
+    check("draft: with draftPainter off (the default) the door answers 404 exactly like an unknown path", d.status === 404 && z.status === 404 && dt.replace("/draft/next", "X") === zt.replace("/draft/zzzz", "X") && hz.draft === "off", `${d.status} ${dt.slice(0, 80)} | ${hz.draft}`); }
   const client2 = new Client({ name: "test", version: "1" });
   await client2.connect(new StreamableHTTPClientTransport(new URL(PUB + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + ref.access_token } } }));
   const tools2 = (await client2.listTools()).tools.map(t => t.name);

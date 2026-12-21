@@ -10,10 +10,14 @@
    answer has none; an optional daily dollar ceiling (paintMaxDollarsPerDay, off by default, the owner's config only); thinking is set
    (paintThinking, minimal); a failed try is counted against the hour but not charged; asks marked `batch` go to Google's Batch at half price.
    0.15.0: an ask may name its model (`model`, one of paintModelsAllowed, else paintModel is used and the answer says so) and a mask (`mask`, a PNG
-   in the module's folder) on a model of paintMaskModels: sent as the base image, the mask and the prompt; a masked ask never goes to Batch. */
+   in the module's folder) on a model of paintMaskModels: sent as the base image, the mask and the prompt; a masked ask never goes to Batch.
+   0.16.0: the draft painter: an ask whose `model` is draftModel waits here for the helper on the owner's PC, which fetches it through the door
+   in src/draft.mjs and sends the painting back; it never reads the Google key, calls Google, or counts against the hour, the day or the spend. */
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import { ROOT } from "./config.mjs";
+import { helperKey, cleanWhy } from "./draft.mjs";
 
 const MODULE = "angel-map-generator";
 
@@ -28,6 +32,11 @@ async function lookAnswerIn({ sceneId, seq, result }) {
   const p = game.modules.get("angel-map-generator")?.api?.paint;
   if (typeof p?.lookAnswer !== "function") throw new Error("Angel's Map Generator can't take a look.");
   return p.lookAnswer(sceneId, seq, result);
+}
+/* 0.16.0: tells the module how the draft painter on the PC stands; the module's function may not exist yet (it is fine when it doesn't) */
+function draftSeenIn({ state, round, at }) {
+  try { game.modules.get("angel-map-generator")?.api?.paint?.draft?.seen?.({ state, round, at }); } catch { /* an older module */ }
+  return true;
 }
 async function paintAnswerIn({ sceneId, seq, result }) {
   const p = game.modules.get("angel-map-generator")?.api?.paint;
@@ -155,6 +164,17 @@ export function maskUrl(foundryUrl, ask) {
   if (!src.startsWith(`${ask.dir}/`) || src.includes("..") || /[\\]/.test(src) || !/\.png$/i.test(src)) throw new Error("The mask isn't a PNG in the module's folder.");
   return `${foundryUrl.replace(/\/+$/, "")}/${src.split("/").map(encodeURIComponent).join("/")}`;
 }
+/** Whether an ask is for the draft painter (0.16.0): its `model` is draftModel, checked before modelOf (it need not be in paintModelsAllowed). */
+export function isDraft(cfg, ask) { return ask?.kind !== "look" && typeof ask?.model === "string" && typeof cfg?.draftModel === "string" && cfg.draftModel !== "" && ask.model === cfg.draftModel; }
+/** A draft ask's facts for the helper (0.16.0): only setting, walls, floor (short safe words) and stairs (true or false); anything else dropped. */
+export function draftFacts(draft) {
+  const out = {}; if (!draft || typeof draft !== "object" || Array.isArray(draft)) return out;
+  for (const k of ["setting", "walls", "floor"]) { const v = draft[k]; if (typeof v === "string" && v.length <= 40 && /^[a-z0-9 _-]*$/i.test(v)) out[k] = v; }
+  if (typeof draft.stairs === "boolean") out.stairs = draft.stairs;
+  return out;
+}
+/** How long a draft ask may wait to be taken, in seconds (0.16.0): the ask's draftWaitS (1 to 3600), else the config's. */
+export function draftWait(cfg, ask) { const w = ask?.draftWaitS; return typeof w === "number" && w >= 1 && w <= 3600 ? w : Math.max(1, +cfg?.draftWaitS || 420); }
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 export class Painter {
@@ -172,6 +192,9 @@ export class Painter {
     /* Batch jobs not yet answered, kept across restarts */
     this.batchFile = path.join(cfg.dataDir, "paint-batches.json");
     try { this.batches = JSON.parse(fs.readFileSync(this.batchFile, "utf8")).filter(b => typeof b?.name === "string" && b.ask); } catch { this.batches = []; }
+    /* 0.16.0: the draft painter's jobs ({ id, ask, at, wait, takenAt, answering }), in memory (a restart loses them; the module asks again), the
+       helper as last seen ({ at, state, round, why }), what the module was last told, and counts since start */
+    this.drafts = []; this.helper = null; this.told = null; this.draftPainted = 0; this.draftRefused = 0; this.sweeping = false;
   }
   saveLedger() { try { fs.writeFileSync(this.ledgerFile, JSON.stringify(this.ledger)); } catch (e) { this.log("paint", `ledger not saved: ${e.message}`); } }
   saveBatches() { try { fs.writeFileSync(this.batchFile, JSON.stringify(this.batches)); } catch (e) { this.log("paint", `batch list not saved: ${e.message}`); } }
@@ -211,29 +234,33 @@ export class Painter {
       spentToday: today, ceilingPerDay: max, leftToday: max == null ? null : +Math.max(0, max - today).toFixed(4),
       spentLast24h: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4),
       spentInAll: { dollars: +this.spend.total.toFixed(4), since: this.spend.since }, spent: +this.spent.toFixed(4), last: this.last,
-      batch: { on: this.cfg.paintBatch !== false, waiting: this.batches.length }, lookModel: this.cfg.lookModel, looksLastHour: this.looks.filter(t => t > hour).length }; }
+      batch: { on: this.cfg.paintBatch !== false, waiting: this.batches.length }, lookModel: this.cfg.lookModel, looksLastHour: this.looks.filter(t => t > hour).length,
+      draft: { on: this.cfg.draftPainter === true, model: this.cfg.draftModel, key: !!helperKey(this.cfg.draftHelperKey), helper: { state: this.helperState(), round: this.helper?.round ?? null, secondsAgo: this.helper ? Math.round((Date.now() - this.helper.at) / 1000) : null },
+        waiting: this.draftWaiting(), taken: this.drafts.filter(j => j.takenAt).length, painted: this.draftPainted, refused: this.draftRefused } }; }
   start() { if (this.timer) return; this.timer = setInterval(() => { this.tick().catch(e => this.log("paint", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.paintPollS) || 5) * 1000); }
   stop() { clearInterval(this.timer); this.timer = null; }
 
   async tick() {
+    if (this.foundry.state === "ready" && (this.drafts.length || this.helper)) this.draftSweep().catch(e => this.log("paint", `draft check failed: ${e.message}`));   /* not held by a painting */
     if (this.busy || this.foundry.state !== "ready") return;
     if (this.batches.length && Date.now() - this.lastBatchPoll >= Math.max(1, +this.cfg.paintBatchPollS || 60) * 1000) {
       this.busy = true; this.lastBatchPoll = Date.now();
       try { await this.pollBatches(); } finally { this.busy = false; }
       return;
     }
-    const waiting = this.batches.map(b => `${b.ask.sceneId}|${b.ask.seq}`);
+    /* Batch jobs and (0.16.0) draft asks held for the helper are passed as skipped, so the module hands out the next ask meanwhile */
+    const waiting = [...this.batches.map(b => `${b.ask.sceneId}|${b.ask.seq}`), ...this.drafts.map(j => `${j.ask.sceneId}|${j.ask.seq}`)];
     const r = await this.foundry.eval(paintPendingIn, { skip: [...this.done, ...waiting] }); const ask = r?.ask;
     if (!r?.module || !ask?.sceneId || ask.seq == null) return;
     const k = `${ask.sceneId}|${ask.seq}`;
-    if (waiting.includes(k)) return;   /* an older module that ignores skip: the job is still with Google */
-    if (ask.kind !== "look") this.lastGrant = ask.grant ?? null;   /* a look ask carries no grant */
+    if (waiting.includes(k)) return;   /* an older module that ignores skip: the job is still with Google (or the helper) */
+    if (ask.kind !== "look" && !isDraft(this.cfg, ask)) this.lastGrant = ask.grant ?? null;   /* a look ask carries no grant; a draft one counts against nothing */
     this.busy = true;
     try {
       /* an ask painted (or failed) whose answer didn't reach the module: answer it again, without painting again */
       const owed = this.owed.get(k);
       if (owed) { await this.answer(ask, owed); return; }
-      if (ask.kind === "look") await this.lookOnly(ask); else if (ask.batch === true && this.cfg.paintBatch !== false && !hasMask(ask)) await this.submitBatch(ask);   /* a masked ask: Interactions only (0.15.0) */ else await this.paint(ask);
+      if (isDraft(this.cfg, ask)) await this.draftAsk(ask); else if (ask.kind === "look") await this.lookOnly(ask); else if (ask.batch === true && this.cfg.paintBatch !== false && !hasMask(ask)) await this.submitBatch(ask);   /* a masked ask: Interactions only (0.15.0) */ else await this.paint(ask);
     } finally { this.busy = false; }
   }
 
@@ -415,6 +442,111 @@ export class Painter {
       await this.finish(ask, res.response, { t0, model: b.model, size: b.size, key, photo: null, cost, costFrom: real != null ? "usage" : "flat", tokens, tries: 1, thinking: b.thinking, batch: b.name, fail: async (w, x = {}) => { drop(); return this.failer(ask, t0, b.model, b.size, () => key)(w, { batch: b.name, ...x }); } });
       if (this.batches.includes(b)) drop();
     }
+  }
+
+  /* ---------- the draft painter (0.16.0): an ask whose model is draftModel waits in `this.drafts` for the helper on the owner's PC, which polls
+     the door (src/draft.mjs) and takes it with its photograph (fetched here from this machine's Foundry), paints it with a local model and sends
+     the picture back. Saved and handed in like a Google painting (paintTarget, Foundry's HEAD check), at cost 0; never a look. Nothing here reads
+     the Google key, calls Google, or touches the ledger, the hour's guard, the day's ceiling or the spend. A job not taken within its wait, or
+     taken and not answered within draftJobS, is answered failed in words with `draft.away`. Held asks are passed to the module as skipped, and
+     `busy` is never held while one waits, so paid asks and other draft asks keep flowing. ---------- */
+  /** The helper as last seen: "never", "away" (no poll for draftSeenS), or the state it reported. */
+  helperState() { if (!this.helper) return "never"; return Date.now() - this.helper.at > Math.max(1, +this.cfg.draftSeenS || 20) * 1000 ? "away" : this.helper.state; }
+  draftWaiting() { return this.drafts.filter(j => !j.takenAt && !j.answering).length; }
+  draftSeen(state, round, why) { this.helper = { at: Date.now(), state, round, why }; }
+  /** A job the helper has taken and not yet answered, by its id, or null. */
+  draftTaken(id) { return id ? this.drafts.find(j => j.id === id && j.takenAt && !j.answering) ?? null : null; }
+  /* hands a draft result to the module (through `answer`, so an answer that doesn't land is handed in again), audits it, sets `last` */
+  async draftReply(ask, t0, result) {
+    const res = await this.answer(ask, result), seconds = (Date.now() - t0) / 1000;
+    this.last = result.failed ? { at: new Date().toISOString(), ok: false, why: result.failed, draft: true } : { at: new Date().toISOString(), ok: !res?.error, scene: ask.sceneId, seconds: +seconds.toFixed(1), cost: 0, costFrom: "draft" };
+    this.audit({ tool: "painter", args: { scene: ask.sceneId, seq: ask.seq, model: this.cfg.draftModel, draft: true }, ok: !result.failed && !res?.error, ms: Date.now() - t0, cost: 0, costFrom: "draft",
+      ...(result.failed ? { error: result.failed } : { path: result.path }), ...(result.draft ? { draft: result.draft } : {}), state: res?.state ?? null, ...(res?.error ? { answerError: res.error } : {}) });
+    this.log("paint", `${ask.sceneId}: ${result.failed ? `draft not painted (${result.failed})` : `draft painted on the PC in ${seconds.toFixed(1)} s (${result.path})`}`);
+    return res;
+  }
+  /* closes a job once: `make` gives the result; the job stays on the list (so the module's ask stays skipped) until the answer is handed in */
+  async draftClose(job, make) {
+    if (job.answering || !this.drafts.includes(job)) return null;
+    job.answering = true;
+    try { const result = await make(); const res = await this.draftReply(job.ask, job.at, result); return { result, res }; }
+    finally { this.drafts = this.drafts.filter(j => j !== job); }
+  }
+  async draftAsk(ask) {
+    const cfg = this.cfg, t0 = Date.now(), model = cfg.draftModel, fail = words => this.draftReply(ask, t0, { failed: words, model, seconds: 0 });
+    if (cfg.draftPainter !== true) return fail("The draft painter is off in the bridge's config (draftPainter).");
+    if (!helperKey(cfg.draftHelperKey)) return fail(cfg.draftHelperKey ? "The draft painter's helper key in the bridge's config (draftHelperKey) isn't an Ed25519 public key." : "The draft painter has no helper key in the bridge's config (draftHelperKey): run the helper with --init on the PC and put the key it prints there.");
+    try { photoUrl(cfg.foundryUrl, ask); paintTarget(cfg.foundryDataPath, ask, "png"); } catch (e) { return fail(`Couldn't read the photograph: ${e.message}`); }
+    /* painted already (a restart lost the answer): handed in again */
+    const done = ["png", "jpg", "webp"].map(e => paintTarget(cfg.foundryDataPath, ask, e)).find(t => fs.existsSync(t.file));
+    if (done) return this.draftReply(ask, t0, { path: done.rel, model, cost: 0, costFrom: "draft", seconds: 0, draft: { again: true } });
+    if (this.drafts.length >= 50) return fail("Too many draft asks are waiting for the PC (50).");
+    if (this.drafts.some(j => j.ask.sceneId === ask.sceneId && j.ask.seq === ask.seq)) return;
+    const wait = draftWait(cfg, ask);
+    this.drafts.push({ id: crypto.randomBytes(16).toString("hex"), ask, at: t0, wait, takenAt: null, answering: false });
+    this.log("paint", `${ask.sceneId}: a draft ask waits for the PC (up to ${wait} s)`);
+  }
+  /** The oldest job not yet taken, marked taken, with its photograph and cleaned facts, for the helper; null when none waits. A photograph
+      that can't be read answers that ask failed and the next job is tried. */
+  async draftTake() {
+    for (;;) {
+      const job = this.drafts.find(j => !j.takenAt && !j.answering); if (!job) return null;
+      job.takenAt = Date.now();
+      let photo = null, why = null;
+      try { photo = await this.fetchPhoto(photoUrl(this.cfg.foundryUrl, job.ask)); } catch (e) { why = e.message; }
+      if (why != null) { await this.draftClose(job, async () => ({ failed: `Couldn't read the photograph for the draft painter: ${why}`, model: this.cfg.draftModel, seconds: (Date.now() - job.at) / 1000 })); continue; }
+      if (job.answering || !this.drafts.includes(job)) continue;   /* given up meanwhile */
+      const a = job.ask;
+      return { id: job.id, facts: draftFacts(a.draft), size: a.size === "2K" ? "2K" : "1K", aspect: typeof a.aspect === "string" && /^\d{1,3}:\d{1,3}$/.test(a.aspect) ? a.aspect : null,
+        name: `${a.sceneId}-${a.floor}-${a.seq}`.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 120),
+        photo: { mime: /^image\/[a-z0-9.+-]{1,40}$/i.test(photo.mime) ? photo.mime : "application/octet-stream", data: photo.data.toString("base64") } };
+    }
+  }
+  /** The helper's painting for a taken job (bytes already checked to be PNG or JPEG): saved at the paint target, checked on Foundry, handed in. */
+  async draftAnswer(job, data, ext, round) {
+    const cfg = this.cfg, ask = job.ask, model = cfg.draftModel;
+    const r = await this.draftClose(job, async () => {
+      const seconds = (Date.now() - job.at) / 1000;
+      let target;
+      try { target = paintTarget(cfg.foundryDataPath, ask, ext); fs.mkdirSync(path.dirname(target.file), { recursive: true }); fs.writeFileSync(target.file, data); }
+      catch (e) { return { failed: `Couldn't save the draft painting: ${e.message}`, model, seconds }; }
+      try { const chk = await fetch(`${cfg.foundryUrl.replace(/\/+$/, "")}/${target.rel.split("/").map(encodeURIComponent).join("/")}`, { method: "HEAD", signal: AbortSignal.timeout(15000) }); if (!chk.ok) throw new Error(`Foundry answered ${chk.status}`); }
+      catch (e) { return { failed: `The draft painting was saved as ${target.rel} but Foundry doesn't serve it (${e.message}); check foundryDataPath.`, model, seconds }; }
+      /* never a look for a draft, even when the ask carries one */
+      return { path: target.rel, model, cost: 0, costFrom: "draft", seconds, draft: { round: round === undefined ? (this.helper?.round ?? null) : round } };
+    });
+    if (r && !r.result.failed) this.draftPainted++;
+    return !!r && !r.result.failed && !r.res?.error;
+  }
+  /** The helper gave a taken job up (/draft/fail). */
+  async draftGaveUp(job, why, state) {
+    return this.draftClose(job, async () => ({ failed: `The draft painter on the PC stopped${why ? `: ${why}` : "."}`, model: this.cfg.draftModel, seconds: (Date.now() - job.at) / 1000, draft: { away: true, state: state ?? this.helperState() } }));
+  }
+  /* each tick, not held by a painting: jobs past their wait or draftJobS are answered failed, and the module is told how the helper stands
+     when that changes (and at most once a minute otherwise) */
+  async draftSweep() {
+    if (this.sweeping) return; this.sweeping = true;
+    try {
+      const cfg = this.cfg, model = cfg.draftModel;
+      for (const job of [...this.drafts]) {
+        const now = Date.now(); if (job.answering) continue;
+        if (!job.takenAt && now - job.at > job.wait * 1000) {
+          const st = this.helperState(), held = st === "busy" || st === "paused", why = held ? cleanWhy(this.helper?.why) : "";
+          const words = held ? `is ${st}${why ? ` (${why})` : ""}` : st === "ready" ? "is on but didn't take it" : "is away";
+          await this.draftClose(job, async () => ({ failed: `The draft painter on the PC ${words} (no answer in ${Math.round(job.wait)} s).`, model, seconds: (Date.now() - job.at) / 1000, draft: { away: true, state: ["ready", "busy", "paused"].includes(st) ? st : "away" } }));
+        } else if (job.takenAt && now - job.takenAt > Math.max(1, +cfg.draftJobS || 300) * 1000) {
+          await this.draftClose(job, async () => ({ failed: `The draft painter on the PC took too long (no painting in ${Math.max(1, +cfg.draftJobS || 300)} s).`, model, seconds: (Date.now() - job.at) / 1000, draft: { away: true } }));
+        }
+      }
+      const st = this.helperState(), now = Date.now();
+      if (st !== "never") {
+        const key = `${st}|${this.helper.round}`;
+        if (!this.told || this.told.key !== key || now - this.told.at >= 60e3) {
+          this.told = { key, at: now };
+          try { await this.foundry.eval(draftSeenIn, { state: st, round: this.helper.round ?? null, at: new Date(this.helper.at).toISOString() }); } catch { /* the page went away: told again later */ this.told = null; }
+        }
+      }
+    } finally { this.sweeping = false; }
   }
 
   /* ---------- the look (0.8.0): a vision model compares a painting with its photograph and says, in the module's words, what was added ----------

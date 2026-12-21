@@ -159,7 +159,23 @@ const DEFAULTS = {
   lookTimeoutS: 240,
   paintPollS: 5,
   paintTimeoutS: 150,
-  paintRetryMs: 5000
+  paintRetryMs: 5000,
+  /* ---- the draft painter (0.16.0): a helper on the owner's PC paints draft floors with a local model, for nothing. The PC fetches the work: it
+     polls /draft/next, /draft/answer and /draft/fail here with requests signed by its own Ed25519 key; the bridge never calls it. Off unless true:
+     the routes then don't exist. A draft never reads the Google key, calls Google or counts against paintMaxPerHour, the daily ceiling or the spend. ---- */
+  draftPainter: false,
+  /* an ask whose `model` is exactly this is a draft ask (checked before paintModelsAllowed, and need not be in it) */
+  draftModel: "local-klein",
+  /* the helper's public key (not a secret): base64 of the raw 32 bytes, as the helper's --init prints it (base64 SPKI DER or PEM are taken too) */
+  draftHelperKey: "",
+  /* how long a draft ask may wait for the helper to take it, in seconds (an ask's own draftWaitS, 1 to 3600, wins) */
+  draftWaitS: 420,
+  /* how long a taken job may run before it is given up, in seconds */
+  draftJobS: 300,
+  /* the helper counts as away when it hasn't polled for this long, in seconds */
+  draftSeenS: 20,
+  /* the largest painting the helper may send, in megabytes */
+  draftMaxMB: 20
 };
 
 export function loadConfig() {

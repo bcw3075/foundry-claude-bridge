@@ -68,9 +68,9 @@ export function startStub(port = 30999) {
       const ask={pending:async skip=>{const r=window.__stubAsk;r.skips=skip;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(r.ask.sceneId+"|"+r.ask.seq)?r.ask:null},
         tool:async(sid,name,input)=>{window.__stubAsk.tools.push({sid,name,input});return name==="find_creatures"?{creatures:[{uuid:"Actor.w1",name:"Wolf",level:1}]}:{error:"stub: no "+name}},
         answer:async(sid,seq,a,meta)=>{window.__stubAsk.answers.push({sid,seq,a,meta});return meta?.failed?{state:"refused",error:meta.failed}:{state:"answered"}}};
-      /* Angel's Map Generator (bridge 0.6.0): set __stubPaint.ask to a pending ask; answer records what the painter hands back */
-      window.__stubPaint={ask:null,answers:[],throws:0}; window.__stubDescribe={ask:null,answers:[]};
-      const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:(skip,opts)=>{const r=window.__stubPaint;r.skips=skip;r.kinds=opts?.kinds??null;return r.ask&&!r.answers.some(x=>x.seq===r.ask.seq)&&!(skip||[]).includes(r.ask.sceneId+"|"+r.ask.seq)?r.ask:null},
+      /* Angel's Map Generator (bridge 0.6.0): set __stubPaint.ask to a pending ask (0.16.0: or push several onto __stubPaint.asks, oldest first); answer records what the painter hands back */
+      window.__stubPaint={ask:null,asks:[],answers:[],throws:0}; window.__stubDescribe={ask:null,answers:[]};
+      const mapGenerator={id:"angel-map-generator",version:"0.1.0",active:true,api:{paint:{pending:(skip,opts)=>{const r=window.__stubPaint;r.skips=skip;r.kinds=opts?.kinds??null;return [r.ask,...(r.asks||[])].find(q=>q&&!r.answers.some(x=>x.seq===q.seq)&&!(skip||[]).includes(q.sceneId+"|"+q.seq))??null},
         answer:async(sid,seq,res)=>{const r=window.__stubPaint;if(r.throws>0){r.throws--;throw new Error("stub: the page went away")}r.answers.push({sid,seq,res});return res?.failed?{state:"failed"}:{state:"painted"}},
         lookAnswer:async(sid,seq,res)=>{const r=window.__stubPaint;r.answers.push({sid,seq,res,kind:"look"});return {state:res?.failed?"failed":"looked"}}},
         /* bridge 0.9.0: the build dialog's "describe it"; set __stubDescribe.ask to a pending ask */

@@ -15,6 +15,7 @@ import { registerTools } from "./tools.mjs";
 import { SessionManager } from "./sessions.mjs";
 import { ApiWorker } from "./worker.mjs";
 import { Painter } from "./painter.mjs";
+import { draftRoutes } from "./draft.mjs";
 import { confirmUpdate } from "./update.mjs";
 
 let cfg;
@@ -70,9 +71,12 @@ app.use(mcpAuthRouter({
   scopesSupported: ["foundry"], serviceDocumentationUrl: new URL("/", cfg.publicUrl)
 }));
 app.post("/approve", express.urlencoded({ extended: false }), (req, res) => provider.handleApprove(req, res));
+/* the draft painter's door (0.16.0): the helper on the owner's PC fetches draft jobs with signed requests. Only when draftPainter is true;
+   otherwise the routes don't exist and answer 404 like any unknown path */
+if (cfg.draftPainter === true) draftRoutes(app, cfg, painter, log);
 
 app.get("/", (req, res) => res.type("text").send(`Foundry Claude Bridge\nAdd ${mcpUrl.href} as a custom connector in Claude.\nFoundry: ${foundry.state}\n`));   /* the reason it is down is in foundry_status, behind sign-in (0.13.0) */
-app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key" }));
+app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key", draft: cfg.draftPainter === true ? ({ never: "away" }[painter.helperState()] ?? painter.helperState()) : "off" }));
 
 const bearer = requireBearerAuth({ verifier: provider, resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl), expectedResource: mcpUrl });
 app.all("/mcp", bearer, express.json({ limit: "4mb" }), async (req, res) => {
@@ -98,7 +102,7 @@ const listen = (host) => new Promise(res => { const s = app.listen(cfg.port, hos
   log("http", `listening on http://${host.includes(":") ? "[" + host + "]" : host}:${cfg.port}`); res(s); }); });
 for (const h of ["127.0.0.1", "::1"]) { const s = await listen(h); if (s) servers.push(s); }
 if (!servers.length) { log("http", `could not open port ${cfg.port} (is another copy of the bridge running?): stopping`); process.exit(1); }
-log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "off"}, ui ${cfg.allowUi ? "ALLOWED (" + cfg.uiWorlds.join(", ") + ")" : "off"}, api ${worker.on ? "on (Encounter Builder's API route)" : "off (no anthropicApiKey)"}, admin ${cfg.allowAdmin ? "ALLOWED (module_swap, world_switch, bridge_update)" : "off"}, paint ${painter.hasKey ? "on (" + cfg.paintModel + ")" : "off (no key file)"}`);
+log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "off"}, ui ${cfg.allowUi ? "ALLOWED (" + cfg.uiWorlds.join(", ") + ")" : "off"}, api ${worker.on ? "on (Encounter Builder's API route)" : "off (no anthropicApiKey)"}, admin ${cfg.allowAdmin ? "ALLOWED (module_swap, world_switch, bridge_update)" : "off"}, paint ${painter.hasKey ? "on (" + cfg.paintModel + ")" : "off (no key file)"}, draft ${cfg.draftPainter === true ? (cfg.draftHelperKey ? "on (/draft, " + cfg.draftModel + ")" : "on but no draftHelperKey") : "off"}`);
 /* an update counts as good only once the new code serves and its browser has started (0.11.0; 0.7.0 confirmed on serving alone) */
 foundry.start().then(up => { if (up) confirmUpdate(cfg, log); else foundry.onLaunch = () => confirmUpdate(cfg, log); });
 painter.start();   /* with no key file it answers each ask "no key" */
