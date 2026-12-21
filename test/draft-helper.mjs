@@ -103,6 +103,12 @@ export async function helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir
     check("helper: with too little free graphics memory it reports busy and takes nothing", r5.code === 0 && st5.helper.state === "busy" && st5.taken === 0 && c5.some(x => x.path === "/system_stats") && !c5.some(x => x.path === "/prompt")
       && /is busy \(the graphics card is in use\)/.test(a803?.failed ?? ""), JSON.stringify({ st5: st5?.helper, a803: a803?.failed, out: r5.out.slice(-300) }));
 
+    /* review 2: little free memory because this helper's own ComfyUI holds its model already: that memory is its own, so the job is taken */
+    await dask(809, ", draftWaitS: 20"); await waitFor(async () => (await pstat())?.waiting === 1);
+    const own = conf("ownvram", 30879, {}, ["--vram", "2000", "--held", "12000"]), r5b = await run(own.file).done;
+    await waitFor(async () => !!(await bySeq(809)), 10000); const a809 = await bySeq(809);
+    check("helper: memory its own ComfyUI already holds doesn't count against it (a second job is still painted)", r5b.code === 0 && !!a809?.path && calls(own.rec).some(x => x.path === "/prompt"), JSON.stringify({ a809, out: r5b.out.slice(-300) }));
+
     /* a ComfyUI this helper didn't start: busy, never a workflow, an interrupt or a stop */
     const frec = path.join(W, "foreign.calls"), fc = spawn(process.execPath, [COMFY, "--port", "30876", "--record", frec], { stdio: "ignore" }); stubPids.push(fc.pid);
     await waitFor(() => up(30876), 5000);

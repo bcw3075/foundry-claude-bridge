@@ -231,8 +231,11 @@ export class Helper {
         if (now - (this.startFailedAt ?? -Infinity) < 60e3) return { ...s, waiting, took: false };
         try { await this.startComfy(); } catch (e) { if (!(e instanceof PauseError)) this.startFailedAt = Date.now(); throw e; }
       }
-      const free = (await this.stats())?.devices?.[0]?.vram_free;
-      if (typeof free === "number" && free < (+this.cfg.minFreeMB || 0) * 1048576) {
+      /* the card's free memory, plus what this helper's own ComfyUI already holds (its loaded model would otherwise count against itself
+         from the second job on). A card in use while ours holds almost nothing means another program has it: ours is stopped at once */
+      const dev = (await this.stats())?.devices?.[0], held = typeof dev?.torch_vram_total === "number" ? dev.torch_vram_total : 0, free = typeof dev?.vram_free === "number" ? dev.vram_free + held : null;
+      if (free != null && free < (+this.cfg.minFreeMB || 0) * 1048576) {
+        if (held < 512 * 1048576) this.stopComfy("the graphics card is in use by another program");
         await this.next("busy", s.round, "the graphics card is in use", false);
         this.log(`a job waits but the graphics card has only ${Math.round(free / 1048576)} MB free (minFreeMB ${this.cfg.minFreeMB})`);
         return { ...s, waiting, took: false };
