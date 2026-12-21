@@ -69,7 +69,7 @@ const makeZip = (entries, deflate = true) => {
 };
 
 const results = []; const check = (name, ok, info = "") => { results.push([name, ok, info]); console.log(`${ok ? "PASS" : "FAIL"} ${name}${info ? " — " + info : ""}`); };
-const stub = await startStub(30999);
+const stub = await startStub(30999, { backupsDir: path.join(fdata, "Backups") });
 let bridge2 = null;
 const bridge = spawn(process.execPath, ["src/server.mjs"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
 let out = ""; bridge.stdout.on("data", d => { out += d; }); bridge.stderr.on("data", d => { out += d; });
@@ -1126,14 +1126,29 @@ try {
   r = await sw({ world: "other-world" });
   check("world_switch switches worlds through setup with the admin password and the bridge joins", r.ok && r.data.changed && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app restarted/.test(x.step)), r.text.slice(0, 400));
   r = await call("foundry_status"); check("foundry_status shows the new world", r.ok && r.data.worldId === "other-world", r.text.slice(0, 120));
+  { const a = await (await fetch("http://127.0.0.1:30999/stub/admin")).json();
+    check("the setup sign-in passes Foundry's origin check (0.16.2): signed in, no request refused for its origin, one wrong password before", a.signedIn >= 1 && a.refusedOrigin === 0 && a.failed === 1, JSON.stringify(a)); }
   r = await sw({ world: "ghost-world" });
   check("world_switch says why Foundry wouldn't launch a world", !r.ok && /couldn't launch ghost-world: The world ghost-world does not exist/.test(r.text) && /other-world shut down/.test(r.text), r.text);
   put(secretFile, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(stub.adminPassword)]));
   r = await call("world_switch", {}); check("world_switch lists nothing running at the setup screen", r.ok && r.data.running === null, r.text.slice(0, 80));
   r = await sw({ world: "pf2-test" });
-  check("world_switch launches from the setup screen (UTF-8 password file with a BOM, no line end)", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 300));
+  check("world_switch launches from the setup screen through the sign-in (UTF-8 password file with a BOM, no line end)", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app (closed|restarted)/.test(x.step)), r.text.slice(0, 300));
   r = await sw({ world: "pf2-test", relaunch: true });
-  check("world_switch relaunch restarts the running world", r.ok && r.data.changed && r.data.from === "pf2-test" && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 300));
+  check("world_switch relaunch restarts the running world through the sign-in", r.ok && r.data.changed && r.data.from === "pf2-test" && r.data.to === "pf2-test" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app (closed|restarted)/.test(x.step)), r.text.slice(0, 300));
+  /* a world from an older Foundry (0.16.2): Foundry won't launch it from the command line, so without the sign-in the switch stops and
+     starts the old world again; with it, Foundry backs the world up, then migrates it as it launches */
+  put(secretFile, "wrong password\n");
+  r = await sw({ world: "old-world", migrate: true });
+  check("world_switch with migrate and a refused password stops, says why, and starts the old world again", !r.ok && /needs a migration/.test(r.text) && /refused the admin password/.test(r.text) && /pf2-test (was|is) start/.test(r.text) && !r.text.includes("wrong password"), r.text.slice(0, 400));
+  for (let i = 0; i < 60; i++) { await new Promise(z => setTimeout(z, 1000)); const al = await (await fetch("http://127.0.0.1:30999/stub/alive")).json(); const st = await call("foundry_status", {}); if (al.alive && al.online.some(n => n !== "Gamemaster") && st.ok && st.data?.connected && st.data?.worldId === "pf2-test") break; }
+  check("the old world is back after the refused migration", (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).id === "pf2-test");
+  put(secretFile, stub.adminPassword + "\n");
+  r = await sw({ world: "old-world", migrate: true });
+  { const a = await (await fetch("http://127.0.0.1:30999/stub/admin")).json(), b = a.backups.find(x => x.world === "old-world"), l = a.launches.find(x => x.world === "old-world");
+    check("world_switch with migrate signs in, has Foundry back the world up, then launches it once the backup is complete", r.ok && r.data.to === "old-world" && r.data.bridge === "joined" && r.data.steps.some(x => /old-world backed up by Foundry \(world\.old-world\.\d{4}-\d\d-\d\d\.\d+/.test(x.step)) && r.data.steps.some(x => /running \(migrated from 13\.351\)/.test(x.step)) && b && l?.migrated && l.at >= b.at && fs.existsSync(path.join(fdata, "Backups", "worlds", "old-world", b.id + ".json")), r.text.slice(0, 500) + " " + JSON.stringify(a).slice(0, 300)); }
+  r = await sw({ world: "pf2-test" });
+  check("world_switch back from the migrated world", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 200));
   check("world_switch answered \"in progress\" and lastSwitch carried the result", sawProgress);
   await fetch("http://127.0.0.1:30999/stub/app/quit", { method: "POST" });
   r = await call("world_switch", {});

@@ -271,6 +271,10 @@ export class FoundryAdmin {
 
   async http(method, route, { form, json, timeoutMs = 30000 } = {}) {
     const headers = { "user-agent": "foundry-claude-bridge" };
+    /* Foundry 14 refuses (400, before any handler runs) a POST whose Origin isn't its own address, and a request with no Origin and no
+       Sec-Fetch-Site at all, which is what Node's fetch sends: this is why every setup sign-in up to 0.16.1 failed. Its own address is
+       req.protocol://req.host, i.e. foundryUrl's origin for a direct loopback request. */
+    if (method !== "GET" && method !== "HEAD") headers.origin = new URL(this.base).origin;
     if (this.jar.size) headers.cookie = [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ");
     let body;
     if (form) { headers["content-type"] = "application/x-www-form-urlencoded"; body = new URLSearchParams(form).toString(); }
@@ -295,9 +299,36 @@ export class FoundryAdmin {
   /** Sign in to the setup screen as the administrator. */
   async auth(pw) {
     await this.http("GET", "/auth", { timeoutMs: 10000 });
-    await this.http("POST", "/auth", { form: { adminPassword: pw, action: "adminAuth" }, timeoutMs: 10000 });
+    /* the setup page's own form: adminPassword and the button's action, urlencoded; never adminUsername (Foundry compares it with its
+       configured name, null here, so even an empty one fails). Success is a redirect to /setup; a wrong password re-renders with 401. */
+    const p = await this.http("POST", "/auth", { form: { adminPassword: pw, action: "adminAuth" }, timeoutMs: 10000 });
+    await p.arrayBuffer().catch(() => null);
+    const why = p.status === 401 ? "Foundry refused the admin password in the file (401)."
+      : p.status === 429 ? `Foundry is refusing setup sign-ins for a while after too many failed ones (429${p.headers.get("retry-after") ? `, retry after ${p.headers.get("retry-after")} s` : ""}).`
+      : p.status === 400 ? "Foundry refused the bridge's sign-in request before checking the password (400: its origin check)."
+      : p.status === 405 ? "This Foundry signs administrators in from outside (externalAdminAuth), so the password file can't be used (405)."
+      : null;
+    if (why) throw Object.assign(new Error(why), { status: p.status });
     const r = await this.http("GET", "/setup", { timeoutMs: 10000 });
-    if (r.status !== 200) throw new Error("Foundry refused the admin password in the file.");
+    await r.arrayBuffer().catch(() => null);
+    if (r.status !== 200) throw Object.assign(new Error(`Foundry didn't open its setup page after the sign-in (sign-in ${p.status}, setup ${r.status}${r.headers.get("location") ? " to " + r.headers.get("location") : ""}).`), { status: r.status });
+  }
+
+  /**
+   * Foundry's own world backup, as the setup page makes it before a migration (signed in, no world running): POST /setup createBackup,
+   * which answers at once and writes Backups/worlds/<id>/<backupId>.bak; the .json beside it is written only when the backup is complete
+   * (an error removes the .bak and writes no .json), so that file is the done signal. Answers { id, size, seconds }.
+   */
+  async backup(worldId, ms, note = "Before a migration, by the Foundry bridge's world_switch") {
+    const t0 = Date.now(), d = new Date(t0);
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const id = `world.${worldId}.${day}.${t0}`, dir = path.join(this.cfg.foundryBackupsPath, "worlds", worldId), done = path.join(dir, `${id}.json`);
+    const r = await this.http("POST", "/setup", { json: { action: "createBackup", backups: [{ type: "world", packageId: worldId, note, id }] }, timeoutMs: 15000 });
+    const t = await r.text().catch(() => ""); let j = null; try { j = JSON.parse(t); } catch { /* not JSON */ }
+    if (r.status !== 200 || j?.error) throw new Error(`Foundry wouldn't back up ${worldId}: ${j?.error ?? `it answered ${r.status}`}.`);
+    const m = await this.until(async () => { try { return JSON.parse(fs.readFileSync(done, "utf8")); } catch { return null; } }, ms);
+    if (!m) throw new Error(`Foundry's backup of ${worldId} wasn't finished after ${Math.round(ms / 1000)} s (no ${done}), so the world wasn't launched.`);
+    return { id, size: m.size ?? null, seconds: Math.round((Date.now() - t0) / 100) / 10 };
   }
 
   /** Launch a world and wait until Foundry says it is running. */

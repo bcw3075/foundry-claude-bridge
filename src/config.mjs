@@ -96,6 +96,9 @@ const DEFAULTS = {
   worldSwitchAnswerS: 45,
   /* how long world_switch may take in all, in seconds (a client cuts a call at about 230 s) */
   worldSwitchS: 170,
+  /* before launching a world that Foundry will migrate, world_switch has Foundry back it up first (as its setup page does with the box
+     ticked) and waits up to this long for the backup, on top of worldSwitchS (0.16.2) */
+  worldBackupS: 900,
   /* ---- the painter (0.6.0): paints floors for Angel's Map Generator with the owner's Google image key. It paints only when the key file exists
      (one line, the key; in secrets/ like the admin password). Read only at the moment of a call: never logged, audited, returned or sent anywhere
      but paintUrl. ---- */
@@ -193,6 +196,7 @@ export function loadConfig() {
   fs.mkdirSync(cfg.dataDir, { recursive: true });
   cfg.publicUrl = cfg.publicUrl.replace(/\/+$/, "");
   cfg.foundryDataPath = path.resolve(ROOT, cfg.foundryDataPath);
+  cfg.foundryBackupsPath = path.resolve(ROOT, cfg.foundryBackupsPath || path.join(cfg.foundryDataPath, "..", "Backups"));
   cfg.moduleBackupDir = path.resolve(ROOT, cfg.moduleBackupDir || path.join(cfg.foundryDataPath, "..", "module-backups"));
   cfg.bridgeRoot = path.resolve(ROOT, cfg.bridgeRoot || ".");
   cfg.bridgeBackupDir = path.resolve(ROOT, cfg.bridgeBackupDir || `${cfg.bridgeRoot}-backups`);
