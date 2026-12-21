@@ -196,7 +196,7 @@ export class Painter {
     /* Batch jobs not yet answered, kept across restarts */
     this.batchFile = path.join(cfg.dataDir, "paint-batches.json");
     try { this.batches = JSON.parse(fs.readFileSync(this.batchFile, "utf8")).filter(b => typeof b?.name === "string" && b.ask); } catch { this.batches = []; }
-    /* 0.16.0: the draft painter's jobs ({ id, ask, at, wait, takenAt, round, answering }), in memory (a restart loses them; the module asks again), the
+    /* 0.16.0: the draft painter's jobs ({ id, ask, at, from, wait, takenAt, taking, round, answering }; `from`, 0.16.1, is when the job's wait last started), in memory (a restart loses them; the module asks again), the
        helper as last seen ({ at, state, round, why }), what the module was last told, and counts since start */
     this.drafts = []; this.helper = null; this.told = null; this.draftPainted = 0; this.draftRefused = 0; this.sweeping = false;
   }
@@ -452,8 +452,8 @@ export class Painter {
   /* ---------- the draft painter (0.16.0): an ask whose model is draftModel waits in `this.drafts` for the helper on the owner's PC, which polls
      the door (src/draft.mjs) and takes it with its photograph (fetched here from this machine's Foundry), paints it with a local model and sends
      the picture back. Saved and handed in like a Google painting (paintTarget, Foundry's HEAD check), at cost 0; never a look. Nothing here reads
-     the Google key, calls Google, or touches the ledger, the hour's guard, the day's ceiling or the spend. A job not taken within its wait, or
-     taken and not answered within draftJobS, is answered failed in words with `draft.away`. Held asks are passed to the module as skipped, and
+     the Google key, calls Google, or touches the ledger, the hour's guard, the day's ceiling or the spend. A job not taken within its wait (counted
+     only while no job is taken, from the ask or the last painting handed in, whichever is later; 0.16.1), or taken and not answered within draftJobS, is answered failed in words with `draft.away`. Held asks are passed to the module as skipped, and
      `busy` is never held while one waits, so paid asks and other draft asks keep flowing. ---------- */
   /** The helper as last seen: "never", "away" (no poll for draftSeenS), or the state it reported. */
   helperState() { if (!this.helper) return "never"; return Date.now() - this.helper.at > Math.max(1, +this.cfg.draftSeenS || 20) * 1000 ? "away" : this.helper.state; }
@@ -501,7 +501,7 @@ export class Painter {
     if (this.drafts.length >= 50) return fail("Too many draft asks are waiting for the PC (50).");
     if (this.drafts.some(j => j.ask.sceneId === ask.sceneId && j.ask.seq === ask.seq)) return;
     const wait = draftWait(cfg, ask);
-    this.drafts.push({ id: crypto.randomBytes(16).toString("hex"), ask, at: t0, wait, takenAt: null, taking: false, round: null, answering: false });
+    this.drafts.push({ id: crypto.randomBytes(16).toString("hex"), ask, at: t0, from: t0, wait, takenAt: null, taking: false, round: null, answering: false });
     this.log("paint", `${ask.sceneId}: a draft ask waits for the PC (up to ${wait} s)`);
   }
   /** The oldest job not yet taken, marked taken, with its photograph and cleaned facts, for the helper; null when none waits. A photograph
@@ -540,7 +540,11 @@ export class Painter {
       /* never a look for a draft, even when the ask carries one */
       return { path: target.rel, model, cost: 0, costFrom: "draft", seconds, draft: { round: job.round ?? null } };
     });
-    if (r && !r.result.failed) this.draftPainted++;
+    if (r && !r.result.failed) {
+      this.draftPainted++;
+      /* 0.16.1: the PC is working through the queue, so every job still waiting gets its full wait again from now (`from`; `at` stays for `seconds`) */
+      const now = Date.now(); for (const j of this.drafts) if (!j.takenAt && !j.answering) j.from = now;
+    }
     return !!r && !r.result.failed && !r.res?.error;
   }
   /** The helper gave a taken job up (/draft/fail). */
@@ -548,17 +552,22 @@ export class Painter {
     return this.draftClose(job, async () => ({ failed: `The draft painter on the PC stopped${why ? `: ${why}` : "."}`, model: this.cfg.draftModel, seconds: (Date.now() - job.at) / 1000, draft: { away: true, state: state ?? this.helperState() } }));
   }
   /* each tick, not held by a painting: jobs past their wait or draftJobS are answered failed, and the module is told how the helper stands
-     when that changes (and at most once a minute otherwise) */
+     when that changes (and at most once a minute otherwise). 0.16.1: the wait is how long an ask may wait for a PC that is NOT painting drafts:
+     while any job is taken (or its photograph is being fetched for the helper) no waiting job times out, and its clock counts from `from`, the
+     later of the ask and the last painting handed in (draftAnswer). A take, a failure or a timeout restarts nothing, so a helper that takes a
+     job and never answers holds the queue for at most draftJobS + wait, and one that fails every job can't keep it alive. */
   async draftSweep() {
     if (this.sweeping) return; this.sweeping = true;
     try {
       const cfg = this.cfg, model = cfg.draftModel;
       for (const job of [...this.drafts]) {
         const now = Date.now(); if (job.answering || job.taking) continue;
-        if (!job.takenAt && now - job.at > job.wait * 1000) {
+        const from = job.from ?? job.at, painting = this.drafts.some(j => j.takenAt || j.taking);
+        if (!job.takenAt && !painting && now - from > job.wait * 1000) {
           const st = this.helperState(), held = st === "busy" || st === "paused", why = held ? cleanWhy(this.helper?.why) : "";
           const words = held ? `is ${st}${why ? ` (${why})` : ""}` : st === "ready" ? "is on but didn't take it" : "is away";
-          await this.draftClose(job, async () => ({ failed: `The draft painter on the PC ${words} (no answer in ${Math.round(job.wait)} s).`, model, seconds: (Date.now() - job.at) / 1000, draft: { away: true, state: ["ready", "busy", "paused"].includes(st) ? st : "away" } }));
+          const since = from > job.at ? `nothing painted in the last ${Math.round(job.wait)} s` : `no answer in ${Math.round(job.wait)} s`;
+          await this.draftClose(job, async () => ({ failed: `The draft painter on the PC ${words} (${since}).`, model, seconds: (Date.now() - job.at) / 1000, draft: { away: true, state: ["ready", "busy", "paused"].includes(st) ? st : "away" } }));
         } else if (job.takenAt && now - job.takenAt > Math.max(1, +cfg.draftJobS || 420) * 1000) {
           await this.draftClose(job, async () => ({ failed: `The draft painter on the PC took too long (no painting in ${Math.max(1, +cfg.draftJobS || 420)} s).`, model, seconds: (Date.now() - job.at) / 1000, draft: { away: true } }));
         }

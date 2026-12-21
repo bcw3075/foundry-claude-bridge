@@ -909,7 +909,42 @@ try {
       const ow10 = pa.owed.get("sUnit|10"), ow11 = pa.owed.get("sUnit|11");
       check("draft: with Foundry away a job past its wait is closed and its answer kept; a painting saved while Foundry doesn't answer the HEAD check stays painted (kept to hand in); a 4xx still fails it",
         pa.drafts.length === 0 && /is away/.test(ow10?.failed ?? "") && ow11?.path === `${DIR}/sUnit-ground-paint-11.png` && !ow11.failed && fs.existsSync(path.join(t9, ...ow11.path.split("/"))) && pa.draftPainted === 1
-        && /Foundry answered 404/.test(got4[0]?.failed ?? ""), JSON.stringify({ ow10, ow11, got4 })); }
+        && /Foundry answered 404/.test(got4[0]?.failed ?? ""), JSON.stringify({ ow10, ow11, got4 }));
+      /* 0.16.1 (review finding M1): the wait counts only while the PC is not painting drafts. Times are set in the past instead of slept. */
+      const tw = path.join(dataDir, "draft-wait"); fs.rmSync(tw, { recursive: true, force: true }); fs.mkdirSync(tw, { recursive: true });
+      const mk = (over = {}) => { const ans = [], pw = new Painter({ ...base, dataDir: tw, foundryDataPath: tw, foundryUrl: "http://127.0.0.1:9", draftPainter: true, draftHelperKey: DKEY, ...over },
+        { state: "ready", eval: async (fn, a) => { if (a?.result) ans.push({ seq: a.seq, ...a.result }); return { state: "failed" }; } }, () => {}, () => {});
+        pw.fetchPhoto = async () => ({ mime: "image/jpeg", data: Buffer.from("x") }); pw.ans = ans; return pw; };
+      const job = (seq, ago, wait) => ({ id: String(seq).padStart(32, "0"), ask: { ...dq, seq }, at: Date.now() - ago, from: Date.now() - ago, wait, takenAt: null, taking: false, round: null, answering: false });
+      const res = (pw, seq) => pw.ans.find(x => x.seq === seq) ?? null;
+      /* (1) two asks wait; the first is taken and painted after longer than the wait: the second isn't failed meanwhile and is handed out next */
+      const w1 = mk(); w1.drafts.push(job(21, 1000, 5), job(22, 1000, 5));
+      const k1 = await w1.draftTake(); w1.drafts[0].takenAt = Date.now() - 10e3;   /* painting for 10 s, twice the wait */
+      await w1.draftSweep(); const kept1 = w1.drafts.length === 2 && w1.ans.length === 0;
+      const ok1 = await w1.draftAnswer(w1.drafts[0], png(4, 4), "png"); const k2 = await w1.draftTake();
+      check("draft 0.16.1: while the PC paints a draft, a waiting ask past its wait isn't failed, and it is handed out after the painting",
+        k1?.id === "0".repeat(30) + "21" && kept1 && ok1 && k2?.id === "0".repeat(30) + "22" && w1.draftPainted === 1, JSON.stringify({ k1: k1?.id, kept1, ok1, k2: k2?.id, ans: w1.ans }));
+      /* (2) after a painting the waiting ask's wait starts again: not failed at once although it is older than its wait; failed once a full wait passes */
+      const w2 = mk(); w2.drafts.push(job(23, 20e3, 5), job(24, 20e3, 5));
+      await w2.draftTake(); await w2.draftAnswer(w2.drafts[0], png(4, 4), "png"); await w2.draftSweep();
+      const kept2 = w2.drafts.length === 1 && w2.drafts[0].ask.seq === 24 && !res(w2, 24) && w2.drafts[0].at < w2.drafts[0].from;
+      w2.drafts[0].from = Date.now() - 6e3; await w2.draftSweep(); const r24 = res(w2, 24);
+      check("draft 0.16.1: a painting handed in restarts the wait of every ask still waiting (from, not at); a full wait later with nothing painted it fails, saying so",
+        kept2 && /^The draft painter on the PC is away \(nothing painted in the last 5 s\)\.$/.test(r24?.failed ?? "") && r24.draft?.away === true && r24.seconds >= 20, JSON.stringify({ kept2, r24 }));
+      /* (3) a helper takes a job and never answers: that job fails after draftJobS, the other within its wait after that (no restart on a take or a timeout) */
+      const w3 = mk({ draftJobS: 3 }); w3.drafts.push(job(25, 2e3, 5), job(26, 2e3, 5));
+      await w3.draftTake(); w3.drafts[0].takenAt = Date.now() - 2e3; await w3.draftSweep(); const held3 = w3.drafts.length === 2;
+      w3.drafts[0].takenAt = Date.now() - 4e3; await w3.draftSweep(); const r25 = res(w3, 25), mid3 = w3.drafts.length === 1 && !res(w3, 26);
+      w3.drafts[0].from -= 4e3; w3.drafts[0].at -= 4e3; await w3.draftSweep(); const r26 = res(w3, 26);
+      /* and a helper that fails a job restarts nothing either */
+      const w3b = mk(); w3b.drafts.push(job(27, 6e3, 5), job(28, 6e3, 5)); const k3b = await w3b.draftTake(); await w3b.draftGaveUp(w3b.drafts[0], "out of memory"); await w3b.draftSweep();
+      check("draft 0.16.1: a job taken and never answered fails after draftJobS and holds the others only until then; the other fails within its wait after; a /draft/fail restarts no clock",
+        held3 && /took too long \(no painting in 3 s\)/.test(r25?.failed ?? "") && mid3 && /^The draft painter on the PC is away \(no answer in 5 s\)\.$/.test(r26?.failed ?? "")
+        && !!k3b && /stopped: out of memory/.test(res(w3b, 27)?.failed ?? "") && /no answer in 5 s/.test(res(w3b, 28)?.failed ?? "") && w3b.drafts.length === 0,
+        JSON.stringify({ held3, r25, mid3, r26, r27: res(w3b, 27), r28: res(w3b, 28) }));
+      /* (4) as before: one ask, no helper, fails after its wait and not before */
+      const w4 = mk(); w4.drafts.push(job(29, 3e3, 5)); await w4.draftSweep(); const kept4 = w4.drafts.length === 1; w4.drafts[0].from -= 3e3; w4.drafts[0].at -= 3e3; await w4.draftSweep();
+      check("draft 0.16.1: one ask and no helper still fails after its wait, not before", kept4 && /^The draft painter on the PC is away \(no answer in 5 s\)\.$/.test(res(w4, 29)?.failed ?? ""), JSON.stringify(w4.ans)); }
     /* review 2 (B1, B3): on a door of its own with a stand-in painter: a raw address that isn't /draft/[\w/-]{0,200} (a malformed percent-escape)
        is 400 before route matching, counted and logged only through the throttle; a job whose connection closes before its answer is written goes back */
     { const lines = [], untaken = [], fp = { draftRefused: 0, draftSeen() {}, draftWaiting: () => 1, draftTaken: () => null, draftUntake(id) { untaken.push(id); },
