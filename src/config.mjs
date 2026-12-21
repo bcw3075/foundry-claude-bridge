@@ -170,8 +170,8 @@ const DEFAULTS = {
   draftHelperKey: "",
   /* how long a draft ask may wait for the helper to take it, in seconds (an ask's own draftWaitS, 1 to 3600, wins) */
   draftWaitS: 420,
-  /* how long a taken job may run before it is given up, in seconds */
-  draftJobS: 300,
+  /* how long a taken job may run before it is given up, in seconds (the helper is told what is left as the job's deadlineS) */
+  draftJobS: 420,
   /* the helper counts as away when it hasn't polled for this long, in seconds */
   draftSeenS: 20,
   /* the largest painting the helper may send, in megabytes */

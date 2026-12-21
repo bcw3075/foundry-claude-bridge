@@ -12,7 +12,10 @@ import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
 import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask, isDraft, draftFacts, draftWait, Painter } from "../src/painter.mjs";
-import { verifyDraft, helperKey, bodyHash, refusalLog } from "../src/draft.mjs";
+import { verifyDraft, helperKey, bodyHash, refusalLog, pictureSize, pictureTooBig, draftRoutes } from "../src/draft.mjs";
+import { png } from "./stub-comfy.mjs";
+import http from "node:http";
+import express from "express";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
@@ -750,7 +753,7 @@ try {
       const headers = o.headers ?? (o.unsigned ? {} : dsign(url, o.signBody ?? b, o));
       const r = await fetch(PUB + url, { method: "POST", headers: { "content-type": o.type ?? "application/json", ...headers }, body: b });
       const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
-      return { status: r.status, text, json, headers };
+      return { status: r.status, text, json, headers, conn: r.headers.get("connection") };
     };
     const dask = (seq, extra = "") => call("run_script", { code: `window.__stubPaint.asks.push({ kind: 'paint', sceneId: 'sDraft', seq: ${seq}, floor: 'ground', src: '${DIR}/sDraft-ground-model-x.jpg', prompt: 'Repaint this.', aspect: '5:4', size: '1K', world: 'pf2-test', dir: '${DIR}', model: '${DM}' ${extra} }); return 1` });
     const bySeq = async s => (await call("run_script", { code: `return JSON.parse(JSON.stringify(window.__stubPaint.answers.find(x => x.seq === ${s}) ?? null))` })).data?.res ?? null;
@@ -778,7 +781,7 @@ try {
     const queried = await dpost("/draft/next?take=1", take);
     const stR = await pstat();
     check("draft: unsigned, stale, wrong-key, tampered (body not matching its hash), hashless and malformed requests are refused 401 \"no\"; a query string 400; nothing changes",
-      [u, stale, wrong, tamper, badHdr, noHash].every(x => x.status === 401 && x.text === "no") && queried.status === 400 && stR.draft.waiting === 1 && stR.draft.taken === 0 && stR.draft.helper.state === "never" && stR.draft.refused >= 7,
+      [u, stale, wrong, tamper, badHdr, noHash].every(x => x.status === 401 && x.text === "no") && queried.status === 400 && [u, stale, wrong, tamper, badHdr, noHash, queried].every(x => x.conn === "close") && stR.draft.waiting === 1 && stR.draft.taken === 0 && stR.draft.helper.state === "never" && stR.draft.refused >= 7,
       JSON.stringify([u, stale, wrong, tamper, badHdr, noHash, queried].map(x => x.status)) + JSON.stringify(stR.draft));
     /* take:false reports waiting without taking; a replayed request is refused */
     const peek = await dpost("/draft/next", { state: "ready", round: "r7", take: false });
@@ -787,11 +790,19 @@ try {
     const t1 = await dpost("/draft/next", take), t2 = await dpost("/draft/next", take), job = t1.json?.job;
     const photo = Buffer.from(await (await fetch(`http://127.0.0.1:30999/${DIR}/sDraft-ground-model-x.jpg`)).arrayBuffer());
     check("draft: take:true hands the job once, with the photograph's bytes, the cleaned facts (a hostile value and an extra key dropped), size, aspect and a safe name",
-      t1.status === 200 && /^[0-9a-f]{32}$/.test(job?.id ?? "") && JSON.stringify(job.facts) === '{"setting":"indoor","walls":"grey stone","stairs":true}' && job.size === "1K" && job.aspect === "5:4" && job.name === "sDraft-ground-700"
+      t1.status === 200 && /^[0-9a-f]{32}$/.test(job?.id ?? "") && JSON.stringify(job.facts) === '{"setting":"indoor","walls":"grey stone","stairs":true}' && job.size === "1K" && job.aspect === "5:4" && job.name === "sDraft-ground-700" && job.deadlineS === 3
       && job.photo?.mime === "image/jpeg" && Buffer.from(job.photo.data, "base64").equals(photo) && t2.json?.job === null && t2.json.waiting === 0 && (await pstat()).draft.taken === 1,
       JSON.stringify({ job: job && { ...job, photo: job.photo?.mime }, t2: t2.json }));
     /* the answer: not a picture 415, an unknown job 404, a PNG saved at the paint target and handed in with cost 0 and no look */
-    const PNG = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), crypto.randomBytes(200)]);
+    const PNG = png(40, 30), decl = (w, hh) => { const b = Buffer.from(PNG); b.writeUInt32BE(w, 16); b.writeUInt32BE(hh, 20); return b; };
+    /* review 2: the picture's declared size is read from its header (PNG IHDR, JPEG SOF0/1/2): unreadable, a side over 8192 or over 40 MP is 415 */
+    const wide = await dpost(`/draft/answer/${job?.id}`, decl(9000, 10), { type: "image/png" }), many = await dpost(`/draft/answer/${job?.id}`, decl(7000, 7000), { type: "image/png" });
+    const junk = await dpost(`/draft/answer/${job?.id}`, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), crypto.randomBytes(200)]), { type: "image/png" });
+    const refB = (await pstat()).draft.refused;
+    const gz = await dpost(`/draft/answer/${job?.id}`, PNG, { type: "image/png", headers: { ...dsign(`/draft/answer/${job?.id}`, PNG), "content-encoding": "gzip" } });
+    const refG = (await pstat()).draft.refused;
+    check("draft: an answer whose declared size is over 8192 a side, over 40,000,000 pixels or unreadable is 415; a body the parser refuses (compressed) goes through the error handler, counted, connection closed",
+      [wide, many, junk].every(x => x.status === 415 && x.conn === "close") && gz.status === 415 && gz.conn === "close" && refG - refB === 1, JSON.stringify([wide, many, junk, gz].map(x => [x.status, x.text, x.conn])) + ` counted ${refG - refB}`);
     const notPic = await dpost(`/draft/answer/${job?.id}`, Buffer.from("GIF89a not a picture"), { type: "application/octet-stream" });
     const unknown = await dpost(`/draft/answer/${crypto.randomBytes(16).toString("hex")}`, PNG, { type: "image/png" });
     const huge = await dpost(`/draft/answer/${job?.id}`, Buffer.concat([PNG, Buffer.alloc(1048576 + 10)]), { type: "image/png" });
@@ -801,7 +812,7 @@ try {
     await waitFor(async () => !!(await bySeq(700)));
     const r700 = await bySeq(700), saved = path.join(ROOT, "test", ".foundry", "Data", ...`${DIR}/sDraft-ground-paint-700.png`.split("/")), stA = await pstat();
     check("draft: an answer that isn't a picture is 415, one for an unknown job 404, one over draftMaxMB 413; unsigned, the same is 401 before any body is read; the job in a query 400",
-      notPic.status === 415 && unknown.status === 404 && huge.status === 413 && hugeUnsigned.status === 401 && oldWay.status === 400, JSON.stringify([notPic.status, unknown.status, huge.status, hugeUnsigned.status, oldWay.status]));
+      notPic.status === 415 && unknown.status === 404 && huge.status === 413 && hugeUnsigned.status === 401 && oldWay.status === 400 && [notPic, unknown, huge, hugeUnsigned, oldWay].every(x => x.conn === "close"), JSON.stringify([notPic, unknown, huge, hugeUnsigned, oldWay].map(x => [x.status, x.conn])));
     check("draft: a PNG answer is saved at the paint target and handed to the module: path, model local-klein, cost 0, costFrom draft, the round, no look though the ask carried one",
       good.status === 200 && good.json?.ok === true && r700?.path === `${DIR}/sDraft-ground-paint-700.png` && fs.existsSync(saved) && fs.readFileSync(saved).equals(PNG) && r700.model === DM && r700.cost === 0 && r700.costFrom === "draft" && r700.draft?.round === "r7" && !("look" in r700) && stA.draft.painted === 1 && stA.draft.taken === 0,
       JSON.stringify({ good: good.json, r700 }));
@@ -810,7 +821,7 @@ try {
     const au = fs.readFileSync(path.join(dataDir, "audit.log"), "utf8").trim().split("\n").map(l => { try { return JSON.parse(l); } catch { return {}; } }).filter(x => x.tool === "painter" && x.args?.draft === true);
     check("draft: draft answers are audited as the painter's, marked draft, without the picture", au.some(x => x.args.seq === 700 && x.ok && x.cost === 0) && au.some(x => x.args.seq === 701 && !x.ok) && !au.some(x => JSON.stringify(x).includes(PNG.toString("base64").slice(0, 40))), JSON.stringify(au.slice(-2)));
     const h = await (await fetch(PUB + "/health")).json();
-    check("draft: /health says how the helper stands, nothing more", h.draft === "ready" && !JSON.stringify(h).includes(DKEY), JSON.stringify(h));
+    check("draft: /health says only whether the draft door is on (the helper's state is in foundry_status, behind sign-in)", h.draft === "on" && !JSON.stringify(h).includes(DKEY) && stA.draft.helper.state === "ready", JSON.stringify(h));
     /* the helper polls paused: an ask past its wait is answered with the helper's words */
     await dpost("/draft/next", { state: "paused", round: "r7", why: "the owner is playing\u0007", take: true });
     await dask(702, ", draftWaitS: 2"); await waitFor(async () => !!(await bySeq(702)), 40);
@@ -835,6 +846,16 @@ try {
     const r706 = await bySeq(706), r705early = await bySeq(705), stP = await pstat();
     check("draft: a paid ask queued while a draft waits is still served (the draft doesn't hold the painter)", !!(r706?.path || r706?.limit === "day") && r706.model !== DM && r705early === null && stP.draft.waiting === 1, JSON.stringify({ r706, r705early, w: stP.draft.waiting }));
     await waitFor(async () => !!(await bySeq(705)), 40);
+    /* review 2: an ask marked as a draft (a `draft` object, or the draft model) never reaches the paid path: a paid model with a draft object
+       fails in words, and a look at a draft is refused; Google and the ledger untouched */
+    const c2 = await pcalls(), l2 = ledgerLen(), lk = `floor: 'ground', src: '${DIR}/sDraft-ground-model-x.jpg', painted: '${DIR}/sDraft-ground-paint-700.png', prompt: 'Look.', world: 'pf2-test', dir: '${DIR}'`;
+    await call("run_script", { code: `window.__stubPaint.asks.push({ kind: 'paint', sceneId: 'sDraft', seq: 707, floor: 'ground', src: '${DIR}/sDraft-ground-model-x.jpg', prompt: 'Repaint this.', aspect: '5:4', size: '1K', world: 'pf2-test', dir: '${DIR}', model: 'paid-model-x', draft: { setting: 'indoor' } },
+      { kind: 'look', sceneId: 'sDraft', seq: 708, ${lk}, model: '${DM}' }, { kind: 'look', sceneId: 'sDraft', seq: 709, ${lk}, draft: {} }); return 1` });
+    await waitFor(async () => !!(await bySeq(709)) && !!(await bySeq(707)), 40);
+    const r707 = await bySeq(707), r708 = await bySeq(708), r709 = await bySeq(709);
+    check("draft: a draft-marked ask naming a paid model fails in words, and a look marked as a draft is refused; neither reaches the Google stand-in or the counters",
+      r707?.failed === "This draft ask names the model paid-model-x; the bridge's draft model is local-klein." && [r708, r709].every(r => /a draft is never looked at by the paid model/.test(r?.failed ?? "")) && (await pcalls()) === c2 && ledgerLen() === l2,
+      JSON.stringify({ r707, r708, r709 }));
     /* the helpers, and a painter with the door on but no key, or off */
     const { publicKey: pk2 } = crypto.generateKeyPairSync("ed25519"), pem = pk2.export({ format: "pem", type: "spki" }), der = pk2.export({ format: "der", type: "spki" });
     const vcfg = { draftHelperKey: DKEY }, now = Date.now(), seen = new Map(), body = Buffer.from('{"a":1}');
@@ -849,7 +870,13 @@ try {
       && helperKey(crypto.generateKeyPairSync("x25519").publicKey.export({ format: "der", type: "spki" }).toString("base64")) === null
       && JSON.stringify(draftFacts({ setting: "Outdoor", walls: "x".repeat(41), floor: "a<b", stairs: "yes", other: 1 })) === '{"setting":"Outdoor"}' && JSON.stringify(draftFacts(["x"])) === "{}" && JSON.stringify(draftFacts(null)) === "{}"
       && draftWait({ draftWaitS: 420 }, { draftWaitS: 2 }) === 2 && draftWait({ draftWaitS: 420 }, { draftWaitS: 0 }) === 420 && draftWait({ draftWaitS: 420 }, { draftWaitS: "5" }) === 420 && draftWait({ draftWaitS: 420 }, { draftWaitS: 4000 }) === 420
-      && isDraft({ draftModel: DM }, { model: DM }) && !isDraft({ draftModel: DM }, { model: DM, kind: "look" }) && !isDraft({ draftModel: "" }, { model: "" }));
+      && isDraft({ draftModel: DM }, { model: DM }) && isDraft({ draftModel: DM }, { model: DM, kind: "look" }) && isDraft({ draftModel: DM }, { model: "paid", draft: {} }) && isDraft({ draftModel: "" }, { draft: { setting: "indoor" } })
+      && !isDraft({ draftModel: DM }, { model: "paid", draft: null }) && !isDraft({ draftModel: DM }, { model: "paid", draft: "yes" }) && !isDraft({ draftModel: "" }, { model: "" })
+      && /too many requests at once/.test(verifyDraft(vcfg, vreq(dsign("/draft/next", body, { time: now })), new Map(Array.from({ length: 10000 }, (_, i) => [`n${i}`, now])), now)));
+    { const JPG = Buffer.from("ffd8" + "ffe000104a46494600010100000100010000" + "ffc0001108" + "03e8" + "05dc" + "03012200021101031101" + "00".repeat(40) + "ffd9", "hex"), J2 = Buffer.from(JPG.toString("hex").replace("ffc00011", "ffc20011"), "hex");
+      check("draft: pictureSize reads PNG's IHDR and a JPEG's SOF0/SOF2 (after other markers); pictureTooBig refuses unreadable, a side over 8192 or over 40,000,000 pixels",
+        JSON.stringify(pictureSize(png(5, 7))) === '{"w":5,"h":7,"ext":"png"}' && JSON.stringify(pictureSize(JPG)) === '{"w":1500,"h":1000,"ext":"jpg"}' && pictureSize(J2)?.w === 1500 && pictureSize(Buffer.from("ffd8ffe0", "hex")) === null && pictureSize(Buffer.from("ffd8ffd9", "hex")) === null
+        && pictureTooBig(png(5, 7)) === null && pictureTooBig(JPG) === null && /8192/.test(pictureTooBig(decl(9000, 10))) && /40,000,000/.test(pictureTooBig(decl(7000, 7000))) && /can't be read/.test(pictureTooBig(Buffer.from("GIF89a"))) && /can't be read/.test(pictureTooBig(decl(0, 10)))); }
     { const got = [], tmp = path.join(dataDir, "draft-unit"); fs.mkdirSync(tmp, { recursive: true });
       const fake = { state: "ready", eval: async (fn, a) => { got.push(a?.result ?? null); return { state: "failed" }; } };
       const base = { dataDir: tmp, draftModel: DM, foundryUrl: "http://127.0.0.1:30999", foundryDataPath: path.join(ROOT, "test", ".foundry", "Data"), paintKeyFile: "test/.secrets/none.txt" };
@@ -857,7 +884,45 @@ try {
       await new Painter({ ...base, draftPainter: true, draftHelperKey: "" }, fake, () => {}, () => {}).draftAsk(dq);
       await new Painter({ ...base, draftPainter: false, draftHelperKey: DKEY }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 2 });
       await new Painter({ ...base, draftPainter: true, draftHelperKey: "bm90IGEga2V5" }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 3 });
-      check("draft: with the door on but no helper key (or a bad one), or the door off, a draft ask fails in words", /no helper key in the bridge's config \(draftHelperKey\)/.test(got[0]?.failed ?? "") && /The draft painter is off in the bridge's config \(draftPainter\)\./.test(got[1]?.failed ?? "") && /isn't an Ed25519 public key/.test(got[2]?.failed ?? "") && got.every(g => g?.model === DM), JSON.stringify(got)); }
+      await new Painter({ ...base, draftModel: "", draftPainter: true, draftHelperKey: DKEY }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 4, model: undefined, draft: {} });
+      await new Painter({ ...base, draftPainter: true, draftHelperKey: DKEY }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 5, model: undefined, draft: {} });
+      check("draft: with the door on but no helper key (or a bad one), the door off, no draft model, or a draft ask naming no model, a draft ask fails in words", /no helper key in the bridge's config \(draftHelperKey\)/.test(got[0]?.failed ?? "") && /The draft painter is off in the bridge's config \(draftPainter\)\./.test(got[1]?.failed ?? "") && /isn't an Ed25519 public key/.test(got[2]?.failed ?? "")
+        && /no draft model \(draftModel is empty/.test(got[3]?.failed ?? "") && got[4]?.failed === "This draft ask names no model; the bridge's draft model is local-klein." && got.slice(0, 3).every(g => g?.model === DM), JSON.stringify(got));
+      /* review 2: `taking` while the photograph is fetched (takenAt only after), deadlineS on the job, and a job put back by a closed connection */
+      const pt = new Painter({ ...base, draftPainter: true, draftHelperKey: DKEY, draftJobS: 420 }, fake, () => {}, () => {});
+      pt.drafts.push({ id: "a".repeat(32), ask: { ...dq, seq: 9 }, at: Date.now(), wait: 60, takenAt: null, taking: false, round: null, answering: false });
+      const pr = pt.draftTake(), mid = { ...pt.drafts[0] }, second = await pt.draftTake(), w0 = pt.draftWaiting(), got1 = await pr, after1 = { ...pt.drafts[0] }, untook = pt.draftUntake(got1?.id);
+      check("draft: a job is marked taking while its photograph is fetched (not waiting, not handed out twice, takenAt unset); takenAt set after; deadlineS 420 by default config; draftUntake puts it back",
+        mid.taking === true && mid.takenAt === null && second === null && w0 === 0 && got1?.deadlineS === 420 && after1.takenAt > 0 && after1.taking === false && untook && pt.drafts[0].takenAt === null && pt.draftWaiting() === 1, JSON.stringify({ mid: { taking: mid.taking, takenAt: mid.takenAt }, second, w0, d: got1?.deadlineS, untook }));
+      /* review 2 (B9): with Foundry away a job past its wait is still closed (its answer kept to hand in), and a saved painting whose HEAD check
+         gets no answer at all stays painted; a 4xx from Foundry still fails it */
+      const t9 = path.join(dataDir, "draft-b9"); fs.rmSync(t9, { recursive: true, force: true }); fs.mkdirSync(t9, { recursive: true });
+      const away = { state: "down", eval: async () => { throw new Error("Foundry isn't connected (down)."); } };
+      const pa = new Painter({ ...base, dataDir: t9, foundryDataPath: t9, foundryUrl: "http://127.0.0.1:9", draftPainter: true, draftHelperKey: DKEY }, away, () => {}, () => {});
+      pa.drafts.push({ id: "b".repeat(32), ask: { ...dq, seq: 10 }, at: Date.now() - 10e3, wait: 1, takenAt: null, taking: false, round: null, answering: false });
+      await pa.tick(); for (let i = 0; i < 40 && pa.drafts.length; i++) await new Promise(r => setTimeout(r, 50));
+      const jb = { id: "c".repeat(32), ask: { ...dq, seq: 11 }, at: Date.now(), wait: 60, takenAt: Date.now(), taking: false, round: "t1", answering: false }; pa.drafts.push(jb);
+      await pa.draftAnswer(jb, png(4, 4), "png");
+      const got4 = []; const p4 = new Painter({ ...base, dataDir: t9, foundryDataPath: t9, draftPainter: true, draftHelperKey: DKEY }, { state: "ready", eval: async (fn, a) => { got4.push(a?.result ?? null); return { state: "failed" }; } }, () => {}, () => {});
+      const jc = { id: "d".repeat(32), ask: { ...dq, seq: 12, world: "other-world", dir: "worlds/other-world/angel-map-generator" }, at: Date.now(), wait: 60, takenAt: Date.now(), taking: false, round: null, answering: false }; p4.drafts.push(jc);
+      await p4.draftAnswer(jc, png(4, 4), "png");
+      const ow10 = pa.owed.get("sUnit|10"), ow11 = pa.owed.get("sUnit|11");
+      check("draft: with Foundry away a job past its wait is closed and its answer kept; a painting saved while Foundry doesn't answer the HEAD check stays painted (kept to hand in); a 4xx still fails it",
+        pa.drafts.length === 0 && /is away/.test(ow10?.failed ?? "") && ow11?.path === `${DIR}/sUnit-ground-paint-11.png` && !ow11.failed && fs.existsSync(path.join(t9, ...ow11.path.split("/"))) && pa.draftPainted === 1
+        && /Foundry answered 404/.test(got4[0]?.failed ?? ""), JSON.stringify({ ow10, ow11, got4 })); }
+    /* review 2 (B1, B3): on a door of its own with a stand-in painter: a raw address that isn't /draft/[\w/-]{0,200} (a malformed percent-escape)
+       is 400 before route matching, counted and logged only through the throttle; a job whose connection closes before its answer is written goes back */
+    { const lines = [], untaken = [], fp = { draftRefused: 0, draftSeen() {}, draftWaiting: () => 1, draftTaken: () => null, draftUntake(id) { untaken.push(id); },
+        draftTake: async () => { await new Promise(r => setTimeout(r, 400)); return { id: "e".repeat(32), deadlineS: 420 }; } };
+      const app2 = express(); draftRoutes(app2, { draftHelperKey: DKEY, draftMaxMB: 1 }, fp, (tag, l) => lines.push(l));
+      const srv = await new Promise(r => { const x = app2.listen(0, "127.0.0.1", () => r(x)); });
+      const raw = (p, body = "", headers = {}) => new Promise(r => { const q = http.request({ host: "127.0.0.1", port: srv.address().port, path: p, method: "POST", headers: { "content-type": "application/json", ...headers } }, res => { let t = ""; res.on("data", d => { t += d; }); res.on("end", () => r({ status: res.statusCode, text: t, conn: res.headers.connection })); }); q.on("error", e => r({ status: 0, text: e.message })); q.end(body); });
+      const bad = []; for (const p of ["/draft/answer/%ZZ", "/draft/next%2F..", "/draft/next;x", "/draft/" + "a".repeat(201)]) bad.push(await raw(p));
+      const tb = Buffer.from(JSON.stringify({ state: "ready", round: null, take: true }));
+      await new Promise(r => { const q = http.request({ host: "127.0.0.1", port: srv.address().port, path: "/draft/next", method: "POST", headers: { "content-type": "application/json", ...dsign("/draft/next", tb) } }); q.on("error", () => r()); q.end(tb); setTimeout(() => { q.destroy(); r(); }, 100); });
+      await new Promise(r => setTimeout(r, 700)); srv.close();
+      check("draft: a raw address outside /draft/[\\w/-]{0,200} (a malformed percent-escape, ;, too long) is refused 400 before route matching, counted, connection closed, one throttled log line; a take whose connection closed is put back",
+        bad.every(x => x.status === 400 && x.text === "bad request" && x.conn === "close") && fp.draftRefused === 4 && lines.length === 1 && untaken[0] === "e".repeat(32), JSON.stringify({ bad, n: fp.draftRefused, lines, untaken })); }
     /* after review: no lockout (a stranger could shut the door on the real helper); refusals are counted and the log is throttled */
     const logLines = () => (out.match(/refused a request to \/draft/g) ?? []).length, lines0 = logLines(), ref0 = (await pstat()).draft.refused;
     const sts = []; for (let i = 0; i < 40; i++) sts.push((await dpost("/draft/next", take, { unsigned: true })).status);

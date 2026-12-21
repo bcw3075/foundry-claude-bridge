@@ -53,6 +53,41 @@ export function imageSize(b) {
   }
   return null;
 }
+/** Why a photograph's declared size is refused, or null: a side over 8192 or more than 40,000,000 pixels (a picture that small in bytes but that
+    large in pixels would fill the PC's memory when decoded). */
+export function photoTooBig(d) {
+  if (!d) return null;
+  return d.w > 8192 || d.h > 8192 || d.w * d.h > 40e6 ? `the photograph is too large (${d.w} x ${d.h}; at most 8192 a side and 40,000,000 pixels)` : null;
+}
+/** A response's body, read as a stream and stopped once it passes `cap` bytes (then it throws plain words). */
+export async function readCapped(r, cap = 30 * 1048576) {
+  const parts = []; let n = 0;
+  if (!r.body) return Buffer.alloc(0);
+  const reader = r.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read(); if (done) break;
+    n += value.length;
+    if (n > cap) { try { await reader.cancel(); } catch { /* gone */ } throw new Error(`the bridge's answer is over ${Math.round(cap / 1048576)} MB`); }
+    parts.push(Buffer.from(value));
+  }
+  return Buffer.concat(parts, n);
+}
+/** A job's name as the bridge sent it, made safe for the log: letters, digits, _ and -, at most 120. */
+export function cleanName(v) { return String(v ?? "").replace(/[^\w-]/g, "").slice(0, 120) || "?"; }
+/** How long the helper may wait for ComfyUI in a job the bridge gave `deadlineS` seconds: what is left minus a margin for the resize and the
+    upload (30 s, or a third of the time for a very short deadline), in ms from `t0`; Infinity when the job carries no deadline. */
+export function comfyDeadline(deadlineS, t0 = Date.now()) {
+  const d = +deadlineS; if (!(d > 0)) return Infinity;
+  return t0 + (d - Math.min(30, d / 3)) * 1000;
+}
+/** A timeout signal that also ends when `signal` does. */
+function timeoutSignal(ms, signal) {
+  if (!signal) return AbortSignal.timeout(ms);
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([AbortSignal.timeout(ms), signal]);
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(new DOMException("timed out", "TimeoutError")), ms);
+  if (signal.aborted) ac.abort(signal.reason); else signal.addEventListener("abort", () => { clearTimeout(t); ac.abort(signal.reason); }, { once: true });
+  return ac.signal;
+}
 /** The working size: about `mp` megapixels keeping the photo's shape, each side rounded to `multiple`:
     s = sqrt(mp * 1048576 / (w * h)), side = round(side * s / m) * m (never below m). */
 export function workingSize(w, h, mp = 1, multiple = 16) {
@@ -104,6 +139,8 @@ export function loadConfig(file) {
   if (!isLoopback(cfg.comfyUrl)) throw new Error(`comfyUrl must be on this PC (127.0.0.1, localhost or ::1), not ${String(cfg.comfyUrl).slice(0, 80)}.`);
   cfg.comfyUrl = String(cfg.comfyUrl).replace(/\/+$/, "");
   if (!Array.isArray(cfg.comfyStart) || !cfg.comfyStart.every(x => typeof x === "string")) throw new Error("comfyStart must be a list: the command, then its arguments.");
+  /* Node can't start a .bat or .cmd without a command shell, and the helper never uses one */
+  if (/\.(bat|cmd)\s*$/i.test(cfg.comfyStart[0] ?? "")) throw new Error(`comfyStart can't start ${path.basename(cfg.comfyStart[0])}: a .bat or .cmd file needs a command shell, which the helper never uses. Name the program instead: ComfyUI's python.exe with main.py and its arguments, or powershell.exe -NoProfile -ExecutionPolicy Bypass -File <your .ps1> (see the README).`);
   if (!Array.isArray(cfg.nodes.size)) throw new Error("nodes.size must be a list of node ids.");
   return cfg;
 }
@@ -143,29 +180,57 @@ export class Helper {
     }
     return this._key;
   }
-  /* a signed POST to the bridge: { status, json } */
-  async bridge(urlPath, body, type = "application/json") {
+  /* a signed POST to the bridge: { status, json }. Never follows a redirect; the answer is read as a stream and refused past 30 MB */
+  async bridge(urlPath, body, type = "application/json", { timeout, signal } = {}) {
     const b = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
-    let r;
-    try { r = await fetch(this.origin + urlPath, { method: "POST", headers: { "content-type": type, ...signDraft(this.key(), "POST", urlPath, b) }, body: b, signal: AbortSignal.timeout(urlPath === "/draft/next" ? 60000 : 30000) }); }
-    catch (e) { throw new Error(`couldn't reach the bridge at ${this.origin} (${e.cause?.code ?? e.cause?.errors?.[0]?.code ?? (e.name === "TimeoutError" ? "timed out" : "no answer")})`); }
-    const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
+    let r, text;
+    try {
+      r = await fetch(this.origin + urlPath, { method: "POST", redirect: "error", headers: { "content-type": type, ...signDraft(this.key(), "POST", urlPath, b) }, body: b, signal: timeoutSignal(timeout ?? (urlPath === "/draft/next" ? 60000 : 30000), signal) });
+      text = (await readCapped(r)).toString("utf8");
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : e;
+      if (/the bridge's answer is over/.test(e.message)) throw e;
+      throw new Error(`couldn't reach the bridge at ${this.origin} (${e.cause?.code ?? e.cause?.errors?.[0]?.code ?? (e.name === "TimeoutError" ? "timed out" : "no answer")})`);
+    }
+    let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
     return { status: r.status, json };
   }
-  async next(state, round, why, take) {
-    const r = await this.bridge("/draft/next", { state, round, ...(why ? { why } : {}), take });
+  async next(state, round, why, take, signal) {
+    const r = await this.bridge("/draft/next", { state, round, ...(why ? { why } : {}), take }, "application/json", { signal });
     if (r.status !== 200 || !r.json) throw new Error(r.status === 401 ? "the bridge refused the signature (is draftHelperKey the key --init printed? is this PC's clock right?)" : r.status === 404 ? "the bridge has no draft door (draftPainter is off in its config)" : `the bridge answered ${r.status}`);
     return r.json;
   }
   /* ComfyUI, only on this PC */
-  async comfy(p, { method = "GET", json, timeout = 10000, raw = false } = {}) {
-    const r = await fetch(this.cfg.comfyUrl + p, { method, headers: json ? { "content-type": "application/json" } : {}, body: json ? JSON.stringify(json) : undefined, signal: AbortSignal.timeout(timeout) });
+  async comfy(p, { method = "GET", json, timeout = 10000, raw = false, signal } = {}) {
+    const r = await fetch(this.cfg.comfyUrl + p, { method, redirect: "error", headers: json ? { "content-type": "application/json" } : {}, body: json ? JSON.stringify(json) : undefined, signal: timeoutSignal(timeout, signal) });
     if (!r.ok) throw new Error(`ComfyUI answered ${r.status} to ${p.split("?")[0]}`);
     return raw ? Buffer.from(await r.arrayBuffer()) : r.json();
   }
   async stats() { try { return await this.comfy("/system_stats", { timeout: 3000 }); } catch { return null; } }
   ours() { const c = this.child; return !!c && c.proc.exitCode === null && c.proc.signalCode === null && alive(c.pid); }
   paused() { return fs.existsSync(this.cfg.pauseFlag); }
+  /** Runs `work(signal)`, ended within about a second by pause.flag appearing: a watcher looks for the flag every 500 ms, aborts the signal
+      (which ends a fetch or kills a resize) and throws PauseError. */
+  async pausable(work) {
+    if (this.paused()) throw new PauseError();
+    const ac = new AbortController(); let timer = null;
+    const pause = new Promise((_, reject) => { timer = setInterval(() => { if (this.paused()) { clearInterval(timer); const e = new PauseError(); ac.abort(e); reject(e); } }, 500); });
+    const job = Promise.resolve().then(() => work(ac.signal)); job.catch(() => { /* the pause won the race */ });
+    try { return await Promise.race([job, pause]); } finally { clearInterval(timer); }
+  }
+  /** resize.py (or what `python` and `resizeScript` name), run without blocking: killed when `signal` aborts or after 60 s. */
+  resize(args, signal) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.cfg.python, [this.cfg.resizeScript, ...args], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+      let err = "", done = false; child.stderr.on("data", d => { if (err.length < 2000) err += d; });
+      const kill = why => { if (done) return; done = true; clearTimeout(t); try { child.kill("SIGKILL"); } catch { /* gone */ } reject(why); };
+      const t = setTimeout(() => kill(new Error("resizing took over 60 s")), 60000);
+      const onAbort = () => kill(signal.reason instanceof Error ? signal.reason : new PauseError());
+      if (signal) { if (signal.aborted) return onAbort(); signal.addEventListener("abort", onAbort, { once: true }); }
+      child.on("error", e => { if (done) return; done = true; clearTimeout(t); reject(new Error(`resizing failed (${short(e, 80)})`)); });
+      child.on("exit", code => { if (done) return; done = true; clearTimeout(t); signal?.removeEventListener("abort", onAbort); code === 0 ? resolve() : reject(new Error(`resizing failed (${short(err || `exit ${code}`, 80)})`)); });
+    });
+  }
   /* the trainer's lock: a live process id in it means a round holds the card; a dead one is a stale lock, ignored; one with no id counts as held */
   training() {
     let text; try { text = fs.readFileSync(this.cfg.trainingLock, "utf8"); } catch { return false; }
@@ -180,12 +245,17 @@ export class Helper {
     const proc = spawn(cmd, args, { cwd: fs.existsSync(this.cfg.root) ? this.cfg.root : undefined, stdio: ["ignore", fd, fd], windowsHide: true, detached: !WIN });
     if (typeof fd === "number") fs.closeSync(fd);
     proc.on("error", e => this.log(`ComfyUI couldn't be started: ${short(e)}`));
-    this.child = { proc, pid: proc.pid };
+    this.child = { proc, pid: proc.pid }; this.lastWork = Date.now();
     this.log(`started ComfyUI (process ${proc.pid})`);
     const t0 = Date.now();
     while (Date.now() - t0 < (+this.cfg.comfyStartS || 90) * 1000) {
       if (!this.ours()) { this.child = null; throw new Error("ComfyUI stopped while starting (see comfyui.log)"); }
-      if (await this.stats()) return;
+      if (await this.stats()) {
+        /* the port answers, but the process it started has gone (a script that started ComfyUI in the background, or another one on the
+           port): that one isn't ours, so it is never used */
+        if (!this.ours()) { this.child = null; throw new Error("the ComfyUI it started exited, but something else answers on comfyUrl: treated as another ComfyUI (give the helper's ComfyUI its own port)"); }
+        return;
+      }
       if (this.paused()) { this.stopComfy("paused while ComfyUI was starting"); throw new PauseError(); }
       await sleep(1000);
     }
@@ -211,11 +281,14 @@ export class Helper {
     const [state, why] = paused ? ["paused", "the PC's owner paused it"] : training ? ["busy", "training"] : comfy === "foreign" ? ["busy", "another ComfyUI is running"] : painterWhy ? ["busy", painterWhy] : ["ready", ""];
     return { state, why, round: typeof round === "number" || typeof round === "string" ? round : null, paused, training, comfy };
   }
-  /** One pass of the loop. */
+  /** One pass of the loop. The stops come first, before any network call, so a bridge that can't be reached never keeps ComfyUI's models loaded. */
   async pass() {
+    if (this.ours()) {
+      if (this.paused()) this.stopComfy("paused");
+      else if (this.training()) this.stopComfy("a training round holds the card");
+      else if (Date.now() - this.lastWork > (+this.cfg.idleCloseS || 600) * 1000) this.stopComfy(`idle for ${this.cfg.idleCloseS} s`);
+    }
     const s = await this.look(), now = Date.now();
-    if (s.paused && this.ours()) this.stopComfy("paused");
-    else if (s.training && this.ours()) this.stopComfy("a training round holds the card");
     const r = await this.next(s.state, s.round, s.why, false), waiting = +r.waiting || 0;
     /* the card: ask the trainer to yield while jobs wait (its flag, made once); given back once nothing has waited for wantCardHoldS (60 s) */
     if (waiting > 0) {
@@ -240,70 +313,88 @@ export class Helper {
         this.log(`a job waits but the graphics card has only ${Math.round(free / 1048576)} MB free (minFreeMB ${this.cfg.minFreeMB})`);
         return { ...s, waiting, took: false };
       }
-      const t = await this.next("ready", s.round, "", true);
-      if (t.job) { await this.paint(t.job); return { ...s, waiting, took: true }; }
+      if (!this.ours()) return { ...s, waiting, took: false };   /* never a job for a ComfyUI it didn't start */
+      /* the take is ended by a pause too: the bridge puts a job back when the connection closes before its answer is written */
+      let t;
+      try { t = await this.pausable(signal => this.next("ready", s.round, "", true, signal)); }
+      catch (e) { if (e instanceof PauseError) { this.stopComfy("paused"); return { ...s, waiting, took: false }; } throw e; }
+      if (t.job) { this.lastWork = Date.now(); await this.paint(t.job); return { ...s, waiting, took: true }; }
     }
-    if (this.ours() && Date.now() - this.lastWork > (+this.cfg.idleCloseS || 600) * 1000) this.stopComfy(`idle for ${this.cfg.idleCloseS} s`);
     return { ...s, waiting, took: false };
   }
-  /** Paints one job and sends it back, or gives it up in words. */
+  /** Paints one job and sends it back, or gives it up in words. Every wait in it is ended within about a second by pause.flag (`pausable`). */
   async paint(job) {
     const cfg = this.cfg, t0 = Date.now(), id = typeof job?.id === "string" && /^[0-9a-f]{32}$/.test(job.id) ? job.id : null;
     if (!id) { this.log("the bridge sent a job without a proper id: ignored"); return; }
-    this.log(`took job ${id.slice(0, 8)} (${job.name ?? "?"})`);
+    this.log(`took job ${id.slice(0, 8)} (${cleanName(job.name)})`);
+    this.current = id;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "draft-")); let input = null, promptId = null;
-    const check = () => { if (this.paused()) throw new PauseError(); };
+    const wait = work => this.pausable(work), deadline = comfyDeadline(job.deadlineS, t0);
     try {
       const p = this.painter(), photo = Buffer.from(String(job.photo?.data ?? ""), "base64"), dims = imageSize(photo);
       if (!dims) throw new Error("the photograph isn't a PNG or JPEG this helper can read");
+      const big = photoTooBig(dims); if (big) throw new Error(big);
       if (!cfg.comfyInput) throw new Error("comfyInput isn't set in the config");
+      if (!this.ours()) throw new Error("the ComfyUI it started isn't running");
       const [w, h] = workingSize(dims.w, dims.h, p.size?.megapixels ?? 1, p.size?.multiple ?? 16);
       const caption = buildCaption(p.caption, job.facts);
       const name = `draft-${id}.${dims.ext}`; input = path.join(cfg.comfyInput, name);
       fs.writeFileSync(input, photo);
       const wf = patchWorkflow(JSON.parse(fs.readFileSync(cfg.workflowFile, "utf8").replace(/^\uFEFF/, "")), cfg.nodes, { image: name, w, h, caption, seed: crypto.randomInt(0, 2 ** 32), lora: p.lora });
-      check();
-      promptId = (await this.comfy("/prompt", { method: "POST", json: { prompt: wf, client_id: "draft-helper" }, timeout: 30000 }))?.prompt_id;
+      promptId = (await wait(signal => this.comfy("/prompt", { method: "POST", json: { prompt: wf, client_id: "draft-helper" }, timeout: 30000, signal })))?.prompt_id;
       if (typeof promptId !== "string") throw new Error("ComfyUI took no prompt");
       let img = null; const until = Date.now() + (+cfg.jobS || 240) * 1000;
       while (!img) {
-        check();
         if (Date.now() > until) throw new Error(`ComfyUI didn't finish in ${cfg.jobS} s`);
-        if (!this.ours() && !(await this.stats())) throw new Error("ComfyUI stopped during the painting");
-        const hist = (await this.comfy(`/history/${encodeURIComponent(promptId)}`, { timeout: 10000 }))?.[promptId];
+        if (Date.now() > deadline) throw new Error(`ComfyUI didn't finish in time to send the painting back (the bridge gave the job ${job.deadlineS} s)`);
+        if (!this.ours()) throw new Error("ComfyUI stopped during the painting");
+        const hist = (await wait(signal => this.comfy(`/history/${encodeURIComponent(promptId)}`, { timeout: 10000, signal })))?.[promptId];
         if (hist?.status?.status_str === "error") throw new Error("ComfyUI reported an error in the workflow");
         img = hist?.outputs?.[String(cfg.nodes.out)]?.images?.[0] ?? null;
-        if (!img) await sleep(1000);
+        if (!img) await wait(() => sleep(Math.max(50, Math.min(1000, deadline - Date.now() + 20))));   /* each second, or at the deadline */
       }
-      check();
-      const raw = await this.comfy(`/view?${new URLSearchParams({ filename: String(img.filename ?? ""), subfolder: String(img.subfolder ?? ""), type: String(img.type ?? "output") })}`, { raw: true, timeout: 30000 });
+      const raw = await wait(signal => this.comfy(`/view?${new URLSearchParams({ filename: String(img.filename ?? ""), subfolder: String(img.subfolder ?? ""), type: String(img.type ?? "output") })}`, { raw: true, timeout: 30000, signal }));
       const rawFile = path.join(tmp, "painted.png"), outFile = path.join(tmp, "out.png"); fs.writeFileSync(rawFile, raw);
-      const rz = spawnSync(cfg.python, [cfg.resizeScript, input, rawFile, outFile], { windowsHide: true, timeout: 60000, encoding: "utf8" });
-      if (rz.status !== 0 || !fs.existsSync(outFile)) throw new Error(`resizing failed (${short(rz.error ?? rz.stderr ?? `exit ${rz.status}`, 80)})`);
-      check();
-      const sent = await this.bridge(`/draft/answer/${id}`, fs.readFileSync(outFile), "image/png");
+      await wait(signal => this.resize([input, rawFile, outFile], signal));
+      if (!fs.existsSync(outFile)) throw new Error("resizing wrote no picture");
+      const sent = await wait(signal => this.bridge(`/draft/answer/${id}`, fs.readFileSync(outFile), "image/png", { signal }));
       this.log(sent.status === 200 && sent.json?.ok ? `job ${id.slice(0, 8)} painted and sent in ${((Date.now() - t0) / 1000).toFixed(1)} s` : `job ${id.slice(0, 8)}: the bridge answered ${sent.status} to the painting`);
     } catch (e) {
       if (e instanceof PauseError) {
-        this.log(`paused during job ${id.slice(0, 8)}: interrupting ComfyUI and giving the job up`);
-        for (const [p, json] of [["/interrupt", {}], ["/free", { unload_models: true, free_memory: true }]]) { try { await this.comfy(p, { method: "POST", json, timeout: 5000, raw: true }); } catch { /* ComfyUI is going anyway */ } }
-        await this.fail(id, "paused for the PC's owner", "paused");
+        /* ComfyUI is stopped at once (its card is the owner's now), and only then is the bridge told */
+        this.log(`paused during job ${id.slice(0, 8)}: interrupting and stopping ComfyUI, giving the job up`);
+        if (promptId) { try { await this.comfy("/interrupt", { method: "POST", json: {}, timeout: 2000, raw: true }); } catch { /* ComfyUI is going anyway */ } }
         this.stopComfy("paused");
-      } else {
+        await this.fail(id, "paused for the PC's owner", "paused", 10000);
+      } else if (!this.stopping) {
         this.log(`job ${id.slice(0, 8)} failed: ${short(e)}`);
         if (promptId) { try { await this.comfy("/interrupt", { method: "POST", json: {}, timeout: 5000, raw: true }); } catch { /* nothing to stop */ } }
         await this.fail(id, short(e));
       }
     } finally {
+      this.current = null;
       if (input) fs.rmSync(input, { force: true });
       fs.rmSync(tmp, { recursive: true, force: true });
       this.lastWork = Date.now();
     }
   }
-  async fail(id, why, state) { try { await this.bridge("/draft/fail", { job: id, why, ...(state ? { state } : {}) }); } catch (e) { this.log(`couldn't tell the bridge the job failed: ${short(e)}`); } }
+  async fail(id, why, state, timeout) { try { await this.bridge("/draft/fail", { job: id, why, ...(state ? { state } : {}) }, "application/json", { timeout }); } catch (e) { this.log(`couldn't tell the bridge the job failed: ${short(e)}`); } }
+  /** At start: a want-card.flag left by an earlier helper (its text starts "draft helper") is removed; anyone else's is left alone. */
+  cleanStart() {
+    try { if (fs.readFileSync(this.cfg.wantCardFlag, "utf8").startsWith("draft helper")) { fs.rmSync(this.cfg.wantCardFlag, { force: true }); this.log("removed a want-card.flag an earlier helper left"); } } catch { /* none */ }
+  }
+  /** On the way out (Ctrl+C, the window closing): its ComfyUI stopped, the job in hand given up (short timeout), its want-card.flag removed. */
+  async shutdown(why = "the helper is stopping") {
+    this.stopping = true;
+    this.stopComfy(why);
+    if (this.madeWant) { try { fs.rmSync(this.cfg.wantCardFlag, { force: true }); } catch { /* gone */ } this.madeWant = false; }
+    const id = this.current; this.current = null;
+    if (id) await this.fail(id, "the helper on the PC was stopped", undefined, 3000);
+  }
   /** The loop, every pollS, until stopped. Network trouble is logged at most once a minute and the loop goes on. */
   async run() {
     this.log(`draft helper started: bridge ${this.origin}, ComfyUI ${this.cfg.comfyUrl}`);
+    this.cleanStart();
     while (!this.stopping) {
       try { await this.pass(); }
       catch (e) {
@@ -353,9 +444,13 @@ async function main(argv) {
     const s = await h.look(), r = await h.next(s.state, s.round, s.why, false);
     console.log(JSON.stringify({ bridge: { waiting: r.waiting }, helper: s }, null, 2)); return;
   }
-  if (argv.includes("--once")) { const r = await h.pass(); h.log(`one pass: ${r.state}${r.why ? ` (${r.why})` : ""}, ${r.waiting} waiting${r.took ? ", took one" : ""}`); h.stopComfy("--once is done"); return; }
+  if (argv.includes("--once")) { h.cleanStart(); const r = await h.pass(); h.log(`one pass: ${r.state}${r.why ? ` (${r.why})` : ""}, ${r.waiting} waiting${r.took ? ", took one" : ""}`); h.stopComfy("--once is done"); return; }
   /* stopped by Ctrl+C, the window closing or the system: the ComfyUI it started goes too */
-  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) process.on(sig, () => { h.stopping = true; h.stopComfy("the helper is stopping"); h.log("draft helper stopped"); process.exit(0); });
+  let leaving = false;
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) process.on(sig, async () => {
+    if (leaving) return; leaving = true;
+    try { await h.shutdown(); } finally { h.log("draft helper stopped"); process.exit(0); }
+  });
   await h.run();
 }
 

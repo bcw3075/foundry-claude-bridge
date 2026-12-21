@@ -6,7 +6,8 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { signDraft, imageSize, workingSize, buildCaption, patchWorkflow, lockPid, alive, isLoopback, bridgeOrigin } from "../helper/draft-helper.mjs";
+import http from "node:http";
+import { signDraft, imageSize, workingSize, buildCaption, patchWorkflow, lockPid, alive, isLoopback, bridgeOrigin, photoTooBig, readCapped, cleanName, comfyDeadline, loadConfig, Helper } from "../helper/draft-helper.mjs";
 import { verifyDraft } from "../src/draft.mjs";
 import { png } from "./stub-comfy.mjs";
 
@@ -67,20 +68,20 @@ export async function helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir
     fs.rmSync(flag("training.lock"), { force: true });
 
     /* pause.flag present: paused, nothing taken, ComfyUI never started */
-    fs.writeFileSync(flag("pause.flag"), "");
+    fs.writeFileSync(flag("pause.flag"), ""); fs.writeFileSync(flag("want-card.flag"), "draft helper, 2026-12-01T00:00:00.000Z\n");   /* left by an earlier helper */
     await dask(801, ", draftWaitS: 60"); await waitFor(async () => (await pstat())?.waiting === 1);
     const pz = conf("paused", 30872), r2 = await run(pz.file).done, st2 = await pstat();
-    check("helper: with pause.flag there it reports paused and takes nothing (ComfyUI not started)", r2.code === 0 && st2.helper.state === "paused" && st2.waiting === 1 && st2.taken === 0 && calls(pz.rec).length === 0, JSON.stringify({ st2, out: r2.out.slice(-200) }));
+    check("helper: with pause.flag there it reports paused and takes nothing (ComfyUI not started); a want-card.flag an earlier helper left is removed at start", r2.code === 0 && st2.helper.state === "paused" && st2.waiting === 1 && st2.taken === 0 && calls(pz.rec).length === 0 && !fs.existsSync(flag("want-card.flag")), JSON.stringify({ st2, out: r2.out.slice(-200) }));
     fs.rmSync(flag("pause.flag"), { force: true });
 
-    /* pause.flag appearing mid-job (the stand-in never finishes): /interrupt and /free, the ask answered failed with paused words within 5 s */
+    /* pause.flag appearing mid-job (the stand-in never finishes): /interrupt, its ComfyUI stopped, then the ask answered failed with paused words within 5 s */
     const mid = conf("midjob", 30873, {}, ["--delay", "-1"]), h3 = run(mid.file);
     const prompted = await waitFor(async () => calls(mid.rec).some(x => x.path === "/prompt"), 20000);
     fs.writeFileSync(flag("pause.flag"), ""); const tp = Date.now();
     const answered = await waitFor(async () => !!(await bySeq(801)), 5000), took = Date.now() - tp, a801 = await bySeq(801), r3 = await h3.done, c3 = calls(mid.rec);
-    check("helper: pause.flag appearing mid-job interrupts and frees ComfyUI and answers the ask failed with paused words within 5 s, then stops its ComfyUI",
+    check("helper: pause.flag appearing mid-job interrupts ComfyUI, stops it, and answers the ask failed with paused words within 5 s (no /free: ComfyUI is stopped anyway)",
       prompted && answered && took < 5000 && a801?.failed === "The draft painter on the PC stopped: paused for the PC's owner" && a801.draft?.state === "paused" && c3.some(x => x.path === "/interrupt")
-      && c3.some(x => x.path === "/free" && x.body?.unload_models === true && x.body?.free_memory === true) && r3.code === 0 && await waitFor(async () => !(await up(30873)), 5000),
+      && !c3.some(x => x.path === "/free") && r3.code === 0 && await waitFor(async () => !(await up(30873)), 2000),
       JSON.stringify({ prompted, answered, took, a801, paths: c3.map(x => x.path).filter(p => p !== "/system_stats"), out: r3.out.slice(-300) }));
     fs.rmSync(flag("pause.flag"), { force: true });
 
@@ -96,18 +97,75 @@ export async function helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir
       made && st4.helper.state === "busy" && /^The draft painter on the PC is busy \(training\)/.test(a802?.failed ?? "") && removed && calls(tr.rec).length === 0, JSON.stringify({ made, st4: st4?.helper, a802: a802?.failed, removed, out: r4.out.slice(-300) }));
     fs.rmSync(flag("training.lock"), { force: true });
 
-    /* too little free memory on the card: busy, nothing taken */
+    /* review 2 (H8): stopped while training holds the card and a job waits: the want-card.flag it made is removed on the way out */
+    fs.writeFileSync(flag("training.lock"), `pid ${process.pid}\n`);
+    await dask(813, ", draftWaitS: 3");
+    const tw = conf("trainstop", 30885, { wantCardHoldS: 60 }), h4b = run(tw.file, []);
+    const made2 = await waitFor(() => fs.existsSync(flag("want-card.flag")), 8000); h4b.p.kill("SIGTERM"); const r4b = await h4b.done;
+    check("helper: stopped (SIGTERM) after making want-card.flag, it removes the flag on the way out", made2 && !fs.existsSync(flag("want-card.flag")) && r4b.code === 0, JSON.stringify({ made2, out: r4b.out.slice(-300) }));
+    await waitFor(async () => !!(await bySeq(813)), 10000);
+    fs.rmSync(flag("training.lock"), { force: true });
+
+    /* too little free memory on the card: busy, nothing taken; a want-card.flag someone else made is left alone at start */
+    fs.writeFileSync(flag("want-card.flag"), "the trainer's own\n");
     await dask(803, ", draftWaitS: 4"); await waitFor(async () => (await pstat())?.waiting === 1);
     const lv = conf("lowvram", 30875, {}, ["--vram", "4000"]), r5 = await run(lv.file).done, st5 = await pstat(), c5 = calls(lv.rec);
+    const kept = fs.existsSync(flag("want-card.flag")); fs.rmSync(flag("want-card.flag"), { force: true });
     await waitFor(async () => !!(await bySeq(803)), 10000); const a803 = await bySeq(803);
     check("helper: with too little free graphics memory it reports busy and takes nothing", r5.code === 0 && st5.helper.state === "busy" && st5.taken === 0 && c5.some(x => x.path === "/system_stats") && !c5.some(x => x.path === "/prompt")
-      && /is busy \(the graphics card is in use\)/.test(a803?.failed ?? ""), JSON.stringify({ st5: st5?.helper, a803: a803?.failed, out: r5.out.slice(-300) }));
+      && /is busy \(the graphics card is in use\)/.test(a803?.failed ?? "") && kept, JSON.stringify({ st5: st5?.helper, a803: a803?.failed, kept, out: r5.out.slice(-300) }));
 
     /* review 2: little free memory because this helper's own ComfyUI holds its model already: that memory is its own, so the job is taken */
     await dask(809, ", draftWaitS: 20"); await waitFor(async () => (await pstat())?.waiting === 1);
     const own = conf("ownvram", 30879, {}, ["--vram", "2000", "--held", "12000"]), r5b = await run(own.file).done;
     await waitFor(async () => !!(await bySeq(809)), 10000); const a809 = await bySeq(809);
     check("helper: memory its own ComfyUI already holds doesn't count against it (a second job is still painted)", r5b.code === 0 && !!a809?.path && calls(own.rec).some(x => x.path === "/prompt"), JSON.stringify({ a809, out: r5b.out.slice(-300) }));
+
+    /* review 2 (H4): pause.flag appearing during the resize kills the resize at once and gives the job up in paused words */
+    const slow = path.join(W, "slow-resize.mjs"), mark = path.join(W, "slow-resize.pid");
+    fs.writeFileSync(slow, `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(mark)}, String(process.pid)); setTimeout(() => {}, 30000);\n`); fs.rmSync(mark, { force: true });
+    await dask(810, ", draftWaitS: 20"); await waitFor(async () => (await pstat())?.waiting === 1);
+    const sr = conf("slowresize", 30880, { resizeScript: slow }, ["--delay", "0"]), h10 = run(sr.file);
+    let inResize = false; for (let i = 0; i < 400 && !(inResize = fs.existsSync(mark)); i++) await sleep(25);
+    fs.writeFileSync(flag("pause.flag"), ""); const tr0 = Date.now();
+    const ans10 = await waitFor(async () => !!(await bySeq(810)), 5000), took10 = Date.now() - tr0, a810 = await bySeq(810), r10b = await h10.done, rpid = inResize ? +fs.readFileSync(mark, "utf8") : 0;
+    check("helper: pause.flag during the resize kills the resize child and answers the ask failed with paused words within 3 s",
+      inResize && ans10 && took10 < 3000 && a810?.failed === "The draft painter on the PC stopped: paused for the PC's owner" && rpid > 0 && !alive(rpid) && r10b.code === 0, JSON.stringify({ inResize, took10, a810: a810?.failed, rpid, out: r10b.out.slice(-300) }));
+    fs.rmSync(flag("pause.flag"), { force: true });
+
+    /* review 2 (H5): the job's deadlineS (3 s in the tests): it stops waiting for ComfyUI while there is still time to say so, and gives the job up in words */
+    await dask(811, ", draftWaitS: 20"); await waitFor(async () => (await pstat())?.waiting === 1);
+    const dl = conf("deadline", 30881, {}, ["--delay", "-1"]), r11 = await run(dl.file).done; await waitFor(async () => !!(await bySeq(811)), 5000); const a811 = await bySeq(811);
+    check("helper: with the job's deadlineS nearly used up it stops waiting for ComfyUI and gives the job up in words (before the bridge's own time runs out)",
+      /^The draft painter on the PC stopped: ComfyUI didn't finish in time to send the painting back \(the bridge gave the job 3 s\)/.test(a811?.failed ?? "") && r11.code === 0, JSON.stringify({ a811, out: r11.out.slice(-300) }));
+
+    /* review 2 (H8): stopped (SIGTERM) with a job in hand: the bridge is told the job failed before the helper exits */
+    await dask(812, ", draftWaitS: 20"); await waitFor(async () => (await pstat())?.waiting === 1);
+    const sj = conf("stopjob", 30883, {}, ["--delay", "-1"]), h12 = run(sj.file, []);
+    const pr12 = await waitFor(async () => calls(sj.rec).some(x => x.path === "/prompt"), 10000); h12.p.kill("SIGTERM"); const r12 = await h12.done;
+    await waitFor(async () => !!(await bySeq(812)), 3000); const a812 = await bySeq(812);
+    check("helper: stopped with a job in hand it tells the bridge the job failed, and stops its ComfyUI", pr12 && a812?.failed === "The draft painter on the PC stopped: the helper on the PC was stopped" && r12.code === 0 && await waitFor(async () => !(await up(30883)), 3000),
+      JSON.stringify({ pr12, a812: a812?.failed, out: r12.out.slice(-300) }));
+
+    /* review 2 (H2): a photograph whose header declares 9000 x 1000 is given up in words, never sent to ComfyUI */
+    await dask(814, `, draftWaitS: 20, src: '${DIR}/sDraft-ground-huge-x.jpg'`); await waitFor(async () => (await pstat())?.waiting === 1);
+    const hg = conf("huge", 30884), r14 = await run(hg.file).done; await waitFor(async () => !!(await bySeq(814)), 5000); const a814 = await bySeq(814);
+    check("helper: a photograph declaring a side over 8192 is given up in words and never reaches ComfyUI", /the photograph is too large \(9000 x 1000; at most 8192 a side and 40,000,000 pixels\)/.test(a814?.failed ?? "") && !calls(hg.rec).some(x => x.path === "/prompt") && r14.code === 0,
+      JSON.stringify({ a814: a814?.failed, out: r14.out.slice(-300) }));
+
+    /* review 2 (H3, H1), in this process: the idle and pause stops run before any network call (the bridge here can't be reached), startComfy
+       sets lastWork; a bridge that answers with a redirect isn't followed */
+    { const ic = conf("idle", 30882, { idleCloseS: 1, bridgeUrl: "http://127.0.0.1:9" }), hi = new Helper(loadConfig(ic.file), { quiet: true });
+      const tS = Date.now(); await hi.startComfy(); const lw = hi.lastWork; hi.lastWork = Date.now() - 5000;
+      let threw = 0; try { await hi.pass(); } catch { threw++; }
+      const idleStop = await waitFor(async () => !(await up(30882)), 5000);
+      await hi.startComfy(); fs.writeFileSync(flag("pause.flag"), ""); try { await hi.pass(); } catch { threw++; }
+      const pauseStop = await waitFor(async () => !(await up(30882)), 5000); fs.rmSync(flag("pause.flag"), { force: true });
+      let hits = 0; const rd = await new Promise(r => { const x = http.createServer((q, s2) => { hits++; s2.writeHead(302, { location: "http://127.0.0.1:9/draft/next" }); s2.end(); }).listen(0, "127.0.0.1", () => r(x)); });
+      const hr = new Helper(loadConfig(conf("redirect", 30886, { bridgeUrl: `http://127.0.0.1:${rd.address().port}` }).file), { quiet: true }); let rdErr = "";
+      try { await hr.next("ready", null, "", false); } catch (e) { rdErr = e.message; } rd.close();
+      check("helper: with the bridge unreachable, the idle stop and the pause stop still stop its ComfyUI; startComfy sets lastWork; a redirect from the bridge isn't followed",
+        lw >= tS && threw === 2 && idleStop && pauseStop && hits === 1 && /couldn't reach the bridge/.test(rdErr), JSON.stringify({ lw: lw - tS, threw, idleStop, pauseStop, hits, rdErr })); }
 
     /* a ComfyUI this helper didn't start: busy, never a workflow, an interrupt or a stop */
     const frec = path.join(W, "foreign.calls"), fc = spawn(process.execPath, [COMFY, "--port", "30876", "--record", frec], { stdio: "ignore" }); stubPids.push(fc.pid);
@@ -129,7 +187,9 @@ export async function helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir
     /* refused at start: a comfyUrl not on this PC, a bridgeUrl with a path or plain http elsewhere */
     const bad1 = conf("badcomfy", 30878, { comfyUrl: "http://192.0.2.7:8188" }), r9 = await run(bad1.file, ["--selftest"]).done;
     const bad2 = conf("badbridge", 30878, { bridgeUrl: "http://192.0.2.7/bridge" }), r10 = await run(bad2.file, ["--status"]).done;
-    check("helper: a comfyUrl on another host is refused at start (and a bridgeUrl with a path)", r9.code === 1 && /comfyUrl must be on this PC/.test(r9.err) && r10.code === 1 && /bridgeUrl must be/.test(r10.err), r9.err.slice(0, 200) + " | " + r10.err.slice(0, 200));
+    const bad3 = conf("badbat", 30878, { comfyStart: ["C:\\ComfyUI\\run_nvidia_gpu.BAT", "--port", "8189"] }), r9b = await run(bad3.file, ["--selftest"]).done;
+    check("helper: a comfyUrl on another host is refused at start (and a bridgeUrl with a path, and a comfyStart that is a .bat)", r9.code === 1 && /comfyUrl must be on this PC/.test(r9.err) && r10.code === 1 && /bridgeUrl must be/.test(r10.err)
+      && r9b.code === 1 && /a \.bat or \.cmd file needs a command shell/.test(r9b.err) && /powershell\.exe -NoProfile -ExecutionPolicy Bypass -File/.test(r9b.err), r9.err.slice(0, 200) + " | " + r10.err.slice(0, 200) + " | " + r9b.err.slice(0, 200));
     /* --init: makes a key once, never overwrites it, prints only the public half */
     const ik = path.join(W, "init", "my key.pem"), ic = conf("init", 30879, { keyFile: ik });
     const i1 = await run(ic.file, ["--init"]).done, pem1 = fs.existsSync(ik) ? fs.readFileSync(ik, "utf8") : "", i2 = await run(ic.file, ["--init"]).done, pem2 = fs.existsSync(ik) ? fs.readFileSync(ik, "utf8") : "";
@@ -156,6 +216,11 @@ export async function helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir
       && missing && lockPid('{"round":"t1","pid":4242}') === 4242 && lockPid("round t1\r\npid 99\r\n") === 99 && lockPid("nothing") === null && alive(process.pid) && !alive(dead) && !alive(0)
       && isLoopback("http://127.0.0.1:8188") && isLoopback("http://localhost:8188") && isLoopback("http://[::1]:8188") && !isLoopback("http://127.0.0.1.example:8188") && !isLoopback("http://10.0.0.2:8188")
       && badOrigin === 4 && bridgeOrigin("https://h.example/") === "https://h.example" && bridgeOrigin("http://127.0.0.1:8790") === "http://127.0.0.1:8790");
+    let capped = ""; try { await readCapped(new Response(Buffer.alloc(100)), 50); } catch (e) { capped = e.message; }
+    check("helper: readCapped stops past its cap; photoTooBig; cleanName; comfyDeadline (30 s back, a third for a short deadline, none without one)",
+      /over/.test(capped) && (await readCapped(new Response(Buffer.alloc(40)), 50)).length === 40 && photoTooBig({ w: 8192, h: 4000 }) === null && /too large/.test(photoTooBig({ w: 8193, h: 10 })) && /too large/.test(photoTooBig({ w: 7000, h: 7000 }))
+      && cleanName("a b/../c\n\u001b[31m") === "abc31m" && cleanName(undefined) === "?" && cleanName("x".repeat(300)).length === 120
+      && comfyDeadline(420, 0) === 390000 && comfyDeadline(3, 0) === 2000 && comfyDeadline(undefined, 0) === Infinity, capped);
   } finally {
     /* nothing the tests started is left running */
     for (const f of fs.existsSync(W) ? fs.readdirSync(W).filter(f => f.endsWith(".calls")) : []) { const pid = calls(path.join(W, f))[0]?.pid; if (pid) stubPids.push(pid); }

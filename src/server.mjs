@@ -76,7 +76,7 @@ app.post("/approve", express.urlencoded({ extended: false }), (req, res) => prov
 if (cfg.draftPainter === true) draftRoutes(app, cfg, painter, log);
 
 app.get("/", (req, res) => res.type("text").send(`Foundry Claude Bridge\nAdd ${mcpUrl.href} as a custom connector in Claude.\nFoundry: ${foundry.state}\n`));   /* the reason it is down is in foundry_status, behind sign-in (0.13.0) */
-app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key", draft: cfg.draftPainter === true ? ({ never: "away" }[painter.helperState()] ?? painter.helperState()) : "off" }));
+app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key", draft: cfg.draftPainter === true ? "on" : "off" }));   /* the helper's state only in foundry_status (signed in) */
 
 const bearer = requireBearerAuth({ verifier: provider, resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl), expectedResource: mcpUrl });
 app.all("/mcp", bearer, express.json({ limit: "4mb" }), async (req, res) => {

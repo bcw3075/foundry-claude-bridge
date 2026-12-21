@@ -10,7 +10,8 @@ Your PC asks the bridge for work. The bridge never connects to your PC, so you d
 - The bridge can send it **only a photograph and a few short facts** (the setting, the walls, the floor, whether there are stairs). The helper turns those facts into words with your own `painter.json`. The bridge can't send words of its own to the model, choose a model, or name a file or folder on your PC.
 - It sends back only the finished picture, or a short note saying why it gave a job up.
 - **The private key never leaves the PC.** It is never printed, logged or sent. The bridge only has the public half, which is not a secret.
-- It never touches a ComfyUI it didn't start: if one is already running (for example a training run's), it waits and tells the bridge it is busy.
+- It never touches a ComfyUI it didn't start: if one is already running (for example a training run's), it waits and tells the bridge it is busy. If the program it started exits but something still answers on `comfyUrl`, it treats that as another ComfyUI too and never sends it work. Give the helper's ComfyUI **its own port** (for example `--port 8189` in `comfyStart` and `http://127.0.0.1:8189` as `comfyUrl`), so it can't be confused with another ComfyUI on the usual 8188.
+- It doesn't follow redirects, refuses an answer from the bridge over 30 MB, and gives up a photograph whose header says it is wider or taller than 8192 pixels or over 40 million pixels.
 
 ## Install
 
@@ -22,7 +23,10 @@ You need Node.js 18 or newer, ComfyUI with the model and workflow, and Python wi
    - `keyFile`: where the private key is kept.
    - `root`: the painter's folder; the three flag files below live there.
    - `comfyInput`: ComfyUI's `input` folder.
-   - `comfyStart`: the command that starts ComfyUI, as a list (the program, then each argument on its own). Paths with spaces are fine. Name a program (`powershell.exe` with `-File` and your script, or ComfyUI's `python.exe` with `main.py`), not a `.bat` or `.cmd` file: the helper starts it without a command shell.
+   - `comfyStart`: the command that starts ComfyUI, as a list (the program, then each argument on its own). Paths with spaces are fine. Name a program, never a `.bat` or `.cmd` file: the helper starts it without a command shell, and Node can't start a `.bat` or `.cmd` without one, so the helper refuses one at start. Two ways that work:
+     - Python directly: `["D:\\Draft Helper\\ComfyUI\\venv\\Scripts\\python.exe", "D:\\Draft Helper\\ComfyUI\\main.py", "--port", "8189"]`
+     - A PowerShell script: `["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "D:\\Draft Helper\\start-comfyui.ps1", "--port", "8189"]`. The script must run ComfyUI in the foreground (for example `& $python main.py @args`), not with `Start-Process`: when the script ends at once, the helper thinks its ComfyUI stopped.
+   - `comfyUrl`: ComfyUI's address on this PC, with the same port as in `comfyStart` (for example `http://127.0.0.1:8189`).
    - `python`: the Python that has Pillow.
    - `painterFile` and `workflowFile`: your `painter.json` and the workflow in ComfyUI's API format.
    - `nodes`: the workflow's node numbers for the picture, the size, the caption, the seed, the LoRA and the output, if yours differ from the example.
@@ -33,12 +37,14 @@ You need Node.js 18 or newer, ComfyUI with the model and workflow, and Python wi
 
 ## The three flag files (in `root`)
 
-- **`pause.flag`**: while this file exists the helper is paused. It takes no work; a painting in progress is stopped within about a second, and the ComfyUI it started within a few seconds. Delete the file to let it work again.
+- **`pause.flag`**: while this file exists the helper is paused. It takes no work; a painting in progress (waiting for ComfyUI, resizing or sending) is stopped within about a second, the ComfyUI it started is stopped right after, and then the bridge is told. Delete the file to let it work again.
 - **`training.lock`**: written by a training run while it uses the graphics card (with its process id inside). While that process is alive, the helper says it is busy. A lock left behind by a process that has ended is ignored.
-- **`want-card.flag`**: made by the helper when jobs wait while training holds the card, asking the trainer to step aside at its next save. The helper deletes it once no job has waited for a minute.
+- **`want-card.flag`**: made by the helper when jobs wait while training holds the card, asking the trainer to step aside at its next save. The helper deletes it once no job has waited for a minute, and when it stops. One left behind by an earlier helper (its text starts with "draft helper") is deleted when the helper starts; a flag with other text is left alone.
 
 ## Stopping it
 
-Press Ctrl+C in its window, or close the window. It stops the ComfyUI it started on its way out. To keep it from working without closing it, create `pause.flag`.
+Press Ctrl+C in its window, or close the window. On its way out it stops the ComfyUI it started, tells the bridge that a job it was painting failed, and removes the want-card.flag it made. To keep it from working without closing it, create `pause.flag`.
+
+The bridge gives the helper a time for each job (`draftJobS` in the bridge's config, 420 seconds by default; the job says how many seconds are left). The helper stops waiting for ComfyUI while there is still time to say so (it keeps 30 seconds back for the resize and the upload) and gives the job up with a short note.
 
 If the helper is ended some other way (for example from Task Manager), the ComfyUI it started keeps running, and the next start of the helper treats it as "another ComfyUI" and waits. Close that ComfyUI by hand.
