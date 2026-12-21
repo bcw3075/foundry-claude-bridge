@@ -350,10 +350,10 @@ export class FoundryAdmin {
       if (fs.existsSync(bak)) { seen = true; return null; }
       if (fs.existsSync(done)) return null;   /* the .json is being written */
       if (seen) throw Object.assign(new Error(`Foundry's backup of ${worldId} failed (its file was removed unfinished).`), { foundry: true });
-      if (Date.now() - t0 > 30000) throw Object.assign(new Error(`Foundry's backup of ${worldId} never started: no ${bak} after 30 s (is foundryBackupsPath ${this.cfg.foundryBackupsPath} right?).`), { foundry: true });
+      if (Date.now() - t0 > 60000) throw Object.assign(new Error(`Foundry's backup of ${worldId} never started or failed at once: no ${bak} after 60 s (is foundryBackupsPath ${this.cfg.foundryBackupsPath} right?).`), { foundry: true });
       return null;
     }, ms);
-    if (!m) throw new Error(`Foundry's backup of ${worldId} wasn't finished after ${Math.round(ms / 1000)} s (no ${done}); it may still be writing.`);
+    if (!m) throw new Error(`Foundry's backup of ${worldId} wasn't finished after ${Math.round(ms / 1000)} s (no ${done}); it may still be writing. Wait until that file appears, then call again with backup: false.`);
     return { id, size: m.size ?? null, seconds: Math.round((Date.now() - t0) / 100) / 10 };
   }
 

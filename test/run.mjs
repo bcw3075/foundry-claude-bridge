@@ -1129,7 +1129,10 @@ try {
   { const a = await (await fetch("http://127.0.0.1:30999/stub/admin")).json();
     check("the setup sign-in passes Foundry's origin check (0.16.2): signed in, no request refused for its origin, one wrong password before", a.signedIn >= 1 && a.refusedOrigin === 0 && a.failed === 1, JSON.stringify(a)); }
   r = await sw({ world: "ghost-world" });
-  check("world_switch says why Foundry wouldn't launch a world", !r.ok && /couldn't launch ghost-world: The world ghost-world does not exist/.test(r.text) && /other-world shut down/.test(r.text), r.text);
+  check("world_switch says why Foundry wouldn't launch a world, and launches the old one again (0.16.2)", !r.ok && /couldn't launch ghost-world: The world ghost-world does not exist/.test(r.text) && /other-world shut down/.test(r.text) && /other-world was launched again/.test(r.text) && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).id === "other-world", r.text);
+  /* back to the setup screen for the next checks: the join page's Return to Setup with the password, as a browser sends it */
+  for (let i = 0; i < 30 && !(await (await fetch("http://127.0.0.1:30999/stub/world")).json()).active; i++) await new Promise(z => setTimeout(z, 500));
+  await fetch("http://127.0.0.1:30999/setup", { method: "POST", redirect: "manual", headers: { origin: "http://127.0.0.1:30999", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ action: "worldShutdown", adminPassword: stub.adminPassword }) });
   put(secretFile, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(stub.adminPassword)]));
   r = await call("world_switch", {}); check("world_switch lists nothing running at the setup screen", r.ok && r.data.running === null, r.text.slice(0, 80));
   r = await sw({ world: "pf2-test" });

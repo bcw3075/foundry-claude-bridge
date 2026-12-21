@@ -391,18 +391,19 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       const w = admin.find(world);
       if (!w) throw new Error(`No world "${world}" is installed. Worlds: ${worlds.map(x => `${x.id} (${x.title})`).join(", ")}.`);
       if (st.active && st.world === w.id && !relaunch) return { changed: false, running: w.id, note: "That world is already running; relaunch: true restarts it." };
-      const migrates = !!(w.coreVersion && st.version && newer(st.version, w.coreVersion));
+      /* a world.json with no version can't be judged: Foundry might migrate it, so it needs migrate: true too */
+      const migrates = !!(st.version && (!w.coreVersion || newer(st.version, w.coreVersion)));
       if (migrates && !migrate)
-        throw new Error(`${w.title} was last saved by Foundry ${w.coreVersion} and this is ${st.version}: launching it would migrate it (one way). Call again with migrate: true to migrate it; Foundry backs the world up first.`);
+        throw new Error(`${w.title} was last saved by Foundry ${w.coreVersion ?? "(unknown version)"} and this is ${st.version}: launching it would migrate it (one way). Call again with migrate: true to migrate it; Foundry backs the world up first.`);
       /* the password file is read now so a migration that can't work is refused before anything is shut down */
       const pw = readAdminPassword(cfg, { optional: true }), notes = [];
       if (migrates && !pw) throw new Error(`${w.title} needs a migration, which Foundry only starts from its setup page, and there is no admin password file (${cfg.adminPasswordFile}) to sign in there. Nothing was changed.`);
       let worldMB = null;
       if (migrates && backup) {
         /* Foundry's backup is a zip of the whole world folder: make sure the disk can hold it before anything is shut down */
-        worldMB = Math.round(folderBytes(path.join(cfg.foundryDataPath, "worlds", w.id)) / 1048576);
+        try { worldMB = Math.round(folderBytes(path.join(cfg.foundryDataPath, "worlds", w.id)) / 1048576); } catch { worldMB = null; }
         const freeMB = freeMBAt(cfg.foundryBackupsPath);
-        if (freeMB != null && freeMB < worldMB * 1.2 + 1024) throw new Error(`Not enough disk space for Foundry's backup of ${w.title} (${worldMB} MB) before its migration: ${freeMB} MB free where ${cfg.foundryBackupsPath} is. Nothing was changed.`);
+        if (freeMB != null && worldMB != null && freeMB < worldMB * 1.2 + 1024) throw new Error(`Not enough disk space for Foundry's backup of ${w.title} (${worldMB} MB) before its migration: ${freeMB} MB free where ${cfg.foundryBackupsPath} is. Nothing was changed.`);
       }
       let online = null;
       if (st.active) {
@@ -452,14 +453,18 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
           if (steps.some(x => x.step === "signed in to setup")) {
             if (migrates && backup) {
               /* Foundry migrates on launch and makes no backup itself; its setup page backs the world up first (box ticked by default) */
-              mark(`backing up ${w.id} (${worldMB} MB) with Foundry`);
+              mark(`backing up ${w.id}${worldMB != null ? ` (${worldMB} MB)` : ""} with Foundry`);
               const b0 = Date.now(), bk = await admin.backup(w.id, cfg.worldBackupS * 1000).finally(() => { backupMs = Date.now() - b0; })
                 .catch(async e => { throw new Error(`${e.message} ${w.title} was not launched or migrated.${await putBack({ signedIn: true, noKill: true })}`); });
               mark(`${w.id} backed up by Foundry (${bk.id}, ${bk.seconds} s)`);
             } else if (migrates) mark(`no backup of ${w.id} (backup: false)`);
             if (left() < 30000) throw new Error(`Out of time before the launch; ${w.title} was not launched.${await putBack({ signedIn: true })}`);
             try { await admin.launch(w.id, left() - 25000); }
-            catch (e) { throw new Error(migrates ? `${e.message} Foundry may still be migrating it: check with world_switch and no world, or foundry_status, before trying again.` : e.message); }
+            catch (e) {
+              /* Foundry answered a refusal: nothing launched, so put the old world back; a timeout may be a long migration still going */
+              if (/^Foundry couldn't launch/.test(e.message)) throw new Error(`${e.message}${await putBack({ signedIn: true })}`);
+              throw new Error(migrates ? `${e.message} Foundry may still be migrating it: check with world_switch and no world, or foundry_status, before trying again.` : e.message);
+            }
             mark(`${w.id} running${migrates ? ` (migrated from ${w.coreVersion})` : ""}`); launched = true;
           }
         } else if (!pw) notes.push("No admin password file, so the app was restarted.");
