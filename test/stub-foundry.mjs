@@ -122,6 +122,13 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
   const api = { mode: "ok", calls: [] };
   app.post("/stub/api/mode", (req, res) => { api.mode = String(req.query.m ?? "ok"); res.json({ ok: true, mode: api.mode }); });
   app.get("/stub/api/calls", (req, res) => res.json(api.calls));
+  /* the model list (0.17.0): nothing newer than what the bridge uses; each look is recorded without the key */
+  const looks = [];
+  app.get("/stub/api/looks", (req, res) => res.json(looks));
+  app.get("/stub/api/v1/models", (req, res) => {
+    looks.push({ hasKey: !!req.headers["x-api-key"], version: req.headers["anthropic-version"] ?? null, limit: req.query.limit });
+    res.json({ data: [["claude-sonnet-5-6", "sonnet"], ["claude-opus-5-6", "opus"], ["claude-fable-5-2", "fable"], ["claude-opus-5-5", "opus", "2026-09-01T00:00:00Z"]].map(([id, line, at]) => ({ type: "model", id, display_name: id, line, lifecycle: "active", created_at: at ?? "2026-12-20T00:00:00Z" })) });
+  });
   app.post("/stub/api/v1/messages", (req, res) => {
     let body = null; try { body = JSON.parse(req.body); } catch {}
     api.calls.push({ at: Date.now(), hasKey: !!req.headers["x-api-key"], version: req.headers["anthropic-version"] ?? null, mode: api.mode, body });

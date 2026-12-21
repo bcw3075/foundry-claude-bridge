@@ -59,7 +59,7 @@ With `allowAdmin` on, Claude installs a release with `bridge_update` (it needs t
 
 ## Optional keys (each costs money on its own account)
 
-- `anthropicApiKey` in `config.json`: the API worker thinks for the Lythara Encounter Builder's monsters, answers its room pick and Ask Angel, and reads the map generator's "describe it", through the Claude API (billed per call; `apiMaxCallsPerHour` caps it).
+- `anthropicApiKey` in `config.json`: the API worker thinks for the Lythara Encounter Builder's monsters, answers its room pick and Ask Angel, and reads the map generator's "describe it", through the Claude API (billed per call; `apiMaxCallsPerHour` caps it). With it the bridge also whispers to the GM, once, when a newer Claude model is out than the ones it uses (free; it never switches; `newerModels: false` turns it off).
 - `notionApiKey` in `config.json`: a read-only Notion integration's key, for Ask Angel's two Notion lookups.
 - A Google image key in `secrets/google-image-key.txt`: the painter paints the map generator's floors (billed per picture; `paintMaxPerHour` caps requests).
 

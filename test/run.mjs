@@ -18,6 +18,7 @@ import http from "node:http";
 import express from "express";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
+import vm from "node:vm";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8790, PUB = `http://127.0.0.1:${PORT}`, PASS = "open sesame 2026", KEY = "sk-ant-test-" + crypto.randomBytes(8).toString("hex"), NKEY = "secret_test" + crypto.randomBytes(8).toString("hex"), GKEY = "AIzaTest" + crypto.randomBytes(12).toString("hex");
@@ -28,7 +29,7 @@ const dataDir = path.join(ROOT, "test", ".data"); fs.rmSync(dataDir, { recursive
 const cfgPath = path.join(ROOT, "test", ".config.json"); process.env.FOUNDRY_BRIDGE_CONFIG = cfgPath;
 const ownCfg = path.join(ROOT, "config.json"), ownBefore = fs.existsSync(ownCfg) ? fs.readFileSync(ownCfg, "utf8") : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
-  anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
+  anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", modelsUrl: "http://127.0.0.1:30999/stub/api/v1/models", modelsTickS: 1, apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
@@ -400,6 +401,9 @@ try {
     && /three tries/.test(failureWords(503)) && /too busy/.test(failureWords(429)) && /couldn't be reached \(ENOTFOUND\)/.test(failureWords(0, "ENOTFOUND")) && /answered 400 \(prompt/.test(failureWords(400, "prompt is too long")));
   check("api worker: a plan out of an answer, and its cost", planOf('```json\n{"a":1}\n```').a === 1 && planOf("no json") === null && Math.abs(costOf({ input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 500, output_tokens: 200 }, [4, 5, 0.2, 20]) - 0.0095) < 1e-12);
   await new Promise(x => setTimeout(x, 2500));
+  { const looks = await (await fetch("http://127.0.0.1:30999/stub/api/looks")).json(), st = (await call("foundry_status")).data.api?.models;
+    check("newer models: the list is read once with the key, foundry_status says nothing newer is out, and no one is told (0.17.0)", looks.length === 1 && looks[0].hasKey && looks[0].version === "2026-10-21" && looks[0].limit === "1000"
+      && !!st?.checkedAt && st.newer.length === 0 && !fs.existsSync(path.join(dataDir, "models-told.json")), JSON.stringify({ looks, st })); }
   check("api worker: nothing while no fight is on the API route", (await sApi()).waits.length === 0 && (await apiCalls()).length === 0, JSON.stringify((await sApi()).waits));
   await setApi(`a.want = true; ${ev(100, "turn", "r1", "opus")}`);
   await waitFor(async () => (await plansNow()).length);
@@ -1001,6 +1005,32 @@ try {
     && !windowsSafe("x.js:hidden") && !windowsSafe("data./x") && !windowsSafe("x ") && !windowsSafe("CON") && !windowsSafe("dir/nul.txt") && !windowsSafe("CONFIG~1.JSO") && !windowsSafe("a|b") && !windowsSafe("a\u0001b"));
   { const logged = [], w = new ApiWorker({ anthropicApiKey: "sk-ant-x\nsecond-line-value", notionApiKey: "secret_ok_value_123" }, {}, (a, m) => logged.push(m), () => {});
     check("a key with a line break is not used, and its value is never logged (0.12.0)", w.key === null && w.notion === "secret_ok_value_123" && logged.length === 1 && /anthropicApiKey/.test(logged[0]) && !logged.join(" ").includes("second-line"), logged.join(" | ")); }
+  /* newer models (0.17.0): the worker's own watch, with the page function run here against a small pretend world */
+  { const dir = path.join(dataDir, "newer"), made = [], logged = [];
+    const M = (id, line, at, lifecycle = "active") => ({ id, display_name: id.toUpperCase(), line, created_at: at, lifecycle });
+    const list = [M("claude-opus-9", "opus", "2028-02-01T00:00:00Z"), M("claude-opus-8", "opus", "2028-01-01T00:00:00Z"), M("claude-sonnet-9", "sonnet", "2028-03-01T00:00:00Z", "deprecated"),
+      M("claude-opus-5-6", "opus", "2026-12-20T00:00:00Z"), M("claude-sonnet-5-6", "sonnet", "2026-12-20T00:00:00Z"), M("claude-fable-5-2", "fable", "2026-11-01T00:00:00Z")];
+    const users = [{ id: "u1", name: "Gamemaster", isGM: true }, { id: "u2", name: "Angel Bridge", isGM: true }, { id: "u3", name: "Test Player", isGM: false }, { id: "u4", name: "Angel", isGM: true }];
+    const combats = [], page = vm.createContext({ Date, game: { world: { id: "someone-elses" }, users, user: users[1], combats, messages: made }, ChatMessage: { create: async d => { made.push(d); if (slow) throw new Error("timed out"); return d; } } }); let slow = false; const { game } = page;
+    const cfgW = { anthropicApiKey: KEY, dataDir: dir, foundryUser: "Angel Bridge", uiAccounts: { gm: "Angel", player: "Test Player" }, uiWorlds: ["pf2-test"] };
+    const make = () => { const w = new ApiWorker(cfgW, { state: "ready", eval: (fn, a) => vm.runInContext(`(${fn})`, page)(a) }, (a, m) => logged.push(m), () => {}); w.models.fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ data: list }) }); return w; };
+    const w = make(), m = w.models;
+    await m.tick(1);
+    check("newer models: not told in a world that isn't the test world", made.length === 0 && logged.some(l => /test world/.test(l)), JSON.stringify(made));
+    game.world.id = "pf2-test"; w.running = true; await m.tick(1 + m.retryMs);
+    check("newer models: not during a fight", made.length === 0);
+    w.running = false; combats.push({ started: true, _stats: { modifiedTime: Date.now() } }); await m.tick(2 + m.retryMs);
+    check("newer models: not during a fight the worker isn't thinking for, and foundry_status says why", made.length === 0 && /fight to end/.test(w.status().models.error), JSON.stringify(w.status().models));
+    combats[0]._stats.modifiedTime -= 3 * 3600000; await m.tick(2 + 2 * m.retryMs); await m.tick(2 + 2 * m.retryMs + m.everyMs);
+    check("newer models: the newest active one is whispered once, to the GM only, and nothing is switched", made.length === 1 && JSON.stringify(made[0].whisper) === '["u1"]' && /CLAUDE-OPUS-9 is out \(released 2028-02-01\)/.test(made[0].content) && !/OPUS-8|SONNET-9/.test(made[0].content)
+      && /The Foundry bridge is still on CLAUDE-OPUS-5-6/.test(made[0].content) && JSON.stringify(w.status().models.newer) === '[{"using":"claude-opus-5-6","newer":"claude-opus-9","name":"CLAUDE-OPUS-9","released":"2028-02-01"}]', JSON.stringify(made));
+    await make().models.tick(1);
+    check("newer models: a restart doesn't repeat it", made.length === 1);
+    fs.rmSync(dir, { recursive: true, force: true }); made.length = 0; slow = true;
+    const late = make().models; await late.tick(1); slow = false; await late.tick(1 + late.retryMs);
+    check("newer models: a whisper made by a call that failed isn't made again", made.length === 1 && fs.existsSync(path.join(dir, "models-told.json")), JSON.stringify(made));
+    check("newer models: off with newerModels false or no key; the key is never logged", new ApiWorker({ ...cfgW, newerModels: false }, {}, () => {}, () => {}).models === null && new ApiWorker({ ...cfgW, anthropicApiKey: "" }, {}, () => {}, () => {}).models === null && !logged.join(" ").includes(KEY));
+    }
   check("admin: version compare and the secret scrub", newer("14.371", "13.351") && !newer("14.369", "14.369") && newer("14.10", "14.9") && scrub("a pw b pw", "pw") === "a [hidden] b [hidden]");
   const adminTools = (await client.listTools()).tools.map(t => t.name);
   check("admin tools listed with allowAdmin", adminTools.includes("module_swap") && adminTools.includes("world_switch"));

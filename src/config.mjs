@@ -58,6 +58,11 @@ const DEFAULTS = {
   apiModels: { sonnet: "claude-sonnet-5-6", opus: "claude-opus-5-6", fable: "claude-fable-5-2" },
   /* dollars per million tokens [fresh input, 5-minute cache write, cache read, output], for the cost shown in the module's History (checked 2026-12-21; the models before them stay, for a config.json that names one) */
   apiPrices: { "claude-sonnet-5-6": [2, 2.5, 0.1, 10], "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-6": [4, 5, 0.2, 20], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40] },
+  /* a few times a day the bridge looks whether a newer Claude model is out than apiModels names, and whispers it once to the world's GMs (0.17.0,
+     src/newer.mjs); nothing is switched. false turns it off; tests point the address at a stand-in and look more often */
+  newerModels: true,
+  modelsUrl: "https://api.anthropic.com/v1/models",
+  modelsTickS: 60,
   /* a guard against a fault that loops: past this many calls in an hour the worker stops until Wake Angel (about $5 at worst at 120) */
   apiMaxCallsPerHour: 120,
   /* how often the worker looks whether a fight is on the API route, in seconds (a read that writes nothing) */

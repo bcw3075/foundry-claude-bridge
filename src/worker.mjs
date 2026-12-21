@@ -8,7 +8,9 @@
    When a turn fails: a turn the API can't plan is handed on (the module gives it to a listening chat, then to the GM). A refused key, no credit or a
    missing model stops the worker until Wake Angel, with the reason on the GM's card; so does reaching apiMaxCallsPerHour.
    The key stays in this process: never logged, audited, sent to Foundry or written anywhere. */
+import path from "node:path";
 import { look } from "./ui.mjs";
+import { ModelWatch } from "./newer.mjs";
 
 const ID = "lythara-encounter-builder";
 /* the event kinds the API answers; a "stall" asks the thinker to look into something, which only a chat with tools can do. "look" (0.4.1):
@@ -119,6 +121,22 @@ export function failureWords(status, message = "") {
   return status ? `the API answered ${status}${m ? ` (${m})` : ""}` : `the API couldn't be reached${m ? ` (${m})` : ""}`;
 }
 
+/** The newer-model notice (0.17.0), whispered to the GMs who are people: not the bridge's own accounts. Only in the test worlds (uiWorlds): another
+    world may be someone else's game. */
+async function tellGmsIn({ text, ids, own, worlds }) {
+  if (!worlds.includes(game.world.id)) throw new Error("waiting for the test world to be open to tell the GM");
+  /* any fight being played, whoever runs its monsters; one left started and untouched for two hours doesn't hold it back */
+  if (game.combats.some(c => c.started && Date.now() - (c._stats?.modifiedTime ?? Date.now()) < 7200000)) throw new Error("waiting for the fight to end to tell the GM");
+  /* a call that timed out may still have made its message: never a second one for the same models */
+  const mark = ids.join(" ");
+  if (game.messages.some(m => m.flags?.world?.newerModels === mark)) return 0;
+  const to = game.users.filter(u => u.isGM && !own.includes(u.name)).map(u => u.id);
+  if (!to.length) throw new Error("no GM to tell in this world");
+  const esc = s => s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])).replace(/\n/g, "<br>");
+  await ChatMessage.create({ content: esc(text), speaker: { alias: game.user.name }, whisper: to, flags: { world: { newerModels: mark } } });
+  return to.length;
+}
+
 export class ApiWorker {
   constructor(cfg, foundry, log, audit) {
     this.cfg = cfg; this.foundry = foundry; this.log = log; this.audit = audit;
@@ -129,11 +147,18 @@ export class ApiWorker {
     this.calls = []; this.seen = new Set(); this.spent = 0; this.joined = null; this.wakeJoin = null; this.roomSeen = new Set(); this.roomBusy = false; this.askSeen = new Set(); this.askBusy = false; this.describeSeen = new Set(); this.describeBusy = false;
     this.notion = word(cfg.notionApiKey, "notionApiKey");   /* read-only, the owner's; never logged, audited or sent anywhere but Notion */
     this.retryMs = Math.max(0, Number(cfg.apiRetryMs ?? 5000));
+    /* a newer model than apiModels names is told, never switched to; not while a fight is listened to or the world is away (0.17.0) */
+    this.models = this.key && cfg.newerModels !== false ? new ModelWatch({
+      key: this.key, url: cfg.modelsUrl, uses: () => Object.values({ ...MODELS, ...(cfg.apiModels ?? {}) }), who: "The Foundry bridge is",
+      file: path.join(cfg.dataDir, "models-told.json"), log: m => log("api", m), tickMs: Math.max(1, Number(cfg.modelsTickS) || 60) * 1000,
+      busy: () => this.running || foundry.state !== "ready",
+      tell: (text, ids) => foundry.eval(tellGmsIn, { text, ids, own: [cfg.foundryUser, ...Object.values(cfg.uiAccounts ?? {}), ...(cfg.ownAccounts ?? [])], worlds: cfg.uiWorlds ?? [] })
+    }) : null;
   }
   get on() { return !!this.key; }
-  status() { return { key: !!this.key, notion: !!this.notion, listening: this.running, stopped: this.stopped, callsLastHour: this.recent(), spent: Math.round(this.spent * 1000) / 1000 }; }
-  start() { if (this.timer) return; this.timer = setInterval(() => { this.tick().catch(e => this.log("api", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.apiPollS) || 5) * 1000); }
-  stop() { clearInterval(this.timer); this.timer = null; }
+  status() { return { key: !!this.key, notion: !!this.notion, listening: this.running, stopped: this.stopped, callsLastHour: this.recent(), spent: Math.round(this.spent * 1000) / 1000, ...(this.models ? { models: this.models.status() } : {}) }; }
+  start() { if (this.timer) return; this.models?.start(); this.timer = setInterval(() => { this.tick().catch(e => this.log("api", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.apiPollS) || 5) * 1000); }
+  stop() { clearInterval(this.timer); this.timer = null; this.models?.stop(); }
   recent() { const hour = Date.now() - 3600000; this.calls = this.calls.filter(t => t > hour); return this.calls.length; }
 
   /** Every few seconds: is a fight on the API route, or has Wake Angel been pressed? Reads only. */
