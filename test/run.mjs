@@ -405,16 +405,16 @@ try {
   await waitFor(async () => (await plansNow()).length);
   let ap = await plansNow(), calls = await apiCalls(), sa = await sApi();
   check("api worker: says hello on the API route and plans the turn", ap.length === 1 && ap[0].id === "r1" && ap[0].kind === "submit" && ap[0].x?.steps?.[0]?.do === "strike" && sa.waits[0]?.generation === null, JSON.stringify(ap).slice(0, 300));
-  check("api worker: the monster's model, the module's prompt cached, the event sent", calls.length === 1 && calls[0].body?.model === "claude-opus-5-5" && calls[0].body?.system?.[0]?.text === "stub api prompt" && calls[0].body?.system?.[0]?.cache_control?.type === "ephemeral"
+  check("api worker: the monster's model, the module's prompt cached, the event sent", calls.length === 1 && calls[0].body?.model === "claude-opus-5-6" && calls[0].body?.system?.[0]?.text === "stub api prompt" && calls[0].body?.system?.[0]?.cache_control?.type === "ephemeral"
     && /"requestId":"r1"/.test(calls[0].body?.messages?.[0]?.content?.[0]?.text ?? "") && calls[0].hasKey && calls[0].version === "2023-06-01", JSON.stringify(calls[0]?.body ?? {}).slice(0, 200));
-  check("api worker: the plan goes in by api with the model, generation and cost, and the cost is kept on the fight", ap[0]?.meta?.model === "claude-opus-5-5" && ap[0]?.meta?.generation === sa.generation && Math.abs((ap[0]?.meta?.usage?.cost ?? 0) - 0.0094) < 1e-9 && ap[0]?.meta?.usage?.in === 1100 && ap[0]?.meta?.usage?.out === 200
-    && sa.spends.length === 1 && sa.spends[0].combat === "c1" && sa.spends[0].model === "claude-opus-5-5" && Math.abs(sa.spends[0].cost - 0.0094) < 1e-9 && sa.spends[0].requestId === "r1", JSON.stringify(sa.spends));
+  check("api worker: the plan goes in by api with the model, generation and cost, and the cost is kept on the fight", ap[0]?.meta?.model === "claude-opus-5-6" && ap[0]?.meta?.generation === sa.generation && Math.abs((ap[0]?.meta?.usage?.cost ?? 0) - 0.0094) < 1e-9 && ap[0]?.meta?.usage?.in === 1100 && ap[0]?.meta?.usage?.out === 200
+    && sa.spends.length === 1 && sa.spends[0].combat === "c1" && sa.spends[0].model === "claude-opus-5-6" && Math.abs(sa.spends[0].cost - 0.0094) < 1e-9 && sa.spends[0].requestId === "r1", JSON.stringify(sa.spends));
   await setApi(ev(101, "stall", "r1")); await new Promise(x => setTimeout(x, 2000));
   check("api worker: a stall is left to the chat", (await apiCalls()).length === 1 && (await plansNow()).length === 1);
   await apiMode("500"); await setApi(ev(102, "turn", "r2"));
   await waitFor(async () => (await sApi()).handoffs.length >= 1);
   sa = await sApi(); calls = await apiCalls();
-  check("api worker: a failing API is tried three times, then the turn is handed on and it keeps listening", calls.length === 4 && calls.slice(1).every(c => c.body?.model === "claude-sonnet-5-5") && sa.handoffs[0]?.id === "r2" && /three tries/.test(sa.handoffs[0]?.reason ?? "") && sa.handoffs[0]?.meta?.by === "api" && !sa.notes.length && sa.spends.length === 1, JSON.stringify(sa.handoffs));
+  check("api worker: a failing API is tried three times, then the turn is handed on and it keeps listening", calls.length === 4 && calls.slice(1).every(c => c.body?.model === "claude-sonnet-5-6") && sa.handoffs[0]?.id === "r2" && /three tries/.test(sa.handoffs[0]?.reason ?? "") && sa.handoffs[0]?.meta?.by === "api" && !sa.notes.length && sa.spends.length === 1, JSON.stringify(sa.handoffs));
   await apiMode("ok"); await call("run_script", { code: "window.__stubBrain.submitThrow = true; return 1" }); await setApi(ev(103, "turn", "r3"));
   await waitFor(async () => (await sApi()).handoffs.length >= 2);
   sa = await sApi(); await call("run_script", { code: "window.__stubBrain.submitThrow = false; return 1" });
@@ -441,7 +441,7 @@ try {
   { const handed = (await sApi()).handoffs.length; await apiMode("ok"); await setApi(ev(107, "look", "look", "opus"));
     await waitFor(async () => (await plansNow()).some(p => p.id === "look"));
     const lp = (await plansNow()).find(p => p.id === "look"), lc = (await apiCalls()).at(-1);
-    check("api worker: the fight-start look goes to the API with its model and lands without a hand-on", !!lp && lp.kind === "submit" && lp.meta?.model === "claude-opus-5-5" && /"kind":"look"/.test(lc?.body?.messages?.[0]?.content?.[0]?.text ?? "") && /for a "look" event the look/.test(lc?.body?.messages?.[0]?.content?.[0]?.text ?? "") && (await sApi()).handoffs.length === handed, JSON.stringify(lp ?? null).slice(0, 200)); }
+    check("api worker: the fight-start look goes to the API with its model and lands without a hand-on", !!lp && lp.kind === "submit" && lp.meta?.model === "claude-opus-5-6" && /"kind":"look"/.test(lc?.body?.messages?.[0]?.content?.[0]?.text ?? "") && /for a "look" event the look/.test(lc?.body?.messages?.[0]?.content?.[0]?.text ?? "") && (await sApi()).handoffs.length === handed, JSON.stringify(lp ?? null).slice(0, 200)); }
   /* 0.4.2: her Fable pick on the module's Model column maps to Fable's model id and is priced */
   { await setApi(ev(108, "turn", "r8", "fable"));
     await waitFor(async () => (await plansNow()).some(p => p.id === "r8"));
@@ -453,7 +453,7 @@ try {
     const room = async () => (await call("run_script", { code: "return JSON.parse(JSON.stringify(window.__stubRoom))" })).data;
     await waitFor(async () => (await room()).answers.length > 0);
     const rm = await room(), rc = (await apiCalls()).slice(before), body = rc[0]?.body;
-    check("api worker: a Preview's room ask goes to the API with its own prompt, the ask and the map picture, and the pick goes back", rm.answers.length === 1 && rm.answers[0].seq === 501 && rm.answers[0].a?.room === 2 && rm.answers[0].meta?.by === "api" && rm.answers[0].meta?.model === "claude-sonnet-5-5" && rm.answers[0].meta?.cost > 0 && rm.shows === 1 && rc.length === 1 && body?.system?.[0]?.text === "stub room prompt" && /"rooms":\[\{"room":1\}/.test(body?.messages?.[0]?.content?.[0]?.text ?? "") && body?.messages?.[0]?.content?.[1]?.type === "image", JSON.stringify(rm.answers).slice(0, 300));
+    check("api worker: a Preview's room ask goes to the API with its own prompt, the ask and the map picture, and the pick goes back", rm.answers.length === 1 && rm.answers[0].seq === 501 && rm.answers[0].a?.room === 2 && rm.answers[0].meta?.by === "api" && rm.answers[0].meta?.model === "claude-sonnet-5-6" && rm.answers[0].meta?.cost > 0 && rm.shows === 1 && rc.length === 1 && body?.system?.[0]?.text === "stub room prompt" && /"rooms":\[\{"room":1\}/.test(body?.messages?.[0]?.content?.[0]?.text ?? "") && body?.messages?.[0]?.content?.[1]?.type === "image", JSON.stringify(rm.answers).slice(0, 300));
     await new Promise(x => setTimeout(x, 2500));
     check("api worker: a room ask is answered once, and the worker tells the module which it has taken", (await room()).answers.length === 1 && (await apiCalls()).length === before + 1 && (await room()).skips?.includes("s1|501"));
     await apiMode("500"); await call("run_script", { code: "window.__stubRoom.ask = { kind: 'room', sceneId: 's1', seq: 502, model: 'sonnet', system: 'p', ask: {}, picture: 'body; x' }; return 1" });
@@ -480,7 +480,7 @@ try {
     const last = b1?.messages?.at(-1)?.content ?? [], marks = JSON.stringify(b1?.messages ?? []).split("cache_control").length - 1;
     check("api worker: an ask goes to the API with the module's prompt, its tools (bad names dropped) and Notion's", ac.length === 2 && b0?.system?.[0]?.text === "stub ask prompt" && (b0?.tools ?? []).map(t => t.name).join() === "find_creatures,notion_search,notion_page" && b0?.messages?.[0]?.content?.[0]?.text === "The GM now: three wolves", JSON.stringify((b0?.tools ?? []).map(t => t.name)));
     check("api worker: the module's tool runs on the page, the Notion ones against Notion with the key and version; the results go back with one cache mark", sk.tools.length === 1 && sk.tools[0].name === "find_creatures" && sk.tools[0].sid === "s1" && sk.tools[0].input?.query === "wolf" && nc.length === 3 && nc.every(c => c.auth && c.version === "2022-06-28") && last.length === 3 && last.every(c => c.type === "tool_result") && /Wolf/.test(last[0].content) && /The old road/.test(last[1].content) && /Wolves hunt here at night\.\\nLairs\\n  - a den by the ford/.test(last[2].content) && marks === 1 && !!last[2].cache_control, JSON.stringify({ nc: nc.length, marks, l2: last[2] }).slice(0, 600));
-    check("api worker: the answer goes back with its model, cost and how many calls and tool calls it took", a2?.seq === 602 && a2?.a?.reply === "Three wolves." && a2?.a?.brief?.creatures?.[0]?.uuid === "Actor.w1" && a2?.meta?.model === "claude-sonnet-5-5" && a2?.meta?.calls === 2 && a2?.meta?.toolCalls === 3 && a2?.meta?.cost > 0, JSON.stringify({ a: a2?.a, meta: a2?.meta }).slice(0, 400));
+    check("api worker: the answer goes back with its model, cost and how many calls and tool calls it took", a2?.seq === 602 && a2?.a?.reply === "Three wolves." && a2?.a?.brief?.creatures?.[0]?.uuid === "Actor.w1" && a2?.meta?.model === "claude-sonnet-5-6" && a2?.meta?.calls === 2 && a2?.meta?.toolCalls === 3 && a2?.meta?.cost > 0, JSON.stringify({ a: a2?.a, meta: a2?.meta }).slice(0, 400));
     await apiMode("askloop"); before = (await apiCalls()).length; await putAsk(603);
     await waitFor(async () => (await stubAsk()).answers.length > 2, 80);
     sk = await stubAsk();
@@ -493,7 +493,7 @@ try {
     await call("run_script", { code: "window.__stubDescribe.ask = { seq: 701, model: 'sonnet', system: 'stub describe prompt', text: 'a run-down little smithy' }; return 1" });
     await waitFor(async () => (await desc()).answers.length > 0);
     let d = await desc(); const dc = (await apiCalls()).slice(before), db = dc[0]?.body;
-    check("api worker: a map description goes to the API with the module's prompt and the GM's words, and the reading goes back", dc.length === 1 && db?.system?.[0]?.text === "stub describe prompt" && db?.messages?.[0]?.content?.[0]?.text === "a run-down little smithy" && db?.max_tokens === 1000 && d.answers[0]?.seq === 701 && d.answers[0]?.a?.kind === "smithy" && d.answers[0]?.meta?.model === "claude-sonnet-5-5" && d.answers[0]?.meta?.cost > 0, JSON.stringify(d.answers).slice(0, 300));
+    check("api worker: a map description goes to the API with the module's prompt and the GM's words, and the reading goes back", dc.length === 1 && db?.system?.[0]?.text === "stub describe prompt" && db?.messages?.[0]?.content?.[0]?.text === "a run-down little smithy" && db?.max_tokens === 1000 && d.answers[0]?.seq === 701 && d.answers[0]?.a?.kind === "smithy" && d.answers[0]?.meta?.model === "claude-sonnet-5-6" && d.answers[0]?.meta?.cost > 0, JSON.stringify(d.answers).slice(0, 300));
     await new Promise(x => setTimeout(x, 2500));
     check("api worker: a description is read once, and the worker tells the module which it has taken", (await desc()).answers.length === 1 && (await apiCalls()).length === before + 1 && (await desc()).skips?.includes("701"));
     await call("run_script", { code: "window.__stubDescribe.ask = { seq: 702, model: 'sonnet', system: 'p', text: 'a shop' }; return 1" });

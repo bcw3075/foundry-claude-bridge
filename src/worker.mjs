@@ -66,8 +66,8 @@ async function apiSpendIn({ combatId, use }) { const f = game.modules.get("lytha
 /* ---------- pure helpers, exported for the tests ---------- */
 /** The JSON object in an answer: the whole text, or the first {...} in it (a model may wrap it in a code fence). Null when there is none. */
 /* the module's model words and the API's prices, in one place (0.11.0): a config.json that sets apiModels or apiPrices without one of them still maps and prices it */
-export const MODELS = { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2" };
-export const PRICES = { "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40] };
+export const MODELS = { sonnet: "claude-sonnet-5-6", opus: "claude-opus-5-6", fable: "claude-fable-5-2" };
+export const PRICES = { "claude-sonnet-5-6": [2, 2.5, 0.1, 10], "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-6": [4, 5, 0.2, 20], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40] };
 /** The model id for the module's word; an unknown word is the default (Sonnet). */
 export function modelFor(cfg, word) { const m = { ...MODELS, ...(cfg?.apiModels ?? {}) }; return typeof word === "string" && Object.hasOwn(m, word) ? m[word] : m.sonnet; }
 export function priceFor(cfg, model) { const p = { ...PRICES, ...(cfg?.apiPrices ?? {}) }; return Object.hasOwn(p, model) ? p[model] : undefined; }

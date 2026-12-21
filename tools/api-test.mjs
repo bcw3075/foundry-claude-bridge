@@ -14,10 +14,10 @@ import { loadConfig, ROOT } from "../src/config.mjs";
 import { planOf, PRICES } from "../src/worker.mjs";
 
 const CEILING = 5, RUNS = 3, MAX_TOKENS = 4000;
-const MODELS = { "claude-sonnet-5-5": "Sonnet 5.5", "claude-opus-5-5": "Opus 5.5" };
-/* dollars per million tokens, checked 2026-11-12: [fresh input, 5-minute cache write, cache read, output]. Sonnet's cache read is listed as
+const MODELS = { "claude-sonnet-5-6": "Sonnet 5.6", "claude-opus-5-6": "Opus 5.6" };
+/* dollars per million tokens, checked 2026-12-21: [fresh input, 5-minute cache write, cache read, output]. Sonnet's cache read is listed as
    $0.10 in some places and $0.20 in others: the higher is used, so the ceiling stays safe. */
-const PRICE = { "claude-sonnet-5-5": [...PRICES["claude-sonnet-5-5"].slice(0, 2), 0.2, PRICES["claude-sonnet-5-5"][3]], "claude-opus-5-5": PRICES["claude-opus-5-5"] };
+const PRICE = { "claude-sonnet-5-6": [...PRICES["claude-sonnet-5-6"].slice(0, 2), 0.2, PRICES["claude-sonnet-5-6"][3]], "claude-opus-5-6": PRICES["claude-opus-5-6"] };
 const OUT_DIR = path.join(ROOT, "api-test-results"), OUT = path.join(OUT_DIR, "results.json");
 
 const cfg = loadConfig(), key = cfg.anthropicApiKey;
@@ -50,7 +50,7 @@ catch (e) { console.log("Couldn't read the recorded turns from Foundry:", e.mess
 console.log(`${data.situations.length} situations, ${Object.keys(MODELS).length} models, ${RUNS} runs each; the system prompt is ${data.system.length} characters.`);
 
 /* 1. can this PC reach the API at all: one tiny call */
-try { const { seconds, json } = await call("claude-sonnet-5-5", null, "Reply with the single word: ok", 5); const c = cost("claude-sonnet-5-5", json.usage ?? {});
+try { const { seconds, json } = await call("claude-sonnet-5-6", null, "Reply with the single word: ok", 5); const c = cost("claude-sonnet-5-6", json.usage ?? {});
   out.check = { ok: true, seconds, answer: json.content?.map(x => x.text).join("") ?? "", usage: json.usage, dollars: c }; out.spent += c; save();
   console.log(`Reached the API in ${seconds.toFixed(1)} s (answer: "${out.check.answer.trim()}").`); }
 catch (e) { out.check = { ok: false, error: e.message }; save(); console.log("Couldn't reach the API:", e.message); process.exit(1); }
