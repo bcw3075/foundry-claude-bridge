@@ -216,6 +216,7 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
     next();
   });
   app.get("/stub/admin", (req, res) => res.json(stubAdmin));
+  app.post("/stub/backupmode", (req, res) => { stubAdmin.backupMode = req.query.mode || "ok"; res.json({ mode: stubAdmin.backupMode }); });
   app.get("/auth", (req, res) => { if (world.active) return res.redirect("/join"); if (!cookies(req).session) res.setHeader("Set-Cookie", "session=s" + Date.now() + "; Path=/"); res.send("<form method=post><input name=adminPassword></form>"); });
   /* like Foundry: adminUsername must be absent (its configured name is null), success rotates the session and redirects to /setup,
      a wrong password re-renders the page with 401 */
@@ -239,7 +240,9 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
       for (const b of body.backups ?? []) {
         const dir = backupsDir && path.join(backupsDir, `${b.type}s`, b.packageId);
         if (!dir || !WORLDS[b.packageId] || !/^world\.[a-z\d-_]+\.\d{4}-\d\d-\d\d\.\d+$/i.test(b.id)) continue;
+        if (stubAdmin.backupMode === "none") continue;
         fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, b.id + ".bak"), "zip");
+        if (stubAdmin.backupMode === "fail") { setTimeout(() => fs.rmSync(path.join(dir, b.id + ".bak"), { force: true }), 800); continue; }
         setTimeout(() => { fs.writeFileSync(path.join(dir, b.id + ".json"), JSON.stringify({ id: b.id, packageId: b.packageId, note: b.note, size: 3, createdAt: Date.now() })); stubAdmin.backups.push({ id: b.id, world: b.packageId, at: Date.now() }); }, 800);
       }
       return res.json({});

@@ -1,8 +1,9 @@
 /* The tools Claude gets. Each one runs a self-contained function inside the Foundry page.
    Reads are free; writes are the few the GM asked for; nothing here deletes documents. The admin tools (allowAdmin) replace module files and stop and start worlds; see src/admin.mjs. */
+import path from "node:path";
 import { z } from "zod";
 import * as ui from "./ui.mjs";
-import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping } from "./admin.mjs";
+import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping, folderBytes, freeMBAt } from "./admin.mjs";
 import { updateBridge, lastUpdate, isUpdating } from "./update.mjs";
 
 const json = v => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 1) }] });
@@ -353,13 +354,14 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
 
     tool("world_switch", {
       title: "Switch or relaunch the world",
-      description: "Return Foundry to its setup screen and launch a world (by id or title), then wait until the bridge has joined it again. With no world: lists the installed worlds and which one runs. The world already running: refused unless relaunch: true (a relaunch makes Foundry list modules swapped in since). Refused while anyone but the bridge and the owner's own test accounts is online, or while an Encounter Builder monster turn is busy, unless force: true; refused for a world made in an older Foundry (it would be migrated) unless migrate: true; then Foundry backs that world up first (its own Backups folder) and migrates it as it launches. Ends live test sessions first. Takes up to about three minutes.",
+      description: "Return Foundry to its setup screen and launch a world (by id or title), then wait until the bridge has joined it again. With no world: lists the installed worlds and which one runs. The world already running: refused unless relaunch: true (a relaunch makes Foundry list modules swapped in since). Refused while anyone but the bridge and the owner's own test accounts is online, or while an Encounter Builder monster turn is busy, unless force: true; refused for a world made in an older Foundry (it would be migrated) unless migrate: true; then Foundry backs that world up first (its own Backups folder) and migrates it as it launches. Ends live test sessions first. Takes up to about three minutes; a migration also waits for its backup (up to worldBackupS more), so follow it with world_switch and no world.",
       inputSchema: {
         world: z.string().min(1).max(120).optional(), relaunch: z.boolean().default(false),
         force: z.boolean().default(false).describe("Switch even with other people online or a monster turn busy: they are disconnected"),
-        migrate: z.boolean().default(false).describe("Allow launching a world made in an older Foundry, which migrates it; Foundry backs the world up first")
+        migrate: z.boolean().default(false).describe("Allow launching a world made in an older Foundry, which migrates it; Foundry backs the world up first"),
+        backup: z.boolean().default(true).describe("With migrate: have Foundry back the world up before migrating it (as its setup page does). false skips it: only when a backup was just made another way")
       }, annotations: ADMIN
-    }, async ({ world, relaunch, force, migrate }) => {
+    }, async ({ world, relaunch, force, migrate, backup }) => {
       const busy = switching && !switching.done;
       if (!world) {
         /* while the app restarts Foundry can't be reached: still answer, so a caller following lastSwitch sees it */
@@ -370,9 +372,9 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       if (!loopback(cfg.foundryUrl)) throw new Error(`foundryUrl (${cfg.foundryUrl}) isn't on this machine, so the admin password won't be sent to it.`);
       /* a client may cut a call at 60 s, so the switch runs on by itself and the call answers after worldSwitchAnswerS with what is done so far */
       const rec = switching = { to: world, started: new Date().toISOString(), steps: [], done: false };
-      const job = switchWorld({ world, relaunch, force, migrate, steps: rec.steps })
-        .then(r => { rec.result = r; audit({ tool: "world_switch (finished)", args: { world, relaunch, force, migrate }, ok: true, ms: Date.now() - Date.parse(rec.started) }); })
-        .catch(e => { rec.error = e.message; audit({ tool: "world_switch (finished)", args: { world, relaunch, force, migrate }, ok: false, error: e.message, ms: Date.now() - Date.parse(rec.started) }); })
+      const job = switchWorld({ world, relaunch, force, migrate, backup, steps: rec.steps })
+        .then(r => { rec.result = r; audit({ tool: "world_switch (finished)", args: { world, relaunch, force, migrate, backup }, ok: true, ms: Date.now() - Date.parse(rec.started) }); })
+        .catch(e => { rec.error = e.message; audit({ tool: "world_switch (finished)", args: { world, relaunch, force, migrate, backup }, ok: false, error: e.message, ms: Date.now() - Date.parse(rec.started) }); })
         .finally(() => { rec.done = true; rec.finished = new Date().toISOString(); });
       await within(job, cfg.worldSwitchAnswerS * 1000);
       if (rec.done) { if (rec.error) throw new Error(rec.error); return json(rec.result); }
@@ -380,7 +382,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     });
 
     /* every step takes its time from one budget (worldSwitchS), so the call answers before a client gives up on it */
-    const switchWorld = async ({ world, relaunch, force, migrate, steps = [] }) => {
+    const switchWorld = async ({ world, relaunch, force, migrate, backup = true, steps = [] }) => {
       let backupMs = 0;   /* time spent on a pre-migration backup is added to the budget */
       const admin = new FoundryAdmin(cfg), t0 = Date.now(), left = () => cfg.worldSwitchS * 1000 + backupMs - (Date.now() - t0);
       const st = await admin.status().catch(e => { throw new Error(`Foundry can't be reached at ${cfg.foundryUrl}: ${e.message}`); });
@@ -392,6 +394,16 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       const migrates = !!(w.coreVersion && st.version && newer(st.version, w.coreVersion));
       if (migrates && !migrate)
         throw new Error(`${w.title} was last saved by Foundry ${w.coreVersion} and this is ${st.version}: launching it would migrate it (one way). Call again with migrate: true to migrate it; Foundry backs the world up first.`);
+      /* the password file is read now so a migration that can't work is refused before anything is shut down */
+      const pw = readAdminPassword(cfg, { optional: true }), notes = [];
+      if (migrates && !pw) throw new Error(`${w.title} needs a migration, which Foundry only starts from its setup page, and there is no admin password file (${cfg.adminPasswordFile}) to sign in there. Nothing was changed.`);
+      let worldMB = null;
+      if (migrates && backup) {
+        /* Foundry's backup is a zip of the whole world folder: make sure the disk can hold it before anything is shut down */
+        worldMB = Math.round(folderBytes(path.join(cfg.foundryDataPath, "worlds", w.id)) / 1048576);
+        const freeMB = freeMBAt(cfg.foundryBackupsPath);
+        if (freeMB != null && freeMB < worldMB * 1.2 + 1024) throw new Error(`Not enough disk space for Foundry's backup of ${w.title} (${worldMB} MB) before its migration: ${freeMB} MB free where ${cfg.foundryBackupsPath} is. Nothing was changed.`);
+      }
       let online = null;
       if (st.active) {
         const own = new Set([cfg.foundryUser, ...Object.values(cfg.uiAccounts ?? {}), ...(cfg.ownAccounts ?? [])]);
@@ -403,12 +415,18 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
         } else if (!force) throw new Error(`The bridge isn't joined to ${st.world} (${foundry.state}), so it can't see who is online. force: true switches anyway.`);
       }
       /* the admin password is used when it works; without it the bridge closes the world as a GM and restarts the app on the new world */
-      const pw = readAdminPassword(cfg, { optional: true }), notes = [];
       const mark = what => steps.push({ step: what, s: Math.round((Date.now() - t0) / 100) / 10 });
       /* when a migrating launch can't go ahead after the old world was shut down, start the old world again rather than leave Foundry
          on its setup page; answers words for the error */
-      const putBack = async () => {
-        if (!st.active || st.world === w.id) return " Foundry is on its setup page.";
+      const putBack = async ({ signedIn = false, noKill = false } = {}) => {
+        const now = await admin.status(5000).catch(() => null);
+        if (now?.active) return ` ${now.world} is still running.`;
+        if (!st.active || st.world === w.id) return " Foundry is on its setup page with no world running.";
+        /* signed in: launch it over HTTP, which closes nothing (a backup Foundry may still be writing goes on) */
+        if (signedIn) {
+          try { await admin.launch(st.world, Math.max(30000, Math.min(90000, left() - 10000))); mark(`${st.world} launched again`); return ` ${st.world} was launched again.`; }
+          catch (e) { if (noKill) return ` Launching ${st.world} again failed too (${scrub(e.message, pw)}); Foundry is on its setup page.`; }
+        }
         try { const r = await restartApp(cfg, admin, st.world, Math.max(60000, left() - 10000), { log, mark }); return r.starting ? ` ${st.world} is starting again.` : ` ${st.world} was started again.`; }
         catch (e) { return ` Starting ${st.world} again failed too (${e.message}).`; }
       };
@@ -432,19 +450,22 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
           try { await admin.auth(pw); mark("signed in to setup"); }
           catch (e) { notes.push(`${scrub(e.message, pw)}${migrates ? "" : " So the app was restarted instead."}`); }
           if (steps.some(x => x.step === "signed in to setup")) {
-            if (migrates) {
+            if (migrates && backup) {
               /* Foundry migrates on launch and makes no backup itself; its setup page backs the world up first (box ticked by default) */
+              mark(`backing up ${w.id} (${worldMB} MB) with Foundry`);
               const b0 = Date.now(), bk = await admin.backup(w.id, cfg.worldBackupS * 1000).finally(() => { backupMs = Date.now() - b0; })
-                .catch(async e => { throw new Error(`${e.message}${await putBack()}`); });
+                .catch(async e => { throw new Error(`${e.message} ${w.title} was not launched or migrated.${await putBack({ signedIn: true, noKill: true })}`); });
               mark(`${w.id} backed up by Foundry (${bk.id}, ${bk.seconds} s)`);
-            }
-            if (left() < 30000) throw new Error("Out of time before the launch.");
-            await admin.launch(w.id, left() - 25000); mark(`${w.id} running${migrates ? ` (migrated from ${w.coreVersion})` : ""}`); launched = true;
+            } else if (migrates) mark(`no backup of ${w.id} (backup: false)`);
+            if (left() < 30000) throw new Error(`Out of time before the launch; ${w.title} was not launched.${await putBack({ signedIn: true })}`);
+            try { await admin.launch(w.id, left() - 25000); }
+            catch (e) { throw new Error(migrates ? `${e.message} Foundry may still be migrating it: check with world_switch and no world, or foundry_status, before trying again.` : e.message); }
+            mark(`${w.id} running${migrates ? ` (migrated from ${w.coreVersion})` : ""}`); launched = true;
           }
         } else if (!pw) notes.push("No admin password file, so the app was restarted.");
         /* Foundry won't launch a world that needs a migration from the command line (it stays on the setup page, seen 2026-12-21),
            so restarting the app can't do this one: stop with the reason instead */
-        if (!launched && migrates) throw new Error(`${w.title} needs a migration, which Foundry only starts from its setup page, and the bridge couldn't sign in there.${notes.length ? " " + notes.splice(0).join(" ") : ""}${await putBack()}`);
+        if (!launched && migrates) throw new Error(`${w.title} needs a migration, which Foundry only starts from its setup page, and the bridge ${steps.some(x => x.step === "signed in to setup") || notes.some(n => /^Foundry (refused|is refusing|didn't open|signs)|^This Foundry/.test(n)) ? "couldn't sign in there" : "couldn't get Foundry back to that page"}.${notes.length ? " " + notes.splice(0).join(" ") : ""}${await putBack()}`);
         if (!launched) {
           const r = await restartApp(cfg, admin, w.id, left() - 20000, { log, mark });
           if (r.starting) starting = true; else mark(`the app restarted on ${w.id}`);

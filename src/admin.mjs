@@ -232,6 +232,23 @@ export function readAdminPassword(cfg, { optional = false } = {}) {
   return text;
 }
 
+/** Bytes in a folder and everything under it (links not followed). */
+export function folderBytes(dir) {
+  let n = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) n += folderBytes(p); else if (e.isFile()) { try { n += fs.statSync(p).size; } catch { /* gone meanwhile */ } }
+  }
+  return n;
+}
+
+/** Free megabytes on the disk holding dir (or its nearest existing parent); null if unknown. */
+export function freeMBAt(dir) {
+  let d = path.resolve(dir);
+  while (!fs.existsSync(d)) { const up = path.dirname(d); if (up === d) return null; d = up; }
+  try { const s = fs.statfsSync(d); return Math.floor(Number(s.bavail) * Number(s.bsize) / 1048576); } catch { return null; }
+}
+
 /** Newer version test for dotted numbers ("14.371" > "13.351"). */
 export function newer(a, b) {
   const pa = String(a ?? "").split("."), pb = String(b ?? "").split(".");
@@ -303,7 +320,7 @@ export class FoundryAdmin {
        configured name, null here, so even an empty one fails). Success is a redirect to /setup; a wrong password re-renders with 401. */
     const p = await this.http("POST", "/auth", { form: { adminPassword: pw, action: "adminAuth" }, timeoutMs: 10000 });
     await p.arrayBuffer().catch(() => null);
-    const why = p.status === 401 ? "Foundry refused the admin password in the file (401)."
+    const why = p.status === 401 ? "Foundry refused the admin password in the file (401; check it for a stray space or quote)."
       : p.status === 429 ? `Foundry is refusing setup sign-ins for a while after too many failed ones (429${p.headers.get("retry-after") ? `, retry after ${p.headers.get("retry-after")} s` : ""}).`
       : p.status === 400 ? "Foundry refused the bridge's sign-in request before checking the password (400: its origin check)."
       : p.status === 405 ? "This Foundry signs administrators in from outside (externalAdminAuth), so the password file can't be used (405)."
@@ -326,8 +343,17 @@ export class FoundryAdmin {
     const r = await this.http("POST", "/setup", { json: { action: "createBackup", backups: [{ type: "world", packageId: worldId, note, id }] }, timeoutMs: 15000 });
     const t = await r.text().catch(() => ""); let j = null; try { j = JSON.parse(t); } catch { /* not JSON */ }
     if (r.status !== 200 || j?.error) throw new Error(`Foundry wouldn't back up ${worldId}: ${j?.error ?? `it answered ${r.status}`}.`);
-    const m = await this.until(async () => { try { return JSON.parse(fs.readFileSync(done, "utf8")); } catch { return null; } }, ms);
-    if (!m) throw new Error(`Foundry's backup of ${worldId} wasn't finished after ${Math.round(ms / 1000)} s (no ${done}), so the world wasn't launched.`);
+    /* the .bak appears at once and grows; it vanishing without a .json means Foundry's backup failed (it reports why only on its socket) */
+    const bak = path.join(dir, `${id}.bak`); let seen = false;
+    const m = await this.until(async () => {
+      try { return JSON.parse(fs.readFileSync(done, "utf8")); } catch { /* not finished */ }
+      if (fs.existsSync(bak)) { seen = true; return null; }
+      if (fs.existsSync(done)) return null;   /* the .json is being written */
+      if (seen) throw Object.assign(new Error(`Foundry's backup of ${worldId} failed (its file was removed unfinished).`), { foundry: true });
+      if (Date.now() - t0 > 30000) throw Object.assign(new Error(`Foundry's backup of ${worldId} never started: no ${bak} after 30 s (is foundryBackupsPath ${this.cfg.foundryBackupsPath} right?).`), { foundry: true });
+      return null;
+    }, ms);
+    if (!m) throw new Error(`Foundry's backup of ${worldId} wasn't finished after ${Math.round(ms / 1000)} s (no ${done}); it may still be writing.`);
     return { id, size: m.size ?? null, seconds: Math.round((Date.now() - t0) / 100) / 10 };
   }
 

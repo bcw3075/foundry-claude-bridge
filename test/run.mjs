@@ -1143,7 +1143,16 @@ try {
   check("world_switch with migrate and a refused password stops, says why, and starts the old world again", !r.ok && /needs a migration/.test(r.text) && /refused the admin password/.test(r.text) && /pf2-test (was|is) start/.test(r.text) && !r.text.includes("wrong password"), r.text.slice(0, 400));
   for (let i = 0; i < 60; i++) { await new Promise(z => setTimeout(z, 1000)); const al = await (await fetch("http://127.0.0.1:30999/stub/alive")).json(); const st = await call("foundry_status", {}); if (al.alive && al.online.some(n => n !== "Gamemaster") && st.ok && st.data?.connected && st.data?.worldId === "pf2-test") break; }
   check("the old world is back after the refused migration", (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).id === "pf2-test");
+  fs.rmSync(secretFile, { force: true });
+  r = await sw({ world: "old-world", migrate: true });
+  check("world_switch with migrate and no password file refuses before shutting anything down", !r.ok && /no admin password file/.test(r.text) && /Nothing was changed/.test(r.text) && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).active, r.text.slice(0, 300));
   put(secretFile, stub.adminPassword + "\n");
+  await fetch("http://127.0.0.1:30999/stub/backupmode?mode=fail", { method: "POST" });
+  { const t = Date.now(); r = await sw({ world: "old-world", migrate: true });
+    const a = await (await fetch("http://127.0.0.1:30999/stub/admin")).json();
+    check("a failed Foundry backup stops the migration within seconds and launches the old world again over HTTP (no app restart)", !r.ok && /backup of old-world failed/.test(r.text) && /not launched or migrated/.test(r.text) && /pf2-test was launched again/.test(r.text) && Date.now() - t < 40000 && !a.launches.some(l => l.world === "old-world") && !/app (closed|started)/.test(r.text), r.text.slice(0, 500)); }
+  for (let i = 0; i < 60; i++) { await new Promise(z => setTimeout(z, 1000)); const al = await (await fetch("http://127.0.0.1:30999/stub/alive")).json(); const st = await call("foundry_status", {}); if (al.alive && al.online.some(n => n !== "Gamemaster") && st.ok && st.data?.connected && st.data?.worldId === "pf2-test") break; }
+  await fetch("http://127.0.0.1:30999/stub/backupmode?mode=ok", { method: "POST" });
   r = await sw({ world: "old-world", migrate: true });
   { const a = await (await fetch("http://127.0.0.1:30999/stub/admin")).json(), b = a.backups.find(x => x.world === "old-world"), l = a.launches.find(x => x.world === "old-world");
     check("world_switch with migrate signs in, has Foundry back the world up, then launches it once the backup is complete", r.ok && r.data.to === "old-world" && r.data.bridge === "joined" && r.data.steps.some(x => /old-world backed up by Foundry \(world\.old-world\.\d{4}-\d\d-\d\d\.\d+/.test(x.step)) && r.data.steps.some(x => /running \(migrated from 13\.351\)/.test(x.step)) && b && l?.migrated && l.at >= b.at && fs.existsSync(path.join(fdata, "Backups", "worlds", "old-world", b.id + ".json")), r.text.slice(0, 500) + " " + JSON.stringify(a).slice(0, 300)); }
