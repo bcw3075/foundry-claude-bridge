@@ -1,0 +1,361 @@
+#!/usr/bin/env node
+/* The draft helper (bridge 0.16.0): runs on the owner's own PC, fetches draft paint jobs from the bridge's /draft door with signed requests
+   (the owner's choice, 2026-12-20: "My PC fetches the work"; the bridge never calls the PC), paints each with one fixed ComfyUI workflow on
+   127.0.0.1, and sends the picture back. Node 18+, built-ins only: this folder is copied to the PC alone, so nothing here imports from ../src.
+   The private key stays in keyFile on the PC: never printed, logged or sent. What the bridge sends is a photograph and a few short facts
+   (setting, walls, floor, stairs); the helper turns those into a caption from painter.json's tables, so the bridge can't put words of its own
+   in front of the model, choose a model, or name a file here.
+   Usage: node draft-helper.mjs [--config <file>] [--init | --once | --status | --selftest [--photo <file>]] */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const WIN = process.platform === "win32";
+const DEFAULTS = {
+  bridgeUrl: "", keyFile: "draft-helper-key.pem", root: ".", comfyUrl: "http://127.0.0.1:8188", comfyInput: "", comfyStart: [], comfyStartS: 90,
+  python: WIN ? "python" : "python3", resizeScript: path.join(HERE, "resize.py"), painterFile: "painter.json", workflowFile: "workflow-api.json",
+  nodes: { image: "4", size: ["5", "12", "13"], caption: "7", seed: "15", lora: "30", out: "19" },
+  pollS: 5, idleCloseS: 600, minFreeMB: 12000, jobS: 240, wantCardHoldS: 60, pauseFlag: "", trainingLock: "", wantCardFlag: "", logFile: path.join(HERE, "helper.log")
+};
+
+/* ---------- pure parts (exported for the tests) ---------- */
+
+/** The headers of a signed request: the same string the bridge's verifyDraft checks, `${METHOD}\n${path}\n${time}\n${nonce}\n${hash}`, where
+    path is the path only (never a query) and hash the sha256 hex of the body's bytes (of zero bytes when there is none), sent as x-draft-hash. */
+export function signDraft(key, method, urlPath, body, time = Date.now(), nonce = crypto.randomBytes(16).toString("hex")) {
+  const hash = crypto.createHash("sha256").update(body ?? Buffer.alloc(0)).digest("hex");
+  const sig = crypto.sign(null, Buffer.from(`${String(method).toUpperCase()}\n${urlPath}\n${time}\n${nonce}\n${hash}`), key).toString("base64");
+  return { "x-draft-time": String(time), "x-draft-nonce": nonce, "x-draft-hash": hash, "x-draft-sig": sig };
+}
+/** Whether a URL's host is this machine's loopback (127.0.0.1, localhost or ::1): ComfyUI is only ever reached there. */
+export function isLoopback(url) { try { const h = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase(); return h === "127.0.0.1" || h === "localhost" || h === "::1"; } catch { return false; } }
+/** A picture's pixel size from its PNG or JPEG header, or null. */
+export function imageSize(b) {
+  if (!Buffer.isBuffer(b)) return null;
+  if (b.length >= 24 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) && b.toString("latin1", 12, 16) === "IHDR") return { w: b.readUInt32BE(16), h: b.readUInt32BE(20), ext: "png" };
+  if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const m = b[i + 1];
+      if (m === 0xff) { i++; continue; }
+      if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+      const len = b.readUInt16BE(i + 2);
+      /* the frame headers (SOF0 to SOF15, not DHT C4, JPG C8 or DAC CC) hold the height, then the width */
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { w: b.readUInt16BE(i + 7), h: b.readUInt16BE(i + 5), ext: "jpg" };
+      if (len < 2) return null;
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+/** The working size: about `mp` megapixels keeping the photo's shape, each side rounded to `multiple`:
+    s = sqrt(mp * 1048576 / (w * h)), side = round(side * s / m) * m (never below m). */
+export function workingSize(w, h, mp = 1, multiple = 16) {
+  const m = Math.max(1, Math.round(+multiple || 16)), s = Math.sqrt((+mp || 1) * 1048576 / (w * h));
+  return [Math.max(m, Math.round(w * s / m) * m), Math.max(m, Math.round(h * s / m) * m)];
+}
+/** The caption from painter.json's `caption` and the job's facts: start + [setting, walls, floor, stairs when facts.stairs] joined with `join`
+    + end. Each phrase is looked up by the fact's key in its table; an unknown key adds nothing; an unknown or missing setting uses `indoor`. */
+export function buildCaption(c, facts = {}) {
+  if (!c || typeof c !== "object") throw new Error("painter.json has no caption table");
+  const f = facts && typeof facts === "object" ? facts : {}, own = (t, k) => t && typeof t === "object" && typeof k === "string" && Object.hasOwn(t, k) && typeof t[k] === "string" ? t[k] : "";
+  const phrases = [own(c.setting, f.setting) || own(c.setting, "indoor"), own(c.walls, f.walls), own(c.floor, f.floor), f.stairs === true && typeof c.stairs === "string" ? c.stairs : ""].filter(Boolean);
+  return `${c.start ?? ""}${phrases.join(typeof c.join === "string" ? c.join : ", ")}${c.end ?? ""}`;
+}
+/** The workflow (a fresh copy) with this job's picture name, size, caption, seed and LoRA set at the node ids from `nodes`. */
+export function patchWorkflow(wf, nodes, { image, w, h, caption, seed, lora }) {
+  const out = JSON.parse(JSON.stringify(wf)), node = id => { const n = out?.[String(id)]; if (!n || typeof n.inputs !== "object") throw new Error(`the workflow has no node ${id}`); return n.inputs; };
+  node(nodes.image).image = image;
+  for (const id of nodes.size) Object.assign(node(id), { width: w, height: h });
+  node(nodes.caption).text = caption;
+  node(nodes.seed).noise_seed = seed;
+  if (typeof lora === "string" && lora) node(nodes.lora).lora_name = lora;
+  node(nodes.out);
+  return out;
+}
+/** The process id in a training lock (JSON with `pid`, or text containing "pid" and a number), or null. */
+export function lockPid(text) {
+  if (typeof text !== "string") return null;
+  try { const j = JSON.parse(text.replace(/^\uFEFF/, "")); const p = Number(j?.pid); if (Number.isInteger(p) && p > 0) return p; } catch { /* text */ }
+  const m = /\bpid\b\D{0,12}(\d{1,10})/i.exec(text); return m ? Number(m[1]) : null;
+}
+/** Whether a process id is alive (EPERM: it is, but not ours to signal). */
+export function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+/** The helper's config: the file (CRLF and a byte-order mark are fine) over the defaults, relative paths taken from the file's folder. Throws
+    plain words when something is wrong. */
+export function loadConfig(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch { throw new Error(`The config file ${file} can't be read (copy draft-helper.example.json to draft-helper.json and fill it in).`); }
+  let j; try { j = JSON.parse(text.replace(/^\uFEFF/, "")); } catch (e) { throw new Error(`The config file ${file} isn't valid JSON (${e.message}).`); }
+  const cfg = { ...DEFAULTS, ...j, nodes: { ...DEFAULTS.nodes, ...(j.nodes ?? {}) } }, dir = path.dirname(path.resolve(file)), abs = p => path.resolve(dir, String(p));
+  for (const k of ["keyFile", "root", "painterFile", "workflowFile", "resizeScript", "logFile"]) cfg[k] = abs(cfg[k]);
+  cfg.comfyInput = cfg.comfyInput ? abs(cfg.comfyInput) : "";
+  cfg.pauseFlag = cfg.pauseFlag ? abs(cfg.pauseFlag) : path.join(cfg.root, "pause.flag");
+  cfg.trainingLock = cfg.trainingLock ? abs(cfg.trainingLock) : path.join(cfg.root, "training.lock");
+  cfg.wantCardFlag = cfg.wantCardFlag ? abs(cfg.wantCardFlag) : path.join(cfg.root, "want-card.flag");
+  if (!isLoopback(cfg.comfyUrl)) throw new Error(`comfyUrl must be on this PC (127.0.0.1, localhost or ::1), not ${String(cfg.comfyUrl).slice(0, 80)}.`);
+  cfg.comfyUrl = String(cfg.comfyUrl).replace(/\/+$/, "");
+  if (!Array.isArray(cfg.comfyStart) || !cfg.comfyStart.every(x => typeof x === "string")) throw new Error("comfyStart must be a list: the command, then its arguments.");
+  if (!Array.isArray(cfg.nodes.size)) throw new Error("nodes.size must be a list of node ids.");
+  return cfg;
+}
+/** The bridge's address as an origin (the signed path is the path the bridge sees, so the address may carry no path of its own); https, or
+    http only on this PC (the photograph travels in the clear otherwise). Throws plain words. */
+export function bridgeOrigin(url) {
+  let u; try { u = new URL(String(url)); } catch { throw new Error("bridgeUrl is missing or isn't an address (the bridge's public address, like https://bridge.example.net)."); }
+  if (u.pathname !== "/" || u.search || u.hash || u.username || u.password) throw new Error("bridgeUrl must be the bridge's address alone, with no path, query or name in it.");
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback(u.href))) throw new Error("bridgeUrl must start with https:// (plain http only for an address on this PC).");
+  return u.origin;
+}
+
+/* ---------- the running helper ---------- */
+class PauseError extends Error { constructor() { super("paused for the PC's owner"); } }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const two = n => String(n).padStart(2, "0");
+const stamp = (d = new Date()) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+const short = (e, n = 120) => String(e?.message ?? e).replace(/\s+/g, " ").trim().slice(0, n);
+
+export class Helper {
+  constructor(cfg, { quiet = false } = {}) {
+    this.cfg = cfg; this.quiet = quiet;
+    this.origin = bridgeOrigin(cfg.bridgeUrl);
+    this.child = null;            /* the ComfyUI this helper started: { proc, pid } */
+    this.madeWant = false; this.zeroSince = null; this.lastWork = Date.now(); this.netLogAt = 0; this.stopping = false;
+  }
+  log(line) {
+    const l = `${stamp()} ${line}`;
+    if (!this.quiet) console.log(l);
+    try { fs.appendFileSync(this.cfg.logFile, l + "\n"); } catch { /* the log can't be written: stdout still has it */ }
+  }
+  key() {
+    if (!this._key) {
+      let pem; try { pem = fs.readFileSync(this.cfg.keyFile, "utf8"); } catch { throw new Error(`No key in ${this.cfg.keyFile}: run this with --init first.`); }
+      try { this._key = crypto.createPrivateKey(pem); } catch { throw new Error(`The key file ${this.cfg.keyFile} doesn't hold a private key.`); }
+      if (this._key.asymmetricKeyType !== "ed25519") { this._key = null; throw new Error(`The key in ${this.cfg.keyFile} isn't an Ed25519 key.`); }
+    }
+    return this._key;
+  }
+  /* a signed POST to the bridge: { status, json } */
+  async bridge(urlPath, body, type = "application/json") {
+    const b = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+    let r;
+    try { r = await fetch(this.origin + urlPath, { method: "POST", headers: { "content-type": type, ...signDraft(this.key(), "POST", urlPath, b) }, body: b, signal: AbortSignal.timeout(urlPath === "/draft/next" ? 60000 : 30000) }); }
+    catch (e) { throw new Error(`couldn't reach the bridge at ${this.origin} (${e.cause?.code ?? e.cause?.errors?.[0]?.code ?? (e.name === "TimeoutError" ? "timed out" : "no answer")})`); }
+    const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ }
+    return { status: r.status, json };
+  }
+  async next(state, round, why, take) {
+    const r = await this.bridge("/draft/next", { state, round, ...(why ? { why } : {}), take });
+    if (r.status !== 200 || !r.json) throw new Error(r.status === 401 ? "the bridge refused the signature (is draftHelperKey the key --init printed? is this PC's clock right?)" : r.status === 404 ? "the bridge has no draft door (draftPainter is off in its config)" : `the bridge answered ${r.status}`);
+    return r.json;
+  }
+  /* ComfyUI, only on this PC */
+  async comfy(p, { method = "GET", json, timeout = 10000, raw = false } = {}) {
+    const r = await fetch(this.cfg.comfyUrl + p, { method, headers: json ? { "content-type": "application/json" } : {}, body: json ? JSON.stringify(json) : undefined, signal: AbortSignal.timeout(timeout) });
+    if (!r.ok) throw new Error(`ComfyUI answered ${r.status} to ${p.split("?")[0]}`);
+    return raw ? Buffer.from(await r.arrayBuffer()) : r.json();
+  }
+  async stats() { try { return await this.comfy("/system_stats", { timeout: 3000 }); } catch { return null; } }
+  ours() { const c = this.child; return !!c && c.proc.exitCode === null && c.proc.signalCode === null && alive(c.pid); }
+  paused() { return fs.existsSync(this.cfg.pauseFlag); }
+  /* the trainer's lock: a live process id in it means a round holds the card; a dead one is a stale lock, ignored; one with no id counts as held */
+  training() {
+    let text; try { text = fs.readFileSync(this.cfg.trainingLock, "utf8"); } catch { return false; }
+    const pid = lockPid(text); return pid == null ? true : alive(pid);
+  }
+  painter() { const j = JSON.parse(fs.readFileSync(this.cfg.painterFile, "utf8").replace(/^\uFEFF/, "")); if (!j?.caption) throw new Error("painter.json has no caption table"); return j; }
+  async startComfy() {
+    const [cmd, ...args] = this.cfg.comfyStart;
+    if (!cmd) throw new Error("comfyStart is empty in the config, so ComfyUI can't be started");
+    let fd = "ignore"; try { fd = fs.openSync(path.join(path.dirname(this.cfg.logFile), "comfyui.log"), "a"); } catch { /* no log */ }
+    /* an args list, never a shell string: paths with spaces stay whole and nothing in the config is read by a shell */
+    const proc = spawn(cmd, args, { cwd: fs.existsSync(this.cfg.root) ? this.cfg.root : undefined, stdio: ["ignore", fd, fd], windowsHide: true, detached: !WIN });
+    if (typeof fd === "number") fs.closeSync(fd);
+    proc.on("error", e => this.log(`ComfyUI couldn't be started: ${short(e)}`));
+    this.child = { proc, pid: proc.pid };
+    this.log(`started ComfyUI (process ${proc.pid})`);
+    const t0 = Date.now();
+    while (Date.now() - t0 < (+this.cfg.comfyStartS || 90) * 1000) {
+      if (!this.ours()) { this.child = null; throw new Error("ComfyUI stopped while starting (see comfyui.log)"); }
+      if (await this.stats()) return;
+      if (this.paused()) { this.stopComfy("paused while ComfyUI was starting"); throw new PauseError(); }
+      await sleep(1000);
+    }
+    this.stopComfy("it didn't answer in time");
+    throw new Error(`ComfyUI didn't answer within ${this.cfg.comfyStartS} s`);
+  }
+  /* stops only the ComfyUI this helper started, with everything it started */
+  stopComfy(why) {
+    const c = this.child; this.child = null;
+    if (!c || !alive(c.pid) || c.proc.exitCode !== null) return;
+    this.log(`stopping the ComfyUI it started (${why})`);
+    if (WIN) spawnSync("taskkill", ["/PID", String(c.pid), "/T", "/F"], { windowsHide: true, timeout: 20000 });
+    else {
+      try { process.kill(-c.pid, "SIGTERM"); } catch { try { c.proc.kill("SIGTERM"); } catch { /* gone */ } }
+      setTimeout(() => { try { process.kill(-c.pid, "SIGKILL"); } catch { /* gone */ } }, 3000).unref();
+    }
+  }
+  /** How the helper stands: { state, why, round, paused, training, comfy: "ours"|"foreign"|"down" }. */
+  async look() {
+    const paused = this.paused(), training = this.training(), up = !!(await this.stats()), comfy = this.ours() ? "ours" : up ? "foreign" : "down";
+    let round = null, painterWhy = "";
+    try { round = this.painter().round ?? null; } catch (e) { painterWhy = `painter.json can't be read (${short(e, 60)})`; }
+    const [state, why] = paused ? ["paused", "the PC's owner paused it"] : training ? ["busy", "training"] : comfy === "foreign" ? ["busy", "another ComfyUI is running"] : painterWhy ? ["busy", painterWhy] : ["ready", ""];
+    return { state, why, round: typeof round === "number" || typeof round === "string" ? round : null, paused, training, comfy };
+  }
+  /** One pass of the loop. */
+  async pass() {
+    const s = await this.look(), now = Date.now();
+    if (s.paused && this.ours()) this.stopComfy("paused");
+    else if (s.training && this.ours()) this.stopComfy("a training round holds the card");
+    const r = await this.next(s.state, s.round, s.why, false), waiting = +r.waiting || 0;
+    /* the card: ask the trainer to yield while jobs wait (its flag, made once); given back once nothing has waited for wantCardHoldS (60 s) */
+    if (waiting > 0) {
+      this.zeroSince = null;
+      if (s.training && !this.madeWant && !fs.existsSync(this.cfg.wantCardFlag)) { fs.writeFileSync(this.cfg.wantCardFlag, `draft helper, ${new Date().toISOString()}\n`); this.madeWant = true; this.log("asked the trainer for the card (want-card.flag)"); }
+    } else {
+      this.zeroSince ??= now;
+      if (this.madeWant && now - this.zeroSince >= (+this.cfg.wantCardHoldS >= 0 ? +this.cfg.wantCardHoldS : 60) * 1000) { try { fs.rmSync(this.cfg.wantCardFlag, { force: true }); } catch { /* next pass */ } this.madeWant = false; this.log("gave the card back (want-card.flag removed)"); }
+    }
+    if (waiting > 0 && s.state === "ready") {
+      if (!this.ours()) {
+        /* a start that failed is tried again after a minute, not every pass */
+        if (now - (this.startFailedAt ?? -Infinity) < 60e3) return { ...s, waiting, took: false };
+        try { await this.startComfy(); } catch (e) { if (!(e instanceof PauseError)) this.startFailedAt = Date.now(); throw e; }
+      }
+      const free = (await this.stats())?.devices?.[0]?.vram_free;
+      if (typeof free === "number" && free < (+this.cfg.minFreeMB || 0) * 1048576) {
+        await this.next("busy", s.round, "the graphics card is in use", false);
+        this.log(`a job waits but the graphics card has only ${Math.round(free / 1048576)} MB free (minFreeMB ${this.cfg.minFreeMB})`);
+        return { ...s, waiting, took: false };
+      }
+      const t = await this.next("ready", s.round, "", true);
+      if (t.job) { await this.paint(t.job); return { ...s, waiting, took: true }; }
+    }
+    if (this.ours() && Date.now() - this.lastWork > (+this.cfg.idleCloseS || 600) * 1000) this.stopComfy(`idle for ${this.cfg.idleCloseS} s`);
+    return { ...s, waiting, took: false };
+  }
+  /** Paints one job and sends it back, or gives it up in words. */
+  async paint(job) {
+    const cfg = this.cfg, t0 = Date.now(), id = typeof job?.id === "string" && /^[0-9a-f]{32}$/.test(job.id) ? job.id : null;
+    if (!id) { this.log("the bridge sent a job without a proper id: ignored"); return; }
+    this.log(`took job ${id.slice(0, 8)} (${job.name ?? "?"})`);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "draft-")); let input = null, promptId = null;
+    const check = () => { if (this.paused()) throw new PauseError(); };
+    try {
+      const p = this.painter(), photo = Buffer.from(String(job.photo?.data ?? ""), "base64"), dims = imageSize(photo);
+      if (!dims) throw new Error("the photograph isn't a PNG or JPEG this helper can read");
+      if (!cfg.comfyInput) throw new Error("comfyInput isn't set in the config");
+      const [w, h] = workingSize(dims.w, dims.h, p.size?.megapixels ?? 1, p.size?.multiple ?? 16);
+      const caption = buildCaption(p.caption, job.facts);
+      const name = `draft-${id}.${dims.ext}`; input = path.join(cfg.comfyInput, name);
+      fs.writeFileSync(input, photo);
+      const wf = patchWorkflow(JSON.parse(fs.readFileSync(cfg.workflowFile, "utf8").replace(/^\uFEFF/, "")), cfg.nodes, { image: name, w, h, caption, seed: crypto.randomInt(0, 2 ** 32), lora: p.lora });
+      check();
+      promptId = (await this.comfy("/prompt", { method: "POST", json: { prompt: wf, client_id: "draft-helper" }, timeout: 30000 }))?.prompt_id;
+      if (typeof promptId !== "string") throw new Error("ComfyUI took no prompt");
+      let img = null; const until = Date.now() + (+cfg.jobS || 240) * 1000;
+      while (!img) {
+        check();
+        if (Date.now() > until) throw new Error(`ComfyUI didn't finish in ${cfg.jobS} s`);
+        if (!this.ours() && !(await this.stats())) throw new Error("ComfyUI stopped during the painting");
+        const hist = (await this.comfy(`/history/${encodeURIComponent(promptId)}`, { timeout: 10000 }))?.[promptId];
+        if (hist?.status?.status_str === "error") throw new Error("ComfyUI reported an error in the workflow");
+        img = hist?.outputs?.[String(cfg.nodes.out)]?.images?.[0] ?? null;
+        if (!img) await sleep(1000);
+      }
+      check();
+      const raw = await this.comfy(`/view?${new URLSearchParams({ filename: String(img.filename ?? ""), subfolder: String(img.subfolder ?? ""), type: String(img.type ?? "output") })}`, { raw: true, timeout: 30000 });
+      const rawFile = path.join(tmp, "painted.png"), outFile = path.join(tmp, "out.png"); fs.writeFileSync(rawFile, raw);
+      const rz = spawnSync(cfg.python, [cfg.resizeScript, input, rawFile, outFile], { windowsHide: true, timeout: 60000, encoding: "utf8" });
+      if (rz.status !== 0 || !fs.existsSync(outFile)) throw new Error(`resizing failed (${short(rz.error ?? rz.stderr ?? `exit ${rz.status}`, 80)})`);
+      check();
+      const sent = await this.bridge(`/draft/answer/${id}`, fs.readFileSync(outFile), "image/png");
+      this.log(sent.status === 200 && sent.json?.ok ? `job ${id.slice(0, 8)} painted and sent in ${((Date.now() - t0) / 1000).toFixed(1)} s` : `job ${id.slice(0, 8)}: the bridge answered ${sent.status} to the painting`);
+    } catch (e) {
+      if (e instanceof PauseError) {
+        this.log(`paused during job ${id.slice(0, 8)}: interrupting ComfyUI and giving the job up`);
+        for (const [p, json] of [["/interrupt", {}], ["/free", { unload_models: true, free_memory: true }]]) { try { await this.comfy(p, { method: "POST", json, timeout: 5000, raw: true }); } catch { /* ComfyUI is going anyway */ } }
+        await this.fail(id, "paused for the PC's owner", "paused");
+        this.stopComfy("paused");
+      } else {
+        this.log(`job ${id.slice(0, 8)} failed: ${short(e)}`);
+        if (promptId) { try { await this.comfy("/interrupt", { method: "POST", json: {}, timeout: 5000, raw: true }); } catch { /* nothing to stop */ } }
+        await this.fail(id, short(e));
+      }
+    } finally {
+      if (input) fs.rmSync(input, { force: true });
+      fs.rmSync(tmp, { recursive: true, force: true });
+      this.lastWork = Date.now();
+    }
+  }
+  async fail(id, why, state) { try { await this.bridge("/draft/fail", { job: id, why, ...(state ? { state } : {}) }); } catch (e) { this.log(`couldn't tell the bridge the job failed: ${short(e)}`); } }
+  /** The loop, every pollS, until stopped. Network trouble is logged at most once a minute and the loop goes on. */
+  async run() {
+    this.log(`draft helper started: bridge ${this.origin}, ComfyUI ${this.cfg.comfyUrl}`);
+    while (!this.stopping) {
+      try { await this.pass(); }
+      catch (e) {
+        if (Date.now() - this.netLogAt >= 60e3) { this.netLogAt = Date.now(); this.log(`trouble: ${short(e)} (trying again every ${this.cfg.pollS} s; said at most once a minute)`); }
+      }
+      await sleep((+this.cfg.pollS || 5) * 1000);
+    }
+  }
+}
+
+/** --init: makes the key pair once (never overwrites), locks the file to this user, prints only the public half. */
+export function init(cfg) {
+  const file = cfg.keyFile;
+  if (!fs.existsSync(file)) {
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, privateKey.export({ format: "pem", type: "pkcs8" }), { flag: "wx", mode: 0o600 });
+    if (WIN) {
+      const r = spawnSync("icacls", [file, "/inheritance:r", "/grant:r", `${process.env.USERNAME}:F`], { windowsHide: true, encoding: "utf8" });
+      if (r.status !== 0) console.error(`Couldn't limit the key file to your account (icacls exit ${r.status}); do it by hand.`);
+    }
+    console.error(`Made a new key in ${file} (keep it on this PC; never share it).`);
+  } else console.error(`A key already exists in ${file}; it is kept.`);
+  const pub = crypto.createPublicKey(crypto.createPrivateKey(fs.readFileSync(file, "utf8"))).export({ format: "der", type: "spki" }).subarray(12).toString("base64");
+  console.error("Put this line's key in the bridge's config.json as draftHelperKey:");
+  console.log(pub);
+}
+/** --selftest: no network; the caption and size a made-up job would get, from the painter file and the workflow. */
+export function selftest(cfg, photoFile) {
+  const p = JSON.parse(fs.readFileSync(cfg.painterFile, "utf8").replace(/^\uFEFF/, "")), first = t => t && typeof t === "object" ? Object.keys(t)[0] : undefined;
+  const dims = photoFile ? imageSize(fs.readFileSync(photoFile)) : { w: 1600, h: 1200 };
+  if (!dims) throw new Error(`${photoFile} isn't a PNG or JPEG this helper can read`);
+  const facts = { setting: first(p.caption?.setting), walls: first(p.caption?.walls), floor: first(p.caption?.floor), stairs: true };
+  const size = workingSize(dims.w, dims.h, p.size?.megapixels ?? 1, p.size?.multiple ?? 16);
+  const caption = buildCaption(p.caption, facts);
+  patchWorkflow(JSON.parse(fs.readFileSync(cfg.workflowFile, "utf8").replace(/^\uFEFF/, "")), cfg.nodes, { image: "x.png", w: size[0], h: size[1], caption, seed: 1, lora: p.lora });
+  return { round: p.round ?? null, lora: p.lora ?? null, photo: [dims.w, dims.h], size, facts, caption, workflow: "every node in `nodes` is there" };
+}
+
+async function main(argv) {
+  const arg = n => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
+  const cfg = loadConfig(arg("--config") ?? path.join(HERE, "draft-helper.json"));
+  if (argv.includes("--init")) return init(cfg);
+  if (argv.includes("--selftest")) { console.log(JSON.stringify(selftest(cfg, arg("--photo")), null, 2)); return; }
+  const h = new Helper(cfg, { quiet: argv.includes("--status") });
+  if (argv.includes("--status")) {
+    const s = await h.look(), r = await h.next(s.state, s.round, s.why, false);
+    console.log(JSON.stringify({ bridge: { waiting: r.waiting }, helper: s }, null, 2)); return;
+  }
+  if (argv.includes("--once")) { const r = await h.pass(); h.log(`one pass: ${r.state}${r.why ? ` (${r.why})` : ""}, ${r.waiting} waiting${r.took ? ", took one" : ""}`); h.stopComfy("--once is done"); return; }
+  /* stopped by Ctrl+C, the window closing or the system: the ComfyUI it started goes too */
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) process.on(sig, () => { h.stopping = true; h.stopComfy("the helper is stopping"); h.log("draft helper stopped"); process.exit(0); });
+  await h.run();
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main(process.argv.slice(2)).catch(e => { console.error(short(e, 400)); process.exit(1); });
+}

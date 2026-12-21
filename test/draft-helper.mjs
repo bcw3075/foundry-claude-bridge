@@ -1,0 +1,159 @@
+/* The draft helper's tests (0.16.0), run by test/run.mjs against its bridge (draftPainter on, the test key) once the door's own checks are
+   done: the helper (helper/draft-helper.mjs) as a child process, a stand-in ComfyUI (test/stub-comfy.mjs, started by the helper the way it
+   starts the real one) and a stand-in for resize.py (test/stub-resize.mjs; the real one runs once when Pillow is there). The painter file and
+   workflow are made up here. */
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { signDraft, imageSize, workingSize, buildCaption, patchWorkflow, lockPid, alive, isLoopback, bridgeOrigin } from "../helper/draft-helper.mjs";
+import { verifyDraft } from "../src/draft.mjs";
+import { png } from "./stub-comfy.mjs";
+
+export async function helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir }) {
+  const DIR = "worlds/pf2-test/angel-map-generator", DM = "local-klein", W = path.join(dataDir, "helper");
+  fs.rmSync(W, { recursive: true, force: true }); fs.mkdirSync(path.join(W, "input"), { recursive: true });
+  const HELPER = path.join(ROOT, "helper", "draft-helper.mjs"), COMFY = path.join(ROOT, "test", "stub-comfy.mjs");
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const waitFor = async (f, ms = 10000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await sleep(200); } return false; };
+  const dask = (seq, extra = "") => call("run_script", { code: `window.__stubPaint.asks.push({ kind: 'paint', sceneId: 'sDraft', seq: ${seq}, floor: 'ground', src: '${DIR}/sDraft-ground-sized-x.jpg', prompt: 'Repaint this.', aspect: '3:2', size: '1K', world: 'pf2-test', dir: '${DIR}', model: '${DM}' ${extra} }); return 1` });
+  const bySeq = async s => (await call("run_script", { code: `return JSON.parse(JSON.stringify(window.__stubPaint.answers.find(x => x.seq === ${s}) ?? null))` })).data?.res ?? null;
+  const pstat = async () => (await call("foundry_status", {})).data?.paint?.draft;
+  const up = async port => { try { return (await fetch(`http://127.0.0.1:${port}/system_stats`, { signal: AbortSignal.timeout(1000) })).ok; } catch { return false; } };
+  const calls = rec => { try { return fs.readFileSync(rec, "utf8").trim().split("\n").map(l => JSON.parse(l)); } catch { return []; } };
+  const stubPids = [];
+
+  /* a made-up painter file and workflow (the real ones stay on the PC) */
+  const painter = { round: "t3", lora: "test-lora-t3.safetensors", size: { megapixels: 1, multiple: 16 },
+    caption: { start: "paint this plan as a test picture, ", setting: { indoor: "inside a test hall", cave: "under a test hill" }, walls: { brick: "red brick walls", glass: "glass walls" }, floor: { tile: "tiled floor" }, stairs: "a test staircase", join: "; ", end: ". keep all lines." } };
+  const workflow = { 4: { class_type: "Load", inputs: { image: "x.png" } }, 5: { class_type: "Scale", inputs: { width: 1, height: 1 } }, 7: { class_type: "Text", inputs: { text: "" } }, 12: { class_type: "Latent", inputs: { width: 1, height: 1 } },
+    13: { class_type: "Steps", inputs: { width: 1, height: 1 } }, 15: { class_type: "Noise", inputs: { noise_seed: 0 } }, 19: { class_type: "Save", inputs: { images: ["18", 0] } }, 30: { class_type: "Lora", inputs: { lora_name: "old.safetensors" } } };
+  fs.writeFileSync(path.join(W, "painter.json"), JSON.stringify(painter)); fs.writeFileSync(path.join(W, "workflow.json"), JSON.stringify(workflow));
+  const keyFile = path.join(W, "key.pem"); fs.writeFileSync(keyFile, DPRIV.export({ format: "pem", type: "pkcs8" }));
+  /* each config is written with a byte-order mark and CRLF line ends, as Notepad would */
+  const conf = (name, port, over = {}, comfy = []) => {
+    const rec = path.join(W, `${name}.calls`), file = path.join(W, `${name}.json`);
+    const c = { bridgeUrl: PUB, keyFile, root: W, comfyUrl: `http://127.0.0.1:${port}`, comfyInput: path.join(W, "input"), comfyStart: [process.execPath, COMFY, "--port", String(port), "--record", rec, ...comfy], comfyStartS: 15,
+      python: process.execPath, resizeScript: path.join(ROOT, "test", "stub-resize.mjs"), painterFile: path.join(W, "painter.json"), workflowFile: path.join(W, "workflow.json"), pollS: 1, logFile: path.join(W, "helper.log"), ...over };
+    fs.writeFileSync(file, "\uFEFF" + JSON.stringify(c, null, 2).replace(/\n/g, "\r\n")); return { file, rec };
+  };
+  const run = (file, args = ["--once"]) => {
+    const p = spawn(process.execPath, [HELPER, "--config", file, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = ""; p.stdout.on("data", d => { out += d; }); p.stderr.on("data", d => { err += d; });
+    const done = new Promise(r => { const t = setTimeout(() => p.kill("SIGKILL"), 40000); p.on("exit", code => { clearTimeout(t); r({ code, out, err }); }); });
+    return { p, done };
+  };
+  const flag = n => path.join(W, n);
+
+  try {
+    /* end to end: a stale training lock (a dead process id) is ignored, the helper starts its ComfyUI, takes the job and sends the painting */
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    fs.writeFileSync(flag("training.lock"), JSON.stringify({ round: "t9", pid: dead }));
+    await dask(800, ", draftWaitS: 60, draft: { setting: 'cave', walls: 'brick', floor: 'marble', stairs: true }");
+    await waitFor(async () => (await pstat())?.waiting === 1);
+    const e2e = conf("e2e", 30871), r1 = await run(e2e.file).done;
+    await waitFor(async () => !!(await bySeq(800)));
+    const a800 = await bySeq(800), c1 = calls(e2e.rec), pr = c1.find(x => x.path === "/prompt")?.body?.prompt, saved = path.join(ROOT, "test", ".foundry", "Data", ...`${DIR}/sDraft-ground-paint-800.png`.split("/"));
+    const want = "paint this plan as a test picture, under a test hill; red brick walls; a test staircase. keep all lines.";
+    check("helper: end to end, one draft ask painted through the helper (path, the painter file's round, cost 0), a stale training lock ignored",
+      r1.code === 0 && a800?.path === `${DIR}/sDraft-ground-paint-800.png` && a800.draft?.round === "t3" && a800.cost === 0 && a800.model === DM && fs.existsSync(saved) && imageSize(fs.readFileSync(saved))?.w === 64,
+      JSON.stringify({ code: r1.code, a800, err: r1.err.slice(-300), out: r1.out.slice(-400) }));
+    check("helper: the stand-in ComfyUI got the caption built from the facts (an unknown floor adds nothing), the size rounded to 16 in all three nodes, the round's LoRA, a 32-bit seed and the photo's copy",
+      pr?.["7"]?.inputs?.text === want && ["5", "12", "13"].every(n => pr[n].inputs.width === 1248 && pr[n].inputs.height === 832) && pr["30"].inputs.lora_name === "test-lora-t3.safetensors"
+      && Number.isInteger(pr["15"].inputs.noise_seed) && pr["15"].inputs.noise_seed >= 0 && pr["15"].inputs.noise_seed < 2 ** 32 && /^draft-[0-9a-f]{32}\.jpg$/.test(pr["4"].inputs.image) && c1.some(x => x.path === "/view"),
+      JSON.stringify(pr && { text: pr["7"].inputs.text, size: [pr["5"].inputs.width, pr["5"].inputs.height], image: pr["4"].inputs.image }));
+    check("helper: afterwards the photo's copy is gone from ComfyUI's input, --once stopped the ComfyUI it started, and the log holds no key",
+      fs.readdirSync(path.join(W, "input")).length === 0 && await waitFor(async () => !(await up(30871)), 5000) && !/PRIVATE|BEGIN/.test(fs.readFileSync(path.join(W, "helper.log"), "utf8") + r1.out + r1.err), fs.readdirSync(path.join(W, "input")).join(","));
+    fs.rmSync(flag("training.lock"), { force: true });
+
+    /* pause.flag present: paused, nothing taken, ComfyUI never started */
+    fs.writeFileSync(flag("pause.flag"), "");
+    await dask(801, ", draftWaitS: 60"); await waitFor(async () => (await pstat())?.waiting === 1);
+    const pz = conf("paused", 30872), r2 = await run(pz.file).done, st2 = await pstat();
+    check("helper: with pause.flag there it reports paused and takes nothing (ComfyUI not started)", r2.code === 0 && st2.helper.state === "paused" && st2.waiting === 1 && st2.taken === 0 && calls(pz.rec).length === 0, JSON.stringify({ st2, out: r2.out.slice(-200) }));
+    fs.rmSync(flag("pause.flag"), { force: true });
+
+    /* pause.flag appearing mid-job (the stand-in never finishes): /interrupt and /free, the ask answered failed with paused words within 5 s */
+    const mid = conf("midjob", 30873, {}, ["--delay", "-1"]), h3 = run(mid.file);
+    const prompted = await waitFor(async () => calls(mid.rec).some(x => x.path === "/prompt"), 20000);
+    fs.writeFileSync(flag("pause.flag"), ""); const tp = Date.now();
+    const answered = await waitFor(async () => !!(await bySeq(801)), 5000), took = Date.now() - tp, a801 = await bySeq(801), r3 = await h3.done, c3 = calls(mid.rec);
+    check("helper: pause.flag appearing mid-job interrupts and frees ComfyUI and answers the ask failed with paused words within 5 s, then stops its ComfyUI",
+      prompted && answered && took < 5000 && a801?.failed === "The draft painter on the PC stopped: paused for the PC's owner" && a801.draft?.state === "paused" && c3.some(x => x.path === "/interrupt")
+      && c3.some(x => x.path === "/free" && x.body?.unload_models === true && x.body?.free_memory === true) && r3.code === 0 && await waitFor(async () => !(await up(30873)), 5000),
+      JSON.stringify({ prompted, answered, took, a801, paths: c3.map(x => x.path).filter(p => p !== "/system_stats"), out: r3.out.slice(-300) }));
+    fs.rmSync(flag("pause.flag"), { force: true });
+
+    /* a live training lock: busy ("training"), want-card.flag made while a job waits and removed once nothing waits (wantCardHoldS 1 here) */
+    fs.writeFileSync(flag("training.lock"), `round t9\r\npid ${process.pid}\r\n`);
+    await dask(802, ", draftWaitS: 3");
+    const tr = conf("training", 30874, { wantCardHoldS: 1 }), h4 = run(tr.file, []);
+    const made = await waitFor(() => fs.existsSync(flag("want-card.flag")), 8000), st4 = await pstat();
+    await waitFor(async () => !!(await bySeq(802)), 10000); const a802 = await bySeq(802);
+    const removed = await waitFor(() => !fs.existsSync(flag("want-card.flag")), 8000);
+    h4.p.kill("SIGTERM"); const r4 = await h4.done;
+    check("helper: a live training lock means busy (training); want-card.flag is made while a job waits and removed after; ComfyUI isn't started",
+      made && st4.helper.state === "busy" && /^The draft painter on the PC is busy \(training\)/.test(a802?.failed ?? "") && removed && calls(tr.rec).length === 0, JSON.stringify({ made, st4: st4?.helper, a802: a802?.failed, removed, out: r4.out.slice(-300) }));
+    fs.rmSync(flag("training.lock"), { force: true });
+
+    /* too little free memory on the card: busy, nothing taken */
+    await dask(803, ", draftWaitS: 4"); await waitFor(async () => (await pstat())?.waiting === 1);
+    const lv = conf("lowvram", 30875, {}, ["--vram", "4000"]), r5 = await run(lv.file).done, st5 = await pstat(), c5 = calls(lv.rec);
+    await waitFor(async () => !!(await bySeq(803)), 10000); const a803 = await bySeq(803);
+    check("helper: with too little free graphics memory it reports busy and takes nothing", r5.code === 0 && st5.helper.state === "busy" && st5.taken === 0 && c5.some(x => x.path === "/system_stats") && !c5.some(x => x.path === "/prompt")
+      && /is busy \(the graphics card is in use\)/.test(a803?.failed ?? ""), JSON.stringify({ st5: st5?.helper, a803: a803?.failed, out: r5.out.slice(-300) }));
+
+    /* a ComfyUI this helper didn't start: busy, never a workflow, an interrupt or a stop */
+    const frec = path.join(W, "foreign.calls"), fc = spawn(process.execPath, [COMFY, "--port", "30876", "--record", frec], { stdio: "ignore" }); stubPids.push(fc.pid);
+    await waitFor(() => up(30876), 5000);
+    await dask(804, ", draftWaitS: 3"); await waitFor(async () => (await pstat())?.waiting === 1);
+    const fg = conf("foreign", 30876), r6 = await run(fg.file).done, st6 = await pstat();
+    await waitFor(async () => !!(await bySeq(804)), 10000); const a804 = await bySeq(804), c6 = calls(frec);
+    check("helper: another ComfyUI on the port means busy; the helper never posts to it, interrupts it or stops it", r6.code === 0 && st6.helper.state === "busy" && /is busy \(another ComfyUI is running\)/.test(a804?.failed ?? "")
+      && c6.filter(x => x.method).every(x => x.path === "/system_stats") && await up(30876), JSON.stringify({ st6: st6?.helper, a804: a804?.failed, paths: c6.map(x => x.path) }));
+    fc.kill("SIGTERM");
+
+    /* --status: one signed poll, the bridge's count and the helper's own state */
+    const sc = conf("status", 30877), r7 = await run(sc.file, ["--status"]).done; let s7 = null; try { s7 = JSON.parse(r7.out); } catch { /* shown below */ }
+    check("helper: --status prints the bridge's waiting count and the helper's state", r7.code === 0 && s7?.bridge?.waiting === 0 && s7.helper?.state === "ready" && s7.helper.comfy === "down" && s7.helper.round === "t3", JSON.stringify(s7) ?? r7.out.slice(0, 300) + r7.err.slice(0, 200));
+    /* --selftest: no network */
+    const r8 = await run(sc.file, ["--selftest"]).done; let s8 = null; try { s8 = JSON.parse(r8.out); } catch { /* shown below */ }
+    check("helper: --selftest builds a caption and a size from the painter file without the network", r8.code === 0 && JSON.stringify(s8?.size) === "[1184,880]" && s8.caption === "paint this plan as a test picture, inside a test hall; red brick walls; tiled floor; a test staircase. keep all lines." && s8.round === "t3",
+      s8 ? JSON.stringify({ size: s8.size, caption: s8.caption }) : r8.out.slice(0, 400) + r8.err.slice(0, 200));
+    /* refused at start: a comfyUrl not on this PC, a bridgeUrl with a path or plain http elsewhere */
+    const bad1 = conf("badcomfy", 30878, { comfyUrl: "http://192.0.2.7:8188" }), r9 = await run(bad1.file, ["--selftest"]).done;
+    const bad2 = conf("badbridge", 30878, { bridgeUrl: "http://192.0.2.7/bridge" }), r10 = await run(bad2.file, ["--status"]).done;
+    check("helper: a comfyUrl on another host is refused at start (and a bridgeUrl with a path)", r9.code === 1 && /comfyUrl must be on this PC/.test(r9.err) && r10.code === 1 && /bridgeUrl must be/.test(r10.err), r9.err.slice(0, 200) + " | " + r10.err.slice(0, 200));
+    /* --init: makes a key once, never overwrites it, prints only the public half */
+    const ik = path.join(W, "init", "my key.pem"), ic = conf("init", 30879, { keyFile: ik });
+    const i1 = await run(ic.file, ["--init"]).done, pem1 = fs.existsSync(ik) ? fs.readFileSync(ik, "utf8") : "", i2 = await run(ic.file, ["--init"]).done, pem2 = fs.existsSync(ik) ? fs.readFileSync(ik, "utf8") : "";
+    const pub = pem1 ? crypto.createPublicKey(crypto.createPrivateKey(pem1)).export({ format: "der", type: "spki" }).subarray(12).toString("base64") : null;
+    check("helper: --init makes a key in a path with a space, never overwrites it, and prints only the public half", i1.code === 0 && i2.code === 0 && /PRIVATE KEY/.test(pem1) && pem1 === pem2 && i1.out.trim() === pub && i2.out.trim() === pub
+      && !/PRIVATE|BEGIN/.test(i1.out + i1.err + i2.out + i2.err) && /already exists/.test(i2.err) && (process.platform === "win32" || (fs.statSync(ik).mode & 0o077) === 0), JSON.stringify({ o1: i1.out, o2: i2.out, e2: i2.err.slice(0, 120) }));
+    /* the real resize.py, when Pillow is there */
+    const py = spawnSync("python3", ["-c", "import PIL"], { encoding: "utf8" });
+    if (py.status === 0) {
+      fs.writeFileSync(path.join(W, "photo.png"), png(300, 200)); fs.writeFileSync(path.join(W, "painted.png"), png(64, 48, [10, 200, 30]));
+      const rz = spawnSync("python3", [path.join(ROOT, "helper", "resize.py"), path.join(W, "photo.png"), path.join(W, "painted.png"), path.join(W, "resized.png")], { encoding: "utf8" });
+      const sz = fs.existsSync(path.join(W, "resized.png")) ? imageSize(fs.readFileSync(path.join(W, "resized.png"))) : null;
+      check("helper: resize.py (Pillow) writes the painting at the photo's exact size", rz.status === 0 && sz?.w === 300 && sz.h === 200, rz.stderr.slice(0, 200) + JSON.stringify(sz));
+    } else console.log("(skipped: the real resize.py, Pillow isn't installed)");
+    /* the pure parts */
+    const now = Date.now(), body = Buffer.from('{"state":"ready"}'), hd = signDraft(DPRIV, "POST", "/draft/next", body, now);
+    let missing = false; try { patchWorkflow(workflow, { image: "4", size: ["5"], caption: "7", seed: "15", lora: "99", out: "19" }, { image: "a", w: 1, h: 1, caption: "", seed: 1, lora: "x" }); } catch (e) { missing = /no node 99/.test(e.message); }
+    let badOrigin = 0; for (const u of ["https://h.example/x", "http://h.example", "https://u:p@h.example", "nope"]) { try { bridgeOrigin(u); } catch { badOrigin++; } }
+    check("helper: signDraft verifies with the bridge's verifyDraft; imageSize, workingSize, buildCaption, patchWorkflow, lockPid, alive, isLoopback, bridgeOrigin",
+      verifyDraft({ draftHelperKey: DKEY }, { method: "POST", baseUrl: "/draft", path: "/next", headers: hd }, new Map(), now) === null && hd["x-draft-hash"] === crypto.createHash("sha256").update(body).digest("hex")
+      && /signature/.test(verifyDraft({ draftHelperKey: DKEY }, { method: "POST", baseUrl: "/draft", path: "/fail", headers: hd }, new Map(), now))
+      && JSON.stringify(workingSize(1600, 1200)) === "[1184,880]" && JSON.stringify(imageSize(png(5, 7))) === '{"w":5,"h":7,"ext":"png"}' && imageSize(Buffer.from("GIF89a")) === null
+      && buildCaption(painter.caption, { setting: "nowhere", walls: "toString", stairs: "yes" }) === "paint this plan as a test picture, inside a test hall. keep all lines." && buildCaption(painter.caption, null).includes("inside a test hall")
+      && missing && lockPid('{"round":"t1","pid":4242}') === 4242 && lockPid("round t1\r\npid 99\r\n") === 99 && lockPid("nothing") === null && alive(process.pid) && !alive(dead) && !alive(0)
+      && isLoopback("http://127.0.0.1:8188") && isLoopback("http://localhost:8188") && isLoopback("http://[::1]:8188") && !isLoopback("http://127.0.0.1.example:8188") && !isLoopback("http://10.0.0.2:8188")
+      && badOrigin === 4 && bridgeOrigin("https://h.example/") === "https://h.example" && bridgeOrigin("http://127.0.0.1:8790") === "http://127.0.0.1:8790");
+  } finally {
+    /* nothing the tests started is left running */
+    for (const f of fs.existsSync(W) ? fs.readdirSync(W).filter(f => f.endsWith(".calls")) : []) { const pid = calls(path.join(W, f))[0]?.pid; if (pid) stubPids.push(pid); }
+    for (const pid of stubPids) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+    await call("run_script", { code: "window.__stubPaint.asks = []; return 1" });
+  }
+}

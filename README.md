@@ -67,6 +67,8 @@ None of them is ever logged, audited or shown by a tool.
 
 The draft painter (0.16.0, free) is apart from these: with `draftPainter: true` and `draftHelperKey` (the public key the helper on your PC prints; not a secret) in `config.json`, the map generator's draft asks (`draftModel`, "local-klein") wait for the helper on your PC, which fetches them from `/draft` on the bridge's public address with signed requests. Off by default, and then those addresses don't exist. `draftWaitS`, `draftJobS`, `draftSeenS` and `draftMaxMB` tune it (docs/DEVELOPING.md, "The draft painter").
 
+The helper for your PC is the `helper/` folder: copy it to the PC and follow [helper/README.md](helper/README.md) (Node only, no npm install).
+
 ## Testing without Foundry
 
 `npm test` runs the bridge against a stub Foundry and checks the OAuth handshake and every tool. It needs Playwright's Chromium (`npx playwright install chromium`). It uses its own config file (`test/.config.json`), so it never touches yours, but run it in a separate clone rather than your install folder anyway: it starts a second bridge on port 8790.

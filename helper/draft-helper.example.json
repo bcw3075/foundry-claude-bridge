@@ -1,0 +1,16 @@
+{
+  "bridgeUrl": "https://bridge.example.net",
+  "keyFile": "D:\\Draft Helper\\draft-helper-key.pem",
+  "root": "D:\\Draft Helper",
+  "comfyUrl": "http://127.0.0.1:8188",
+  "comfyInput": "D:\\Draft Helper\\ComfyUI\\input",
+  "comfyStart": ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "D:\\Draft Helper\\start-comfyui.ps1"],
+  "comfyStartS": 90,
+  "python": "D:\\Draft Helper\\ComfyUI\\venv\\Scripts\\python.exe",
+  "painterFile": "D:\\Draft Helper\\painter.json",
+  "workflowFile": "D:\\Draft Helper\\workflow-api.json",
+  "nodes": { "image": "4", "size": ["5", "12", "13"], "caption": "7", "seed": "15", "lora": "30", "out": "19" },
+  "pollS": 5,
+  "idleCloseS": 600,
+  "minFreeMB": 12000
+}

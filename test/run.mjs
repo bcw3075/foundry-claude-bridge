@@ -7,11 +7,12 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startStub } from "./stub-foundry.mjs";
+import { helperTests } from "./draft-helper.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
 import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask, isDraft, draftFacts, draftWait, Painter } from "../src/painter.mjs";
-import { verifyDraft, helperKey } from "../src/draft.mjs";
+import { verifyDraft, helperKey, bodyHash, refusalLog } from "../src/draft.mjs";
 import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
 
@@ -739,8 +740,11 @@ try {
   {
     const DIR = "worlds/pf2-test/angel-map-generator", DM = "local-klein";
     const sha = b => crypto.createHash("sha256").update(b).digest("hex");
-    const dsign = (url, body, { key = DPRIV, time = Date.now(), nonce = crypto.randomBytes(16).toString("hex") } = {}) =>
-      ({ "x-draft-time": String(time), "x-draft-nonce": nonce, "x-draft-sig": crypto.sign(null, Buffer.from(`POST\n${url}\n${time}\n${nonce}\n${sha(body)}`), key).toString("base64") });
+    /* signed the helper's way (after review): the path only, never a query; the body's sha256 in x-draft-hash, checked once the body is read */
+    const dsign = (url, body, { key = DPRIV, time = Date.now(), nonce = crypto.randomBytes(16).toString("hex") } = {}) => {
+      const hash = sha(body), p = url.split("?")[0];
+      return { "x-draft-time": String(time), "x-draft-nonce": nonce, "x-draft-hash": hash, "x-draft-sig": crypto.sign(null, Buffer.from(`POST\n${p}\n${time}\n${nonce}\n${hash}`), key).toString("base64") };
+    };
     const dpost = async (url, body, o = {}) => {
       const b = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
       const headers = o.headers ?? (o.unsigned ? {} : dsign(url, o.signBody ?? b, o));
@@ -770,10 +774,12 @@ try {
     const wrong = await dpost("/draft/next", take, { key: crypto.generateKeyPairSync("ed25519").privateKey });
     const tamper = await dpost("/draft/next", { ...take, round: "r8" }, { signBody: Buffer.from(JSON.stringify(take)) });
     const badHdr = await dpost("/draft/next", take, { headers: { "x-draft-time": "abc", "x-draft-nonce": "zz", "x-draft-sig": "!!" } });
+    const noHash = await dpost("/draft/next", take, { headers: (({ "x-draft-hash": _, ...x }) => x)(dsign("/draft/next", Buffer.from(JSON.stringify(take)))) });
+    const queried = await dpost("/draft/next?take=1", take);
     const stR = await pstat();
-    check("draft: unsigned, stale, wrong-key, tampered and malformed requests are refused 401 \"no\", and nothing changes",
-      [u, stale, wrong, tamper, badHdr].every(x => x.status === 401 && x.text === "no") && stR.draft.waiting === 1 && stR.draft.taken === 0 && stR.draft.helper.state === "never" && stR.draft.refused >= 5,
-      JSON.stringify([u, stale, wrong, tamper, badHdr].map(x => x.status)) + JSON.stringify(stR.draft));
+    check("draft: unsigned, stale, wrong-key, tampered (body not matching its hash), hashless and malformed requests are refused 401 \"no\"; a query string 400; nothing changes",
+      [u, stale, wrong, tamper, badHdr, noHash].every(x => x.status === 401 && x.text === "no") && queried.status === 400 && stR.draft.waiting === 1 && stR.draft.taken === 0 && stR.draft.helper.state === "never" && stR.draft.refused >= 7,
+      JSON.stringify([u, stale, wrong, tamper, badHdr, noHash, queried].map(x => x.status)) + JSON.stringify(stR.draft));
     /* take:false reports waiting without taking; a replayed request is refused */
     const peek = await dpost("/draft/next", { state: "ready", round: "r7", take: false });
     const replay = await dpost("/draft/next", { state: "ready", round: "r7", take: false }, { headers: peek.headers });
@@ -786,14 +792,16 @@ try {
       JSON.stringify({ job: job && { ...job, photo: job.photo?.mime }, t2: t2.json }));
     /* the answer: not a picture 415, an unknown job 404, a PNG saved at the paint target and handed in with cost 0 and no look */
     const PNG = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), crypto.randomBytes(200)]);
-    const notPic = await dpost(`/draft/answer?job=${job?.id}&round=r7`, Buffer.from("GIF89a not a picture"), { type: "application/octet-stream" });
-    const unknown = await dpost(`/draft/answer?job=${crypto.randomBytes(16).toString("hex")}`, PNG, { type: "image/png" });
-    const huge = await dpost(`/draft/answer?job=${job?.id}`, Buffer.concat([PNG, Buffer.alloc(1048576 + 10)]), { type: "image/png" });
-    const good = await dpost(`/draft/answer?job=${job?.id}&round=r7`, PNG, { type: "image/png" });
+    const notPic = await dpost(`/draft/answer/${job?.id}`, Buffer.from("GIF89a not a picture"), { type: "application/octet-stream" });
+    const unknown = await dpost(`/draft/answer/${crypto.randomBytes(16).toString("hex")}`, PNG, { type: "image/png" });
+    const huge = await dpost(`/draft/answer/${job?.id}`, Buffer.concat([PNG, Buffer.alloc(1048576 + 10)]), { type: "image/png" });
+    const hugeUnsigned = await dpost(`/draft/answer/${job?.id}`, Buffer.concat([PNG, Buffer.alloc(1048576 + 10)]), { type: "image/png", unsigned: true });
+    const oldWay = await dpost(`/draft/answer?job=${job?.id}&round=r9`, PNG, { type: "image/png" });
+    const good = await dpost(`/draft/answer/${job?.id}`, PNG, { type: "image/png" });
     await waitFor(async () => !!(await bySeq(700)));
     const r700 = await bySeq(700), saved = path.join(ROOT, "test", ".foundry", "Data", ...`${DIR}/sDraft-ground-paint-700.png`.split("/")), stA = await pstat();
-    check("draft: an answer that isn't a picture is 415, one for an unknown job 404, one over draftMaxMB 413",
-      notPic.status === 415 && unknown.status === 404 && huge.status === 413, JSON.stringify([notPic.status, unknown.status, huge.status]));
+    check("draft: an answer that isn't a picture is 415, one for an unknown job 404, one over draftMaxMB 413; unsigned, the same is 401 before any body is read; the job in a query 400",
+      notPic.status === 415 && unknown.status === 404 && huge.status === 413 && hugeUnsigned.status === 401 && oldWay.status === 400, JSON.stringify([notPic.status, unknown.status, huge.status, hugeUnsigned.status, oldWay.status]));
     check("draft: a PNG answer is saved at the paint target and handed to the module: path, model local-klein, cost 0, costFrom draft, the round, no look though the ask carried one",
       good.status === 200 && good.json?.ok === true && r700?.path === `${DIR}/sDraft-ground-paint-700.png` && fs.existsSync(saved) && fs.readFileSync(saved).equals(PNG) && r700.model === DM && r700.cost === 0 && r700.costFrom === "draft" && r700.draft?.round === "r7" && !("look" in r700) && stA.draft.painted === 1 && stA.draft.taken === 0,
       JSON.stringify({ good: good.json, r700 }));
@@ -818,7 +826,7 @@ try {
     /* a taken job never answered: given up after draftJobS (3 s in the tests) */
     await dask(704); await waitFor(async () => (await pstat())?.draft?.waiting === 1);
     const j4 = (await dpost("/draft/next", take)).json?.job; await waitFor(async () => !!(await bySeq(704)), 40);
-    const r704 = await bySeq(704), late = await dpost(`/draft/answer?job=${j4?.id}`, PNG, { type: "image/png" });
+    const r704 = await bySeq(704), late = await dpost(`/draft/answer/${j4?.id}`, PNG, { type: "image/png" });
     check("draft: a taken job never answered is answered failed after draftJobS, and a late painting is refused", !!j4 && /took too long \(no painting in 3 s\)/.test(r704?.failed ?? "") && r704.draft?.away === true && late.status === 404, JSON.stringify({ r704, late: late.status }));
     /* a paid ask behind a waiting draft is still served (painted, or refused by the daily ceiling the painter's tests used up: either way not held) */
     await dask(705, ", draftWaitS: 6"); await waitFor(async () => (await pstat())?.draft?.waiting === 1);
@@ -830,11 +838,13 @@ try {
     /* the helpers, and a painter with the door on but no key, or off */
     const { publicKey: pk2 } = crypto.generateKeyPairSync("ed25519"), pem = pk2.export({ format: "pem", type: "spki" }), der = pk2.export({ format: "der", type: "spki" });
     const vcfg = { draftHelperKey: DKEY }, now = Date.now(), seen = new Map(), body = Buffer.from('{"a":1}');
-    const vreq = (hd, url = "/draft/next") => ({ method: "POST", originalUrl: url, headers: hd });
+    const vreq = (hd, p = "/next") => ({ method: "POST", baseUrl: "/draft", path: p, headers: hd });
     const h1 = dsign("/draft/next", body, { time: now });
-    check("draft: verifyDraft, helperKey, draftFacts and draftWait", verifyDraft(vcfg, vreq(h1), body, seen, now) === null && /used before/.test(verifyDraft(vcfg, vreq(h1), body, seen, now)) && /no helper key/.test(verifyDraft({}, vreq(h1), body, new Map(), now))
-      && /signature/.test(verifyDraft(vcfg, vreq(h1, "/draft/next?x=1"), body, new Map(), now)) && /signature/.test(verifyDraft(vcfg, vreq(h1), Buffer.from('{"a":2}'), new Map(), now)) && /60 s/.test(verifyDraft(vcfg, vreq(h1), body, new Map(), now + 61e3))
-      && /headers/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-nonce": "abc" }), body, new Map(), now)) && /headers/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-sig": [h1["x-draft-sig"]] }), body, new Map(), now))
+    check("draft: verifyDraft (headers only: the path, time, nonce and x-draft-hash signed), helperKey, draftFacts and draftWait", verifyDraft(vcfg, vreq(h1), seen, now) === null && /used before/.test(verifyDraft(vcfg, vreq(h1), seen, now)) && /no helper key/.test(verifyDraft({}, vreq(h1), new Map(), now))
+      && /signature/.test(verifyDraft(vcfg, vreq(h1, "/fail"), new Map(), now)) && /signature/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-hash": bodyHash(Buffer.from('{"a":2}')) }), new Map(), now)) && /60 s/.test(verifyDraft(vcfg, vreq(h1), new Map(), now + 61e3))
+      && /headers/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-nonce": "abc" }), new Map(), now)) && /headers/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-sig": [h1["x-draft-sig"]] }), new Map(), now))
+      && /headers/.test(verifyDraft(vcfg, vreq({ ...h1, "x-draft-hash": h1["x-draft-hash"].toUpperCase() }), new Map(), now)) && /address/.test(verifyDraft(vcfg, vreq(h1, "/next?x=1"), new Map(), now))
+      && bodyHash(undefined) === "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" && bodyHash(body) === h1["x-draft-hash"]
       && helperKey(pem)?.asymmetricKeyType === "ed25519" && helperKey(der.toString("base64"))?.asymmetricKeyType === "ed25519" && helperKey(der.subarray(12).toString("base64"))?.asymmetricKeyType === "ed25519" && helperKey("not a key") === null && helperKey("") === null
       && helperKey(crypto.generateKeyPairSync("x25519").publicKey.export({ format: "der", type: "spki" }).toString("base64")) === null
       && JSON.stringify(draftFacts({ setting: "Outdoor", walls: "x".repeat(41), floor: "a<b", stairs: "yes", other: 1 })) === '{"setting":"Outdoor"}' && JSON.stringify(draftFacts(["x"])) === "{}" && JSON.stringify(draftFacts(null)) === "{}"
@@ -848,13 +858,20 @@ try {
       await new Painter({ ...base, draftPainter: false, draftHelperKey: DKEY }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 2 });
       await new Painter({ ...base, draftPainter: true, draftHelperKey: "bm90IGEga2V5" }, fake, () => {}, () => {}).draftAsk({ ...dq, seq: 3 });
       check("draft: with the door on but no helper key (or a bad one), or the door off, a draft ask fails in words", /no helper key in the bridge's config \(draftHelperKey\)/.test(got[0]?.failed ?? "") && /The draft painter is off in the bridge's config \(draftPainter\)\./.test(got[1]?.failed ?? "") && /isn't an Ed25519 public key/.test(got[2]?.failed ?? "") && got.every(g => g?.model === DM), JSON.stringify(got)); }
-    /* 30 refusals in 10 minutes shut the door for 10 minutes, even to a good signature (last: the door stays shut for the rest of the run) */
-    const sts = []; for (let i = 0; i < 31; i++) sts.push((await dpost("/draft/next", take, { unsigned: true })).status);
-    const after = await dpost("/draft/next", { state: "ready", round: null, take: false });
-    check("draft: after 30 refusals the door answers 429 without verifying, even a good signature", sts.filter(x => x === 401).length <= 30 && sts.at(-1) === 429 && after.status === 429 && (await (await fetch(PUB + "/health")).json()).ok === true, sts.join(",") + " then " + after.status);
+    /* after review: no lockout (a stranger could shut the door on the real helper); refusals are counted and the log is throttled */
+    const logLines = () => (out.match(/refused a request to \/draft/g) ?? []).length, lines0 = logLines(), ref0 = (await pstat()).draft.refused;
+    const sts = []; for (let i = 0; i < 40; i++) sts.push((await dpost("/draft/next", take, { unsigned: true })).status);
+    const after = await dpost("/draft/next", { state: "ready", round: null, take: false }), stL = await pstat();
+    check("draft: 40 bad requests in a row don't stop a correctly signed one; all are counted, and the log gets at most a line per 10 s", sts.every(x => x === 401) && after.status === 200 && stL.draft.refused - ref0 === 40 && logLines() - lines0 <= 2,
+      `${[...new Set(sts)]} then ${after.status}, counted ${stL.draft.refused - ref0}, ${logLines() - lines0} log lines`);
+    { const lines = [], note = refusalLog((tag, l) => lines.push(l), 10e3);
+      [0, 1e3, 2e3, 9e3].forEach(t => note("refused a request to /draft/next: x", t)); note("refused a request to /draft/next: y", 10e3); note("refused a request to /draft/next: z", 25e3);
+      check("draft: the refusal log's throttle says how many were refused since its last line", lines.length === 3 && lines[0] === "refused a request to /draft/next: x" && lines[1] === "refused a request to /draft/next: y (and 3 more refused since the last line)" && lines[2] === "refused a request to /draft/next: z", JSON.stringify(lines)); }
     check("draft: the helper's key and signatures are in no log", !out.includes(h1["x-draft-sig"]) && !fs.readFileSync(path.join(dataDir, "bridge.log"), "utf8").includes(t1.headers["x-draft-sig"]));
     await call("run_script", { code: "window.__stubPaint.asks = []; return 1" });
   }
+  /* ---- the draft helper (0.16.0): the PC's side, run as a child process against this bridge (test/draft-helper.mjs) ---- */
+  await helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir });
 
   /* ---- the admin tools (0.5.0): module_swap and world_switch ---- */
   check("admin: the zip reader reads stored and deflated zips and refuses unsafe names", (() => {

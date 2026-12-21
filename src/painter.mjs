@@ -192,7 +192,7 @@ export class Painter {
     /* Batch jobs not yet answered, kept across restarts */
     this.batchFile = path.join(cfg.dataDir, "paint-batches.json");
     try { this.batches = JSON.parse(fs.readFileSync(this.batchFile, "utf8")).filter(b => typeof b?.name === "string" && b.ask); } catch { this.batches = []; }
-    /* 0.16.0: the draft painter's jobs ({ id, ask, at, wait, takenAt, answering }), in memory (a restart loses them; the module asks again), the
+    /* 0.16.0: the draft painter's jobs ({ id, ask, at, wait, takenAt, round, answering }), in memory (a restart loses them; the module asks again), the
        helper as last seen ({ at, state, round, why }), what the module was last told, and counts since start */
     this.drafts = []; this.helper = null; this.told = null; this.draftPainted = 0; this.draftRefused = 0; this.sweeping = false;
   }
@@ -483,7 +483,7 @@ export class Painter {
     if (this.drafts.length >= 50) return fail("Too many draft asks are waiting for the PC (50).");
     if (this.drafts.some(j => j.ask.sceneId === ask.sceneId && j.ask.seq === ask.seq)) return;
     const wait = draftWait(cfg, ask);
-    this.drafts.push({ id: crypto.randomBytes(16).toString("hex"), ask, at: t0, wait, takenAt: null, answering: false });
+    this.drafts.push({ id: crypto.randomBytes(16).toString("hex"), ask, at: t0, wait, takenAt: null, round: null, answering: false });
     this.log("paint", `${ask.sceneId}: a draft ask waits for the PC (up to ${wait} s)`);
   }
   /** The oldest job not yet taken, marked taken, with its photograph and cleaned facts, for the helper; null when none waits. A photograph
@@ -491,7 +491,7 @@ export class Painter {
   async draftTake() {
     for (;;) {
       const job = this.drafts.find(j => !j.takenAt && !j.answering); if (!job) return null;
-      job.takenAt = Date.now();
+      job.takenAt = Date.now(); job.round = this.helper?.round ?? null;   /* the round the helper reported as it took the job: its answer says it */
       let photo = null, why = null;
       try { photo = await this.fetchPhoto(photoUrl(this.cfg.foundryUrl, job.ask)); } catch (e) { why = e.message; }
       if (why != null) { await this.draftClose(job, async () => ({ failed: `Couldn't read the photograph for the draft painter: ${why}`, model: this.cfg.draftModel, seconds: (Date.now() - job.at) / 1000 })); continue; }
@@ -502,8 +502,9 @@ export class Painter {
         photo: { mime: /^image\/[a-z0-9.+-]{1,40}$/i.test(photo.mime) ? photo.mime : "application/octet-stream", data: photo.data.toString("base64") } };
     }
   }
-  /** The helper's painting for a taken job (bytes already checked to be PNG or JPEG): saved at the paint target, checked on Foundry, handed in. */
-  async draftAnswer(job, data, ext, round) {
+  /** The helper's painting for a taken job (bytes already checked to be PNG or JPEG): saved at the paint target, checked on Foundry, handed in
+      with the round the helper reported when it took the job. */
+  async draftAnswer(job, data, ext) {
     const cfg = this.cfg, ask = job.ask, model = cfg.draftModel;
     const r = await this.draftClose(job, async () => {
       const seconds = (Date.now() - job.at) / 1000;
@@ -513,7 +514,7 @@ export class Painter {
       try { const chk = await fetch(`${cfg.foundryUrl.replace(/\/+$/, "")}/${target.rel.split("/").map(encodeURIComponent).join("/")}`, { method: "HEAD", signal: AbortSignal.timeout(15000) }); if (!chk.ok) throw new Error(`Foundry answered ${chk.status}`); }
       catch (e) { return { failed: `The draft painting was saved as ${target.rel} but Foundry doesn't serve it (${e.message}); check foundryDataPath.`, model, seconds }; }
       /* never a look for a draft, even when the ask carries one */
-      return { path: target.rel, model, cost: 0, costFrom: "draft", seconds, draft: { round: round === undefined ? (this.helper?.round ?? null) : round } };
+      return { path: target.rel, model, cost: 0, costFrom: "draft", seconds, draft: { round: job.round ?? null } };
     });
     if (r && !r.result.failed) this.draftPainted++;
     return !!r && !r.result.failed && !r.res?.error;

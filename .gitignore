@@ -10,3 +10,6 @@ test/.bridge/
 test/.bridge-backups/
 test/.launch/
 test/.config.json
+helper/draft-helper.json
+helper/*.pem
+helper/*.log

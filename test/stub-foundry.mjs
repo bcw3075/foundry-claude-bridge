@@ -137,9 +137,12 @@ export function startStub(port = 30999) {
   const paint = { mode: "ok", calls: [] };
   const PHOTO = Buffer.from("ffd8ffe0" + "00".repeat(300) + "ffd9", "hex"), PAINTED = Buffer.from("89504e47" + "11".repeat(400), "hex");
   /* 0.15.0: a small real PNG for a mask path; a "fake" mask is served as image/png but holds the JPEG's bytes */
+  /* 0.16.0: a JPEG whose frame header says 1500 x 1000, for the draft helper's working size */
+  const SIZED = Buffer.from("ffd8" + "ffe000104a46494600010100000100010000" + "ffc0001108" + "03e8" + "05dc" + "03012200021101031101" + "00".repeat(40) + "ffd9", "hex");
   const MASK = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
   app.get("/worlds/pf2-test/angel-map-generator/:f", (req, res) => {
     if (/-mask/.test(req.params.f)) return res.type("image/png").send(/fake/.test(req.params.f) ? PHOTO : MASK);
+    if (/-sized/.test(req.params.f)) return res.type("image/jpeg").send(SIZED);   /* 0.16.0: the draft helper reads the photo's size from its header */
     res.type("image/jpeg").send(/-paint-/.test(req.params.f) ? Buffer.concat([PHOTO, Buffer.from("painted")]) : PHOTO); });
   app.post("/stub/paint/mode", (req, res) => { paint.mode = String(req.query.m ?? "ok"); res.json({ ok: true }); });
   app.get("/stub/paint/calls", (req, res) => res.json(paint.calls));
