@@ -17,7 +17,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WIN = process.platform === "win32";
 const DEFAULTS = {
   bridgeUrl: "", keyFile: "draft-helper-key.pem", root: ".", comfyUrl: "http://127.0.0.1:8188", comfyInput: "", comfyStart: [], comfyStartS: 90,
-  python: WIN ? "python" : "python3", resizeScript: path.join(HERE, "resize.py"), painterFile: "painter.json", workflowFile: "workflow-api.json",
+  python: WIN ? "python" : "python3", resizeScript: path.join(HERE, "resize.py"), votePython: "", voteScript: path.join(HERE, "vote.py"), voteS: 60, painterFile: "painter.json", workflowFile: "workflow-api.json",
   nodes: { image: "4", size: ["5", "12", "13"], caption: "7", seed: "15", lora: "30", out: "19" },
   pollS: 5, idleCloseS: 600, minFreeMB: 12000, jobS: 240, wantCardHoldS: 60, pauseFlag: "", trainingLock: "", wantCardFlag: "", logFile: path.join(HERE, "helper.log")
 };
@@ -113,6 +113,14 @@ export function patchWorkflow(wf, nodes, { image, w, h, caption, seed, lora }) {
   node(nodes.out);
   return out;
 }
+/** Whether a job's vote (0.18.0) fits its photograph: 64 pixels a square, the photograph's own size, and at least one room. */
+export function voteFits(v, dims) { return !!v && typeof v === "object" && v.s === 64 && !!dims && v.w === dims.w && v.h === dims.h && Array.isArray(v.rooms) && v.rooms.length > 0; }
+/** The last JSON object among a vote's printed lines that has the field `k`, its value (0.18.0), or null. */
+export function voteSaid(text, k) {
+  let out = null;
+  for (const l of String(text ?? "").split(/\r?\n/)) { try { const j = JSON.parse(l); if (j && Object.hasOwn(j, k)) out = j[k]; } catch { /* not a line of ours */ } }
+  return out;
+}
 /** The process id in a training lock (JSON with `pid`, or text containing "pid" and a number), or null. */
 export function lockPid(text) {
   if (typeof text !== "string") return null;
@@ -131,7 +139,8 @@ export function loadConfig(file) {
   try { text = fs.readFileSync(file, "utf8"); } catch { throw new Error(`The config file ${file} can't be read (copy draft-helper.example.json to draft-helper.json and fill it in).`); }
   let j; try { j = JSON.parse(text.replace(/^\uFEFF/, "")); } catch (e) { throw new Error(`The config file ${file} isn't valid JSON (${e.message}).`); }
   const cfg = { ...DEFAULTS, ...j, nodes: { ...DEFAULTS.nodes, ...(j.nodes ?? {}) } }, dir = path.dirname(path.resolve(file)), abs = p => path.resolve(dir, String(p));
-  for (const k of ["keyFile", "root", "painterFile", "workflowFile", "resizeScript", "logFile"]) cfg[k] = abs(cfg[k]);
+  for (const k of ["keyFile", "root", "painterFile", "workflowFile", "resizeScript", "voteScript", "logFile"]) cfg[k] = abs(cfg[k]);
+  cfg.votePython = String(cfg.votePython || cfg.python);
   cfg.comfyInput = cfg.comfyInput ? abs(cfg.comfyInput) : "";
   cfg.pauseFlag = cfg.pauseFlag ? abs(cfg.pauseFlag) : path.join(cfg.root, "pause.flag");
   cfg.trainingLock = cfg.trainingLock ? abs(cfg.trainingLock) : path.join(cfg.root, "training.lock");
@@ -155,6 +164,8 @@ export function bridgeOrigin(url) {
 
 /* ---------- the running helper ---------- */
 class PauseError extends Error { constructor() { super("paused for the PC's owner"); } }
+/* 0.18.0: a painting or a vote that ran out of the job's time */
+class SlowError extends Error {}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const two = n => String(n).padStart(2, "0");
 const stamp = (d = new Date()) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
@@ -165,7 +176,7 @@ export class Helper {
     this.cfg = cfg; this.quiet = quiet;
     this.origin = bridgeOrigin(cfg.bridgeUrl);
     this.child = null;            /* the ComfyUI this helper started: { proc, pid } */
-    this.madeWant = false; this.zeroSince = null; this.lastWork = Date.now(); this.netLogAt = 0; this.stopping = false;
+    this.madeWant = false; this.zeroSince = null; this.lastWork = Date.now(); this.netLogAt = 0; this.stopping = false; this.voteChild = null;
   }
   log(line) {
     const l = `${stamp()} ${line}`;
@@ -196,7 +207,7 @@ export class Helper {
     return { status: r.status, json };
   }
   async next(state, round, why, take, signal) {
-    const r = await this.bridge("/draft/next", { state, round, ...(why ? { why } : {}), take }, "application/json", { signal });
+    const r = await this.bridge("/draft/next", { state, round, ...(why ? { why } : {}), take, vote: this.votes() }, "application/json", { signal });
     if (r.status !== 200 || !r.json) throw new Error(r.status === 401 ? "the bridge refused the signature (is draftHelperKey the key --init printed? is this PC's clock right?)" : r.status === 404 ? "the bridge has no draft door (draftPainter is off in its config)" : `the bridge answered ${r.status}`);
     return r.json;
   }
@@ -218,17 +229,54 @@ export class Helper {
     const job = Promise.resolve().then(() => work(ac.signal)); job.catch(() => { /* the pause won the race */ });
     try { return await Promise.race([job, pause]); } finally { clearInterval(timer); }
   }
-  /** resize.py (or what `python` and `resizeScript` name), run without blocking: killed when `signal` aborts or after 60 s. */
-  resize(args, signal) {
+  /** resize.py (or what `python` and `resizeScript` name), run without blocking: killed when `signal` aborts, after 60 s, or at `until` (ms; it always gets 5 s). */
+  resize(args, signal, until = Infinity) {
     return new Promise((resolve, reject) => {
       const child = spawn(this.cfg.python, [this.cfg.resizeScript, ...args], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
       let err = "", done = false; child.stderr.on("data", d => { if (err.length < 2000) err += d; });
       const kill = why => { if (done) return; done = true; clearTimeout(t); try { child.kill("SIGKILL"); } catch { /* gone */ } reject(why); };
-      const t = setTimeout(() => kill(new Error("resizing took over 60 s")), 60000);
+      const ms = Math.max(5000, Math.min(60000, until - Date.now()));
+      const t = setTimeout(() => kill(new Error(`resizing took over ${Math.round(ms / 1000)} s`)), ms);
       const onAbort = () => kill(signal.reason instanceof Error ? signal.reason : new PauseError());
       if (signal) { if (signal.aborted) return onAbort(); signal.addEventListener("abort", onAbort, { once: true }); }
       child.on("error", e => { if (done) return; done = true; clearTimeout(t); reject(new Error(`resizing failed (${short(e, 80)})`)); });
       child.on("exit", code => { if (done) return; done = true; clearTimeout(t); signal?.removeEventListener("abort", onAbort); code === 0 ? resolve() : reject(new Error(`resizing failed (${short(err || `exit ${code}`, 80)})`)); });
+    });
+  }
+  /** Whether this PC votes between three paintings (0.18.0): vote.py and its packages are here (looked at once, `voteCheck`) and painter.json
+      doesn't say `vote: false` (read at every poll, so the switch works at once). The bridge passes it on; no vote is asked while it is false. */
+  votes() { if (!this.canVote) return false; try { return this.painter().vote !== false; } catch { return false; } }
+  voteCheck() {
+    const r = spawnSync(this.cfg.votePython, [this.cfg.voteScript, "--check"], { windowsHide: true, timeout: 60000, encoding: "utf8" });
+    this.canVote = r.status === 0;
+    if (!this.canVote) this.log(`no voting on this PC (${short(r.stderr || r.error || `exit ${r.status}`, 160)}): each draft is painted once`);
+    return this.canVote;
+  }
+  /** vote.py on three paintings: { how: "voted" | "nofloor" | "failed" | "slow" | "busy", base }, `base` the best painting's index as soon as
+      the script has said it. Killed after voteS (or at `until`), when training takes the card, and when `signal` aborts (then it throws). */
+  vote(args, until, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason);
+      const child = spawn(this.cfg.votePython, [this.cfg.voteScript, ...args], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      let out = "", err = "", done = false, gone = false; this.voteChild = child; child.on("close", () => { gone = true; if (this.voteChild === child) this.voteChild = null; });
+      const end = (how, why) => {
+        if (done) return; done = true; clearTimeout(t); clearInterval(card); signal?.removeEventListener("abort", onAbort);
+        if (child.exitCode === null) { try { child.kill("SIGKILL"); } catch { /* gone */ } }
+        if (how === null) return reject(why);
+        if (why) this.log(`the vote: ${why}`);
+        const b = voteSaid(out, "base"), say = () => resolve({ how, base: b === 1 || b === 2 ? b : 0 });
+        /* a killed script still holds its files for a moment (Windows): it is gone before the next step */
+        if (gone || child.pid === undefined) return say();
+        const cap = setTimeout(say, 3000); child.on("close", () => { clearTimeout(cap); say(); });
+      };
+      child.stdout.on("data", d => { if (out.length < 20000) out += d; }); child.stderr.on("data", d => { if (err.length < 2000) err += d; });
+      const ms = Math.max(0, Math.min((+this.cfg.voteS || 60) * 1000, until - Date.now()));
+      const t = setTimeout(() => end("slow", `not done in ${Math.round(ms / 1000)} s, stopped`), ms);
+      const card = setInterval(() => { if (this.training()) end("busy", "a training round took over, stopped"); }, 500);
+      const onAbort = () => end(null, signal.reason instanceof Error ? signal.reason : new PauseError());
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.on("error", e => end("failed", short(e, 160)));
+      child.on("close", code => { const how = voteSaid(out, "how"); code === 0 && (how === "voted" || how === "nofloor") ? end(how) : end("failed", short(err.trim().split("\n").pop() || `exit ${code}`, 160)); });
     });
   }
   /* the trainer's lock: a live process id in it means a round holds the card; a dead one is a stale lock, ignored; one with no id counts as held */
@@ -340,52 +388,85 @@ export class Helper {
       const caption = buildCaption(p.caption, job.facts);
       const name = `draft-${id}.${dims.ext}`; input = path.join(cfg.comfyInput, name);
       fs.writeFileSync(input, photo);
-      const wf = patchWorkflow(JSON.parse(fs.readFileSync(cfg.workflowFile, "utf8").replace(/^\uFEFF/, "")), cfg.nodes, { image: name, w, h, caption, seed: crypto.randomInt(0, 2 ** 32), lora: p.lora });
-      promptId = (await wait(signal => this.comfy("/prompt", { method: "POST", json: { prompt: wf, client_id: "draft-helper" }, timeout: 30000, signal })))?.prompt_id;
-      if (typeof promptId !== "string") throw new Error("ComfyUI took no prompt");
-      let img = null; const until = Date.now() + (+cfg.jobS || 240) * 1000;
-      while (!img) {
-        if (Date.now() > until) throw new Error(`ComfyUI didn't finish in ${cfg.jobS} s`);
-        if (Date.now() > deadline) throw new Error(`ComfyUI didn't finish in time to send the painting back (the bridge gave the job ${job.deadlineS} s)`);
-        if (!this.ours()) throw new Error("ComfyUI stopped during the painting");
-        const hist = (await wait(signal => this.comfy(`/history/${encodeURIComponent(promptId)}`, { timeout: 10000, signal })))?.[promptId];
-        if (hist?.status?.status_str === "error") throw new Error("ComfyUI reported an error in the workflow");
-        img = hist?.outputs?.[String(cfg.nodes.out)]?.images?.[0] ?? null;
-        if (!img) await wait(() => sleep(Math.max(50, Math.min(1000, deadline - Date.now() + 20))));   /* each second, or at the deadline */
+      const flow = JSON.parse(fs.readFileSync(cfg.workflowFile, "utf8").replace(/^\uFEFF/, ""));
+      /* one painting, by its own random seed, its bytes written to painted-<n>.png; `by` is when it must be done */
+      const paintOne = async (n, by) => {
+        const wf = patchWorkflow(flow, cfg.nodes, { image: name, w, h, caption, seed: crypto.randomInt(0, 2 ** 32), lora: p.lora });
+        promptId = (await wait(signal => this.comfy("/prompt", { method: "POST", json: { prompt: wf, client_id: "draft-helper" }, timeout: 30000, signal })))?.prompt_id;
+        if (typeof promptId !== "string") throw new Error("ComfyUI took no prompt");
+        let img = null; const until = Date.now() + (+cfg.jobS || 240) * 1000;
+        while (!img) {
+          if (Date.now() > until) throw new SlowError(`ComfyUI didn't finish in ${cfg.jobS} s`);
+          if (Date.now() > by) throw new SlowError(`ComfyUI didn't finish in time to send the painting back (the bridge gave the job ${job.deadlineS} s)`);
+          if (!this.ours()) throw new Error("ComfyUI stopped during the painting");
+          const hist = (await wait(signal => this.comfy(`/history/${encodeURIComponent(promptId)}`, { timeout: 10000, signal })))?.[promptId];
+          if (hist?.status?.status_str === "error") throw new Error("ComfyUI reported an error in the workflow");
+          img = hist?.outputs?.[String(cfg.nodes.out)]?.images?.[0] ?? null;
+          if (!img) await wait(() => sleep(Math.max(50, Math.min(1000, by - Date.now() + 20))));   /* each second, or at the deadline */
+        }
+        const raw = await wait(signal => this.comfy(`/view?${new URLSearchParams({ filename: String(img.filename ?? ""), subfolder: String(img.subfolder ?? ""), type: String(img.type ?? "output") })}`, { raw: true, timeout: 30000, signal }));
+        const file = path.join(tmp, `painted-${n}.png`); fs.writeFileSync(file, raw); promptId = null; return file;
+      };
+      const files = [await paintOne(0, deadline)], outFile = path.join(tmp, "out.png"), voted = path.join(tmp, "voted.png");
+      let how = null, base = 0;
+      /* 0.18.0: three paintings vote on the empty floor. Whatever goes wrong from here on (but a pause), a painting is still sent: the best
+         one known, with the word why it wasn't voted. The time of a vote is kept free for it: the second and third painting end before it */
+      if (job.vote) {
+        if (!this.votes() || !voteFits(job.vote, dims)) { how = "failed"; this.log("the vote: not possible for this job (voting is off here, or the boxes are for another photograph)"); }
+        const by = deadline - (+cfg.voteS || 60) * 1000;
+        while (!how && files.length < 3) {
+          if (this.training()) { how = "busy"; this.stopComfy("a training round holds the card"); break; }
+          if (Date.now() > by) { how = "slow"; break; }
+          try { files.push(await paintOne(files.length, by)); }
+          catch (e) {
+            if (e instanceof PauseError || this.stopping) throw e;
+            how = e instanceof SlowError ? "slow" : "failed"; this.log(`painting ${files.length + 1} of 3: ${short(e)}`);
+            if (promptId && this.ours()) { try { await wait(signal => this.comfy("/interrupt", { method: "POST", json: {}, timeout: 2000, raw: true, signal })); } catch (x) { if (x instanceof PauseError) throw x; /* else nothing to stop */ } }
+            promptId = null;
+          }
+        }
+        if (!how) {
+          const facts = path.join(tmp, "vote.json"); fs.writeFileSync(facts, JSON.stringify(job.vote));
+          ({ how, base } = await wait(signal => this.vote([input, facts, voted, ...files], deadline, signal)));
+          if (this.stopping) throw new Error("the helper is stopping");   /* the job is given up already */
+          if (how === "voted" && !fs.existsSync(voted)) how = "failed";
+          if (how === "busy") this.stopComfy("a training round holds the card");
+        }
       }
-      const raw = await wait(signal => this.comfy(`/view?${new URLSearchParams({ filename: String(img.filename ?? ""), subfolder: String(img.subfolder ?? ""), type: String(img.type ?? "output") })}`, { raw: true, timeout: 30000, signal }));
-      const rawFile = path.join(tmp, "painted.png"), outFile = path.join(tmp, "out.png"); fs.writeFileSync(rawFile, raw);
-      await wait(signal => this.resize([input, rawFile, outFile], signal));
-      if (!fs.existsSync(outFile)) throw new Error("resizing wrote no picture");
-      const sent = await wait(signal => this.bridge(`/draft/answer/${id}`, fs.readFileSync(outFile), "image/png", { signal }));
-      this.log(sent.status === 200 && sent.json?.ok ? `job ${id.slice(0, 8)} painted and sent in ${((Date.now() - t0) / 1000).toFixed(1)} s` : `job ${id.slice(0, 8)}: the bridge answered ${sent.status} to the painting`);
+      const made = how === "voted" ? voted : outFile;
+      if (how !== "voted") await wait(signal => this.resize([input, files[base], outFile], signal, deadline + 15000));
+      if (!fs.existsSync(made)) throw new Error("resizing wrote no picture");
+      const sent = await wait(signal => this.bridge(`/draft/answer/${id}${how ? `/${how}` : ""}`, fs.readFileSync(made), "image/png", { signal }));
+      this.log(sent.status === 200 && sent.json?.ok ? `job ${id.slice(0, 8)} painted and sent in ${((Date.now() - t0) / 1000).toFixed(1)} s${how === "voted" ? ", voted from 3 paintings" : how ? `, one painting, not voted (${how})` : ""}` : `job ${id.slice(0, 8)}: the bridge answered ${sent.status} to the painting`);
     } catch (e) {
       if (e instanceof PauseError) {
         /* ComfyUI is stopped at once (its card is the owner's now), and only then is the bridge told */
         this.log(`paused during job ${id.slice(0, 8)}: interrupting and stopping ComfyUI, giving the job up`);
-        if (promptId) { try { await this.comfy("/interrupt", { method: "POST", json: {}, timeout: 2000, raw: true }); } catch { /* ComfyUI is going anyway */ } }
+        if (promptId && this.ours()) { try { await this.comfy("/interrupt", { method: "POST", json: {}, timeout: 2000, raw: true }); } catch { /* ComfyUI is going anyway */ } }
         this.stopComfy("paused");
         await this.fail(id, "paused for the PC's owner", "paused", 10000);
       } else if (!this.stopping) {
         this.log(`job ${id.slice(0, 8)} failed: ${short(e)}`);
-        if (promptId) { try { await this.comfy("/interrupt", { method: "POST", json: {}, timeout: 5000, raw: true }); } catch { /* nothing to stop */ } }
+        if (promptId && this.ours()) { try { await this.comfy("/interrupt", { method: "POST", json: {}, timeout: 5000, raw: true }); } catch { /* nothing to stop */ } }
         await this.fail(id, short(e));
       }
     } finally {
       this.current = null;
       if (input) fs.rmSync(input, { force: true });
-      fs.rmSync(tmp, { recursive: true, force: true });
+      try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { this.log(`its scratch folder stays (${short(e, 80)})`); }
       this.lastWork = Date.now();
     }
   }
   async fail(id, why, state, timeout) { try { await this.bridge("/draft/fail", { job: id, why, ...(state ? { state } : {}) }, "application/json", { timeout }); } catch (e) { this.log(`couldn't tell the bridge the job failed: ${short(e)}`); } }
   /** At start: a want-card.flag left by an earlier helper (its text starts "draft helper") is removed; anyone else's is left alone. */
   cleanStart() {
+    this.voteCheck();
     try { if (fs.readFileSync(this.cfg.wantCardFlag, "utf8").startsWith("draft helper")) { fs.rmSync(this.cfg.wantCardFlag, { force: true }); this.log("removed a want-card.flag an earlier helper left"); } } catch { /* none */ }
   }
   /** On the way out (Ctrl+C, the window closing): its ComfyUI stopped, the job in hand given up (short timeout), its want-card.flag removed. */
   async shutdown(why = "the helper is stopping") {
     this.stopping = true;
+    if (this.voteChild) { try { this.voteChild.kill("SIGKILL"); } catch { /* gone */ } }   /* it would outlive this program */
     this.stopComfy(why);
     if (this.madeWant) { try { fs.rmSync(this.cfg.wantCardFlag, { force: true }); } catch { /* gone */ } this.madeWant = false; }
     const id = this.current; this.current = null;
@@ -441,8 +522,8 @@ async function main(argv) {
   if (argv.includes("--selftest")) { console.log(JSON.stringify(selftest(cfg, arg("--photo")), null, 2)); return; }
   const h = new Helper(cfg, { quiet: argv.includes("--status") });
   if (argv.includes("--status")) {
-    const s = await h.look(), r = await h.next(s.state, s.round, s.why, false);
-    console.log(JSON.stringify({ bridge: { waiting: r.waiting }, helper: s }, null, 2)); return;
+    h.voteCheck(); const s = await h.look(), r = await h.next(s.state, s.round, s.why, false);
+    console.log(JSON.stringify({ bridge: { waiting: r.waiting }, helper: { ...s, votes: h.votes() } }, null, 2)); return;
   }
   if (argv.includes("--once")) { h.cleanStart(); const r = await h.pass(); h.log(`one pass: ${r.state}${r.why ? ` (${r.why})` : ""}, ${r.waiting} waiting${r.took ? ", took one" : ""}`); h.stopComfy("--once is done"); return; }
   /* stopped by Ctrl+C, the window closing or the system: the ComfyUI it started goes too */

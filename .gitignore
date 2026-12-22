@@ -13,3 +13,4 @@ test/.config.json
 helper/draft-helper.json
 helper/*.pem
 helper/*.log
+__pycache__/

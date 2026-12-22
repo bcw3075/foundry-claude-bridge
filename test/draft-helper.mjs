@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import http from "node:http";
-import { signDraft, imageSize, workingSize, buildCaption, patchWorkflow, lockPid, alive, isLoopback, bridgeOrigin, photoTooBig, readCapped, cleanName, comfyDeadline, loadConfig, Helper } from "../helper/draft-helper.mjs";
+import { signDraft, imageSize, workingSize, buildCaption, patchWorkflow, lockPid, alive, isLoopback, bridgeOrigin, photoTooBig, readCapped, cleanName, comfyDeadline, loadConfig, Helper, voteFits, voteSaid } from "../helper/draft-helper.mjs";
 import { verifyDraft } from "../src/draft.mjs";
 import { png } from "./stub-comfy.mjs";
 
@@ -166,6 +166,53 @@ export async function helperTests({ check, call, PUB, DPRIV, DKEY, ROOT, dataDir
       try { await hr.next("ready", null, "", false); } catch (e) { rdErr = e.message; } rd.close();
       check("helper: with the bridge unreachable, the idle stop and the pause stop still stop its ComfyUI; startComfy sets lastWork; a redirect from the bridge isn't followed",
         lw >= tS && threw === 2 && idleStop && pauseStop && hits === 1 && /couldn't reach the bridge/.test(rdErr), JSON.stringify({ lw: lw - tS, threw, idleStop, pauseStop, hits, rdErr })); }
+
+    /* 0.18.0: the vote between three paintings, in this process against a stand-in bridge: how many paintings, which answer path, what was sent */
+    { const posts = [], br = await new Promise(r => { const x = http.createServer((q, s2) => { const b = []; q.on("data", d => b.push(d)); q.on("end", () => { posts.push({ path: q.url, body: Buffer.concat(b) }); s2.writeHead(200, { "content-type": "application/json" }); s2.end('{"ok":true,"waiting":0,"job":null}'); }); }).listen(0, "127.0.0.1", () => r(x)); });
+      const VREC = path.join(W, "vote.rec"), RREC = path.join(W, "resize.rec"), rzs = path.join(W, "vote-resize.mjs"), PH = png(128, 64);
+      fs.writeFileSync(rzs, `import fs from "node:fs"; const [a, b, c] = process.argv.slice(2); fs.writeFileSync(${JSON.stringify(RREC)}, b); fs.copyFileSync(b, c);\n`);
+      const VOTE = { v: 1, w: 128, h: 64, s: 64, rooms: [[4, 4, 120, 60, 0]], pieces: [], keep: [], lights: [] }; let port = 30890;
+      const go = async (how, { job = {}, paint = {}, comfy = ["--delay", "0"], during = null, over = {} } = {}) => {
+        process.env.VOTE_HOW = how; process.env.VOTE_REC = VREC; for (const f of [VREC, RREC]) fs.rmSync(f, { force: true }); posts.length = 0;
+        const pf = path.join(W, "vote-painter.json"); fs.writeFileSync(pf, JSON.stringify({ ...painter, ...paint }));
+        const c = conf(`vote${port}`, port, { bridgeUrl: `http://127.0.0.1:${br.address().port}`, votePython: process.execPath, voteScript: path.join(ROOT, "test", "stub-vote.mjs"), resizeScript: rzs, painterFile: pf, voteS: 2, ...over }, comfy), h = new Helper(loadConfig(c.file), { quiet: true }); port++;
+        h.voteCheck(); const says = h.votes(); await h.startComfy();
+        const work = h.paint({ id: crypto.randomBytes(16).toString("hex"), deadlineS: 60, name: "v", facts: {}, vote: VOTE, photo: { data: PH.toString("base64") }, ...job }); if (during) await during(h); await work;
+        const left = h.ours(); h.stopComfy("test"); const saw = fs.existsSync(VREC) ? JSON.parse(fs.readFileSync(VREC, "utf8")) : null, sent = posts.find(x => /answer/.test(x.path)), fail = posts.find(x => x.path === "/draft/fail");
+        const pr = calls(c.rec).filter(x => x.path === "/prompt").map(x => x.body.prompt["15"].inputs.noise_seed);
+        return { says, left, saw, how: sent?.path.split("/")[4] ?? null, sent: !!sent, plain: !!sent && /^\/draft\/answer\/[0-9a-f]{32}$/.test(sent.path), fail: fail ? JSON.parse(fail.body) : null, prompts: pr.length, seeds: new Set(pr).size, from: fs.existsSync(RREC) ? path.basename(fs.readFileSync(RREC, "utf8")) : null };
+      };
+      const v = await go("voted"), one = await go("voted", { job: { vote: undefined } });
+      check("helper 0.18.0: a job with a vote paints three seeds, hands the three and the boxes to vote.py and answers .../voted; a job without one paints once and answers the plain path",
+        v.says && v.how === "voted" && v.prompts === 3 && v.seeds === 3 && v.saw?.photo && v.saw.paintings === 3 && JSON.stringify(v.saw.facts) === JSON.stringify(VOTE) && v.from === null && one.plain && one.prompts === 1 && one.saw === null && one.from === "painted-0.png", JSON.stringify({ v, one }));
+      const nf = await go("nofloor"), fd = await go("failed"), hang = await go("hang", { over: { voteS: 1 } });
+      check("helper 0.18.0: no floor, a failed vote and one past voteS (killed) each send the best painting the script named, resized, with the word why",
+        nf.how === "nofloor" && fd.how === "failed" && hang.how === "slow" && [nf, fd, hang].every(x => x.from === "painted-2.png" && x.sent && !x.fail) && !alive(hang.saw.pid), JSON.stringify({ nf, fd, hang }));
+      const offp = await go("voted", { paint: { vote: false } }), noc = await go("nocheck"), size = await go("voted", { job: { vote: { ...VOTE, w: 127 } } });
+      check("helper 0.18.0: `vote: false` in painter.json or missing packages: it says it doesn't vote; a vote asked anyway, or one for another photograph's size, is one painting, `failed`",
+        !offp.says && !noc.says && size.says && [offp, noc, size].every(x => x.how === "failed" && x.prompts === 1 && x.from === "painted-0.png"), JSON.stringify({ offp, noc, size }));
+      const late = await go("voted", { comfy: ["--delay", "900"], job: { deadlineS: 6 }, over: { voteS: 3 } });
+      check("helper 0.18.0: with too little of the job's time left for the other paintings it sends the first, `slow`", late.how === "slow" && late.prompts < 4 && late.from === "painted-0.png" && !late.fail, JSON.stringify(late));
+      const inVote = () => waitFor(() => fs.existsSync(VREC), 8000);
+      const train = await go("hang", { over: { voteS: 20 }, during: async () => { await inVote(); fs.writeFileSync(flag("training.lock"), `pid ${process.pid}\n`); } }); fs.rmSync(flag("training.lock"), { force: true });
+      let t0 = 0; const ps = await go("hang", { over: { voteS: 20 }, during: async () => { await inVote(); fs.writeFileSync(flag("pause.flag"), ""); t0 = Date.now(); } }), psMs = Date.now() - t0; fs.rmSync(flag("pause.flag"), { force: true });
+      const mid3 = await go("voted", { comfy: ["--delay", "700"], during: async h => { await waitFor(() => fs.existsSync(path.join(W, `vote${port - 1}.calls`)) && calls(path.join(W, `vote${port - 1}.calls`)).filter(x => x.path === "/prompt").length === 2, 8000); fs.writeFileSync(flag("pause.flag"), ""); } }); fs.rmSync(flag("pause.flag"), { force: true });
+      check("helper 0.18.0: training taking the card ends the vote (killed, its ComfyUI stopped) and sends the best painting, `busy`; pause.flag during the vote or the second painting gives the job up and stops everything",
+        train.how === "busy" && train.from === "painted-2.png" && !train.left && !alive(train.saw.pid) && !ps.sent && ps.fail?.state === "paused" && !ps.left && !alive(ps.saw.pid) && psMs < 4000 && !mid3.sent && mid3.fail?.state === "paused" && mid3.prompts === 2 && !mid3.left, JSON.stringify({ train, ps, psMs, mid3 }));
+      /* the review's: stopped in the middle of a vote, the script goes too; an interrupt goes only to the ComfyUI it started */
+      const sd = await go("hang", { over: { voteS: 20 }, during: async h => { await inVote(); await h.shutdown(); } });
+      const none = await go("hang", { over: { voteS: 20 }, during: async h => { await inVote(); await waitFor(() => !!h.voteChild, 2000); h.stopComfy("gone"); fs.writeFileSync(flag("pause.flag"), ""); } }); fs.rmSync(flag("pause.flag"), { force: true });
+      await waitFor(() => !alive(sd.saw.pid) && !alive(none.saw.pid), 2000);
+      check("helper 0.18.0: stopping the helper during a vote kills vote.py and gives the job up; a ComfyUI it no longer runs gets no interrupt",
+        !alive(sd.saw.pid) && !sd.left && !!sd.fail && !sd.sent && !alive(none.saw.pid) && none.fail?.state === "paused" && !calls(path.join(W, `vote${port - 1}.calls`)).some(x => x.path === "/interrupt"), JSON.stringify({ sd, none }));
+      br.close(); delete process.env.VOTE_HOW; delete process.env.VOTE_REC;
+      check("helper 0.18.0: voteFits, voteSaid", voteFits(VOTE, { w: 128, h: 64 }) && !voteFits({ ...VOTE, rooms: [] }, { w: 128, h: 64 }) && !voteFits({ ...VOTE, s: 32 }, { w: 128, h: 64 }) && !voteFits(null, null) && voteSaid('x\n{"base":1}\r\n{"how":"voted"}\n', "base") === 1 && voteSaid("x", "how") === null);
+      /* the real vote.py, when its packages are there: a made-up thing on one painting's floor goes, the piece and all outside stay to the bit */
+      const vc = spawnSync("python3", [path.join(ROOT, "helper", "vote.py"), "--check"], { encoding: "utf8" });
+      if (vc.status === 0) {
+        const vt = spawnSync("python3", [path.join(ROOT, "test", "vote-check.py")], { encoding: "utf8", timeout: 100000 }); let vj = null; try { vj = JSON.parse(vt.stdout); } catch { /* shown below */ }
+        check("helper 0.18.0: vote.py takes a made-up thing off the floor, keeps the pieces and everything outside the rooms to the bit, never picks a base that lost a piece, and says nofloor for a full room", vt.status === 0 && vj && Object.values(vj).every(x => x === true), vt.stdout.slice(0, 400) + vt.stderr.slice(-400));
+      } else console.log("(skipped: the real vote.py, scipy or PyMaxflow isn't installed)"); }
 
     /* a ComfyUI this helper didn't start: busy, never a workflow, an interrupt or a stop */
     const frec = path.join(W, "foreign.calls"), fc = spawn(process.execPath, [COMFY, "--port", "30876", "--record", frec], { stdio: "ignore" }); stubPids.push(fc.pid);

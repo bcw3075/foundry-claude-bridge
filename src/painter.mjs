@@ -34,8 +34,8 @@ async function lookAnswerIn({ sceneId, seq, result }) {
   return p.lookAnswer(sceneId, seq, result);
 }
 /* 0.16.0: tells the module how the draft painter on the PC stands; the module's function may not exist yet (it is fine when it doesn't) */
-function draftSeenIn({ state, round, at }) {
-  try { game.modules.get("angel-map-generator")?.api?.paint?.draft?.seen?.({ state, round, at }); } catch { /* an older module */ }
+function draftSeenIn({ state, round, at, vote }) {
+  try { game.modules.get("angel-map-generator")?.api?.paint?.draft?.seen?.({ state, round, at, ...(vote ? { vote: true } : {}) }); } catch { /* an older module */ }
   return true;
 }
 async function paintAnswerIn({ sceneId, seq, result }) {
@@ -177,6 +177,21 @@ export function draftFacts(draft) {
   if (typeof draft.stairs === "boolean") out.stairs = draft.stairs;
   return out;
 }
+/** The most a vote's boxes may hold (0.18.0), as the module caps them (its vote.mjs `VOTE_MOST`): more, and the ask is painted once. */
+export const VOTE_MOST = { side: 8192, pixels: 8e6, rooms: 80, pieces: 600, keep: 200, lights: 80 };
+/** A draft ask's vote (0.18.0), cleaned for the helper, or null when there is none or anything in it is wrong (the ask is then painted once):
+    the photograph's size, 64 pixels a square, and boxes in whole pixels inside it: `rooms` [x0, y0, x1, y1, floor material 0 to 9],
+    `pieces` and `keep` [x0, y0, x1, y1], `lights` [x, y]. Only these fields, only numbers. */
+export function draftVote(draft) {
+  const v = draft?.vote, M = VOTE_MOST; if (!v || typeof v !== "object" || Array.isArray(v) || v.v !== 1 || v.s !== 64) return null;
+  const { w, h } = v, whole = (n, most) => Number.isInteger(n) && n >= 0 && n <= most;
+  if (!whole(w, M.side) || !whole(h, M.side) || !w || !h || w * h > M.pixels) return null;
+  const box = b => Array.isArray(b) && whole(b[0], w) && whole(b[2], w) && whole(b[1], h) && whole(b[3], h) && b[2] > b[0] && b[3] > b[1];
+  const list = (x, most, good) => (Array.isArray(x) && x.length <= most && x.every(good) ? x.map(b => [...b]) : null);
+  const rooms = list(v.rooms, M.rooms, b => box(b) && b.length === 5 && whole(b[4], 9)), pieces = list(v.pieces, M.pieces, b => box(b) && b.length === 4);
+  const keep = list(v.keep ?? [], M.keep, b => box(b) && b.length === 4), lights = list(v.lights ?? [], M.lights, p => Array.isArray(p) && p.length === 2 && whole(p[0], w) && whole(p[1], h));
+  return rooms?.length && pieces && keep && lights ? { v: 1, w, h, s: 64, rooms, pieces, keep, lights } : null;
+}
 /** How long a draft ask may wait to be taken, in seconds (0.16.0): the ask's draftWaitS (1 to 3600), else the config's. */
 export function draftWait(cfg, ask) { const w = ask?.draftWaitS; return typeof w === "number" && w >= 1 && w <= 3600 ? w : Math.max(1, +cfg?.draftWaitS || 420); }
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -239,7 +254,7 @@ export class Painter {
       spentLast24h: +this.ledger.filter(x => x.t > day).reduce((a, x) => a + (+x.cost || 0), 0).toFixed(4),
       spentInAll: { dollars: +this.spend.total.toFixed(4), since: this.spend.since }, spent: +this.spent.toFixed(4), last: this.last,
       batch: { on: this.cfg.paintBatch !== false, waiting: this.batches.length }, lookModel: this.cfg.lookModel, looksLastHour: this.looks.filter(t => t > hour).length,
-      draft: { on: this.cfg.draftPainter === true, model: this.cfg.draftModel, key: !!helperKey(this.cfg.draftHelperKey), helper: { state: this.helperState(), round: this.helper?.round ?? null, secondsAgo: this.helper ? Math.round((Date.now() - this.helper.at) / 1000) : null },
+      draft: { on: this.cfg.draftPainter === true, model: this.cfg.draftModel, key: !!helperKey(this.cfg.draftHelperKey), helper: { state: this.helperState(), round: this.helper?.round ?? null, votes: !!this.helper?.vote, secondsAgo: this.helper ? Math.round((Date.now() - this.helper.at) / 1000) : null },
         waiting: this.draftWaiting(), taken: this.drafts.filter(j => j.takenAt).length, painted: this.draftPainted, refused: this.draftRefused } }; }
   start() { if (this.timer) return; this.timer = setInterval(() => { this.tick().catch(e => this.log("paint", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.paintPollS) || 5) * 1000); }
   stop() { clearInterval(this.timer); this.timer = null; }
@@ -458,7 +473,7 @@ export class Painter {
   /** The helper as last seen: "never", "away" (no poll for draftSeenS), or the state it reported. */
   helperState() { if (!this.helper) return "never"; return Date.now() - this.helper.at > Math.max(1, +this.cfg.draftSeenS || 20) * 1000 ? "away" : this.helper.state; }
   draftWaiting() { return this.drafts.filter(j => !j.takenAt && !j.taking && !j.answering).length; }
-  draftSeen(state, round, why) { this.helper = { at: Date.now(), state, round, why }; }
+  draftSeen(state, round, why, vote = false) { this.helper = { at: Date.now(), state, round, why, vote: vote === true }; }   /* 0.18.0: `vote`, the helper says it can vote between three paintings */
   /** A job the helper has taken and not yet answered, by its id, or null. */
   draftTaken(id) { return id ? this.drafts.find(j => j.id === id && j.takenAt && !j.answering) ?? null : null; }
   /** A job handed out on a connection that closed before the answer was fully written: back to waiting, unless it is being answered. */
@@ -516,15 +531,16 @@ export class Painter {
       if (why != null) { await this.draftClose(job, async () => ({ failed: `Couldn't read the photograph for the draft painter: ${why}`, model: this.cfg.draftModel, seconds: (Date.now() - job.at) / 1000 })); continue; }
       if (job.answering || !this.drafts.includes(job)) continue;   /* given up meanwhile */
       job.takenAt = Date.now(); job.round = this.helper?.round ?? null;   /* the round the helper reported as it took the job: its answer says it */
-      const a = job.ask;
-      return { id: job.id, deadlineS: Math.max(1, +this.cfg.draftJobS || 420), facts: draftFacts(a.draft), size: a.size === "2K" ? "2K" : "1K", aspect: typeof a.aspect === "string" && /^\d{1,3}:\d{1,3}$/.test(a.aspect) ? a.aspect : null,
+      const a = job.ask, vote = draftVote(a.draft);
+      return { id: job.id, ...(vote ? { vote } : {}), deadlineS: Math.max(1, +this.cfg.draftJobS || 420), facts: draftFacts(a.draft), size: a.size === "2K" ? "2K" : "1K", aspect: typeof a.aspect === "string" && /^\d{1,3}:\d{1,3}$/.test(a.aspect) ? a.aspect : null,
         name: `${a.sceneId}-${a.floor}-${a.seq}`.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 120),
         photo: { mime: /^image\/[a-z0-9.+-]{1,40}$/i.test(photo.mime) ? photo.mime : "application/octet-stream", data: photo.data.toString("base64") } };
     }
   }
   /** The helper's painting for a taken job (bytes already checked to be PNG or JPEG): saved at the paint target, checked on Foundry, handed in
-      with the round the helper reported when it took the job. */
-  async draftAnswer(job, data, ext) {
+      with the round the helper reported when it took the job. 0.18.0: to an ask that carried a vote the answer says `votes: 3`, or `unvoted`
+      with the fixed word why it is one painting (`how`, the route's; "failed" when the helper gave none or the vote's boxes were refused). */
+  async draftAnswer(job, data, ext, how = null) {
     const cfg = this.cfg, ask = job.ask, model = cfg.draftModel;
     const r = await this.draftClose(job, async () => {
       const seconds = (Date.now() - job.at) / 1000;
@@ -538,7 +554,7 @@ export class Painter {
       catch (e) { this.log("paint", `${ask.sceneId}: the draft painting was saved as ${target.rel}; Foundry didn't answer the check (${e.cause?.code ?? e.name}), so it is kept as painted`); }
       if (chk && !chk.ok) return { failed: `The draft painting was saved as ${target.rel} but Foundry doesn't serve it (Foundry answered ${chk.status}); check foundryDataPath.`, model, seconds };
       /* never a look for a draft, even when the ask carries one */
-      return { path: target.rel, model, cost: 0, costFrom: "draft", seconds, draft: { round: job.round ?? null } };
+      return { path: target.rel, model, cost: 0, costFrom: "draft", seconds, draft: { round: job.round ?? null, ...(ask.draft?.vote ? (how === "voted" ? { votes: 3 } : { unvoted: how ?? "failed" }) : {}) } };
     });
     if (r && !r.result.failed) {
       this.draftPainted++;
@@ -574,10 +590,10 @@ export class Painter {
       }
       const st = this.helperState(), now = Date.now();
       if (st !== "never" && this.foundry.state === "ready") {   /* only telling the module needs Foundry */
-        const key = `${st}|${this.helper.round}`;
+        const key = `${st}|${this.helper.round}|${this.helper.vote}`;
         if (!this.told || this.told.key !== key || now - this.told.at >= 60e3) {
           this.told = { key, at: now };
-          try { await this.foundry.eval(draftSeenIn, { state: st, round: this.helper.round ?? null, at: new Date(this.helper.at).toISOString() }); } catch { /* the page went away: told again later */ this.told = null; }
+          try { await this.foundry.eval(draftSeenIn, { state: st, round: this.helper.round ?? null, at: new Date(this.helper.at).toISOString(), vote: this.helper.vote }); } catch { /* the page went away: told again later */ this.told = null; }
         }
       }
     } finally { this.sweeping = false; }

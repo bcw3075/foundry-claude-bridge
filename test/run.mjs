@@ -11,7 +11,7 @@ import { helperTests } from "./draft-helper.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
-import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask, isDraft, draftFacts, draftWait, Painter } from "../src/painter.mjs";
+import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask, isDraft, draftFacts, draftVote, draftWait, Painter } from "../src/painter.mjs";
 import { verifyDraft, helperKey, bodyHash, refusalLog, pictureSize, pictureTooBig, draftRoutes } from "../src/draft.mjs";
 import { png } from "./stub-comfy.mjs";
 import http from "node:http";
@@ -827,6 +827,18 @@ try {
     const h = await (await fetch(PUB + "/health")).json();
     check("draft: /health says only whether the draft door is on (the helper's state is in foundry_status, behind sign-in)", h.draft === "on" && !JSON.stringify(h).includes(DKEY) && stA.draft.helper.state === "ready", JSON.stringify(h));
     /* the helper polls paused: an ask past its wait is answered with the helper's words */
+    /* 0.18.0: the vote: the helper says it votes; a job carries the cleaned boxes; the answer's path says how it was made */
+    { const V = "{ v: 1, w: 640, h: 512, s: 64, rooms: [[10, 10, 600, 500, 0]], pieces: [[20, 20, 60, 60]], keep: [], lights: [[30, 30]], path: 'C:/x' }";
+      const votes = async (seq, vote, how) => { await dask(seq, `, draft: { setting: 'indoor', vote: ${vote} }`); await waitFor(async () => (await pstat())?.draft?.waiting === 1);
+        const j = (await dpost("/draft/next", { ...take, vote: true })).json?.job, bad = await dpost(`/draft/answer/${j?.id}/elected`, PNG, { type: "image/png" }), a = await dpost(`/draft/answer/${j?.id}${how ? `/${how}` : ""}`, PNG, { type: "image/png" });
+        await waitFor(async () => !!(await bySeq(seq))); return { j, bad: bad.status, a: a.status, d: (await bySeq(seq))?.draft }; };
+      const v1 = await votes(720, V, "voted"), v2 = await votes(721, V, "slow"), v3 = await votes(722, V, null), v4 = await votes(723, "{ v: 1, w: 640, h: 512, s: 64, rooms: [[10, 10, 9999, 500, 0]], pieces: [] }", null), stV = await pstat();
+      check("draft 0.18.0: a vote's boxes reach the helper cleaned (an extra key dropped, a box outside the picture drops the vote); the answer says votes 3, or unvoted and the word; an unknown word is 400 and the job stays; status says the helper votes",
+        JSON.stringify(v1.j?.vote) === '{"v":1,"w":640,"h":512,"s":64,"rooms":[[10,10,600,500,0]],"pieces":[[20,20,60,60]],"keep":[],"lights":[[30,30]]}' && !("vote" in v1.j.facts) && v1.bad === 400 && v1.a === 200 && v1.d?.votes === 3 && v1.d.round === "r7" && !v1.d.unvoted
+        && v2.d?.unvoted === "slow" && !v2.d.votes && v3.d?.unvoted === "failed" && !("vote" in v4.j) && v4.d?.unvoted === "failed" && stV.draft.helper.votes === true, JSON.stringify({ v1: { ...v1, j: v1.j?.vote }, v2: v2.d, v3: v3.d, v4: v4.d, h: stV.draft.helper }));
+      const ok = { v: 1, w: 64, h: 64, s: 64, rooms: [[0, 0, 64, 64, 0]], pieces: [] }, bads = [null, [], { ...ok, v: 2 }, { ...ok, s: 32 }, { ...ok, w: 9000 }, { ...ok, w: 8000, h: 8000 }, { ...ok, rooms: [] }, { ...ok, rooms: [[0, 0, 64, 64]] }, { ...ok, rooms: [[0, 0, 64.5, 64, 0]] }, { ...ok, rooms: [["0", 0, 64, 64, 0]] }, { ...ok, rooms: [[9, 0, 9, 64, 0]] },
+        { ...ok, pieces: Array(601).fill([0, 0, 9, 9]) }, { ...ok, pieces: "x" }, { ...ok, lights: [[65, 0]] }, { ...ok, keep: [[-1, 0, 9, 9]] }];
+      check("draft 0.18.0: draftVote takes whole numbers inside the picture and nothing else", !!draftVote({ vote: ok }) && bads.every(b => draftVote({ vote: b }) === null) && draftVote({}) === null && draftVote(null) === null, JSON.stringify(bads.map(b => !!draftVote({ vote: b })))); }
     await dpost("/draft/next", { state: "paused", round: "r7", why: "the owner is playing\u0007", take: true });
     await dask(702, ", draftWaitS: 2"); await waitFor(async () => !!(await bySeq(702)), 40);
     const r702 = await bySeq(702);

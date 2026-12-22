@@ -8,6 +8,8 @@ import crypto from "node:crypto";
 import express from "express";
 
 const STATES = ["ready", "busy", "paused"];
+/* 0.18.0: how a painting whose ask carried a vote was made: voted from three, or one painting and why (the last part of the answer's path) */
+const HOWS = ["voted", "failed", "slow", "busy", "nofloor"];
 /* the DER head of an Ed25519 SubjectPublicKeyInfo, before the raw 32 bytes */
 const SPKI_ED25519 = Buffer.from("302a300506032b6570032100", "hex");
 const keys = new Map();
@@ -111,7 +113,7 @@ export function cleanRound(v) {
 /** The helper's words (why it is busy or stopped), printable and at most `n` characters. */
 export function cleanWhy(v, n = 120) { return typeof v === "string" ? v.replace(/[^\x20-\x7e\u00a0-\uffff]/g, " ").replace(/\s+/g, " ").trim().slice(0, n) : ""; }
 
-/** Adds the three routes to `app` (only called when cfg.draftPainter is true). First, on any request: the raw address must be /draft/ and at
+/** Adds the routes to `app` (only called when cfg.draftPainter is true). First, on any request: the raw address must be /draft/ and at
     most 200 of [A-Za-z0-9_/-] (400; a query string or a malformed percent-escape never reaches route matching). Then on each route: the signature
     from the headers alone (401; a bad one never reads a body), the body (capped), its sha256 against x-draft-hash (401), then the work. Every
     refusal (400, 401, 404, 413, 415) is counted, logged only through the throttled `note`, and closes the connection. */
@@ -144,7 +146,7 @@ export function draftRoutes(app, cfg, painter, log) {
 
   router.post("/next", signed, raw("16kb"), hashed, async (req, res) => {
     const b = json(req); if (!b || !STATES.includes(b.state)) return refuse(req, res, "not a poll", 400);
-    painter.draftSeen(b.state, cleanRound(b.round), cleanWhy(b.why));
+    painter.draftSeen(b.state, cleanRound(b.round), cleanWhy(b.why), b.vote === true);
     /* a job handed out on a connection that closed before the answer was fully written goes back to waiting (unless it is being answered) */
     let given = null;
     res.on("close", () => { if (given && !res.writableFinished) painter.draftUntake(given); });
@@ -154,12 +156,14 @@ export function draftRoutes(app, cfg, painter, log) {
     res.json({ waiting: painter.draftWaiting(), job });
   });
   /* the job's id is in the path (signed); the round is the one the helper reported when it took the job */
-  router.post("/answer/:job", signed, raw(`${Math.max(1, Math.min(200, +cfg.draftMaxMB || 20))}mb`), hashed, async (req, res) => {
+  /* 0.18.0: a job with a vote is answered at /answer/<job>/<how>, one of HOWS; the plain path is any other job's, and an older helper's */
+  router.post(["/answer/:job", "/answer/:job/:how"], signed, raw(`${Math.max(1, Math.min(200, +cfg.draftMaxMB || 20))}mb`), hashed, async (req, res) => {
     const job = painter.draftTaken(jobId(req.params.job)); if (!job) return refuse(req, res, "no such job", 404);
+    const how = req.params.how ?? null; if (how !== null && !HOWS.includes(how)) return refuse(req, res, "not a way a painting is made", 400);
     const b = req.rawBody, png = b.length > 8 && b.subarray(0, 8).equals(PNG_SIG), jpg = b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
     if (!png && !jpg) return refuse(req, res, "not a PNG or JPEG", 415);
     const big = pictureTooBig(b); if (big) return refuse(req, res, `the picture: ${big}`, 415, "picture size refused");
-    res.json({ ok: await painter.draftAnswer(job, b, png ? "png" : "jpg") });
+    res.json({ ok: await painter.draftAnswer(job, b, png ? "png" : "jpg", how) });
   });
   router.post("/fail", signed, raw("16kb"), hashed, async (req, res) => {
     const b = json(req); if (!b) return refuse(req, res, "not a failure note", 400);

@@ -1,0 +1,4 @@
+# What vote.py needs, at the versions it was tried with: python -m pip install -r requirements-vote.txt
+# (it needs numpy and Pillow too: the painter's own Python has them already, and they are left at its versions)
+scipy==1.18.1
+PyMaxflow==1.3.2
