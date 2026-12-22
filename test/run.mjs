@@ -958,6 +958,11 @@ try {
         held3 && /took too long \(no painting in 3 s\)/.test(r25?.failed ?? "") && mid3 && /^The draft painter on the PC is away \(no answer in 5 s\)\.$/.test(r26?.failed ?? "")
         && !!k3b && /stopped: out of memory/.test(res(w3b, 27)?.failed ?? "") && /no answer in 5 s/.test(res(w3b, 28)?.failed ?? "") && w3b.drafts.length === 0,
         JSON.stringify({ held3, r25, mid3, r26, r27: res(w3b, 27), r28: res(w3b, 28) }));
+      /* 0.18.1: the helper doesn't poll while it paints: a job in its hands counts as being seen, so it isn't called away in the middle of one */
+      const w5 = mk(); w5.drafts.push(job(31, 1000, 5)); w5.draftSeen("ready", 7, "", true); await w5.draftTake(); w5.helper.at = Date.now() - 60e3;
+      const during5 = w5.helperState(); await w5.draftAnswer(w5.drafts[0], png(4, 4), "png"); const after5 = w5.helperState(); w5.draftSeen("ready", 7, "", true);
+      check("draft 0.18.1: a helper that hasn't polled for a minute is still ready while it holds a job, and away once it holds none; seen again, it is ready",
+        during5 === "ready" && after5 === "away" && w5.helperState() === "ready", JSON.stringify({ during5, after5, now: w5.helperState() }));
       /* (4) as before: one ask, no helper, fails after its wait and not before */
       const w4 = mk(); w4.drafts.push(job(29, 3e3, 5)); await w4.draftSweep(); const kept4 = w4.drafts.length === 1; w4.drafts[0].from -= 3e3; w4.drafts[0].at -= 3e3; await w4.draftSweep();
       check("draft 0.16.1: one ask and no helper still fails after its wait, not before", kept4 && /^The draft painter on the PC is away \(no answer in 5 s\)\.$/.test(res(w4, 29)?.failed ?? ""), JSON.stringify(w4.ans)); }

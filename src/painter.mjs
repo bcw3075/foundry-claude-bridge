@@ -470,8 +470,13 @@ export class Painter {
      the Google key, calls Google, or touches the ledger, the hour's guard, the day's ceiling or the spend. A job not taken within its wait (counted
      only while no job is taken, from the ask or the last painting handed in, whichever is later; 0.16.1), or taken and not answered within draftJobS, is answered failed in words with `draft.away`. Held asks are passed to the module as skipped, and
      `busy` is never held while one waits, so paid asks and other draft asks keep flowing. ---------- */
-  /** The helper as last seen: "never", "away" (no poll for draftSeenS), or the state it reported. */
-  helperState() { if (!this.helper) return "never"; return Date.now() - this.helper.at > Math.max(1, +this.cfg.draftSeenS || 20) * 1000 ? "away" : this.helper.state; }
+  /** The helper as last seen: "never", "away" (no poll for draftSeenS and no job in its hands), or the state it reported. */
+  helperState() {
+    if (!this.helper) return "never";
+    /* 0.18.1: it doesn't poll while it paints, so a job it holds (at most draftJobS, see draftSweep) counts as being seen */
+    if (this.drafts.some(j => j.takenAt && !j.answering)) return this.helper.state;
+    return Date.now() - this.helper.at > Math.max(1, +this.cfg.draftSeenS || 20) * 1000 ? "away" : this.helper.state;
+  }
   draftWaiting() { return this.drafts.filter(j => !j.takenAt && !j.taking && !j.answering).length; }
   draftSeen(state, round, why, vote = false) { this.helper = { at: Date.now(), state, round, why, vote: vote === true }; }   /* 0.18.0: `vote`, the helper says it can vote between three paintings */
   /** A job the helper has taken and not yet answered, by its id, or null. */
