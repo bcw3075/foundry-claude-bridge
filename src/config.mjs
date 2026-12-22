@@ -104,6 +104,13 @@ const DEFAULTS = {
   /* before launching a world that Foundry will migrate, world_switch has Foundry back it up first (as its setup page does with the box
      ticked) and waits up to this long for the backup, on top of worldSwitchS (0.16.2) */
   worldBackupS: 900,
+  /* Foundry says no world is active while the old world's databases are still closing, and a world launched meanwhile comes up broken (0.19.0):
+     world_switch waits until every database is let go, up to worldCloseS seconds, then worldCloseSettleMs more. Unset, the extra wait is 2 s on
+     Windows and 8 s elsewhere, where a database still held can't be told from a closed one. */
+  worldCloseS: 60,
+  worldCloseSettleMs: null,
+  /* Foundry's own log folder, read after a launch for databases it couldn't open; default: Logs beside foundryDataPath's Data */
+  foundryLogsPath: null,
   /* ---- the painter (0.6.0): paints floors for Angel's Map Generator with the owner's Google image key. It paints only when the key file exists
      (one line, the key; in secrets/ like the admin password). Read only at the moment of a call: never logged, audited, returned or sent anywhere
      but paintUrl. ---- */
@@ -202,6 +209,7 @@ export function loadConfig() {
   cfg.publicUrl = cfg.publicUrl.replace(/\/+$/, "");
   cfg.foundryDataPath = path.resolve(ROOT, cfg.foundryDataPath);
   cfg.foundryBackupsPath = path.resolve(ROOT, cfg.foundryBackupsPath || path.join(cfg.foundryDataPath, "..", "Backups"));
+  cfg.foundryLogsPath = path.resolve(ROOT, cfg.foundryLogsPath || path.join(cfg.foundryDataPath, "..", "Logs"));
   cfg.moduleBackupDir = path.resolve(ROOT, cfg.moduleBackupDir || path.join(cfg.foundryDataPath, "..", "module-backups"));
   cfg.bridgeRoot = path.resolve(ROOT, cfg.bridgeRoot || ".");
   cfg.bridgeBackupDir = path.resolve(ROOT, cfg.bridgeBackupDir || `${cfg.bridgeRoot}-backups`);

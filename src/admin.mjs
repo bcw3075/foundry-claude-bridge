@@ -373,6 +373,80 @@ export class FoundryAdmin {
   }
 }
 
+/* ---------- has the old world really closed, and did the new one open? (0.19.0) ----------
+   Foundry's /api/status drops the world as soon as it is asked to shut down, while its databases are still closing. A world launched then
+   comes up with databases that say "Database is not open" (seen live 2026-12-22: the world ran, its actors couldn't be read, and the switch
+   was called good). Both questions are answered from files, reading only. */
+
+/** The LOCK files of every database Foundry may have open: each world's own (data/ and its compendiums) and the compendiums of the systems and
+    modules. All of them, because Foundry's closing ends with a sweep that closes whatever is open at that moment, so the last one counts, and
+    because the world being closed can't be named once no world runs. [{ name, file }] */
+export function databaseLocks(cfg) {
+  const out = [], data = cfg.foundryDataPath, dirs = d => { try { return fs.readdirSync(d).filter(n => { try { return fs.statSync(path.join(d, n)).isDirectory(); } catch { return false; } }); } catch { return []; } };   /* a linked folder counts */
+  const packs = (kind, id) => {
+    let m; try { m = parseJson(fs.readFileSync(path.join(data, `${kind}s`, id, `${kind}.json`))); } catch { return; }
+    for (const p of Array.isArray(m.packs) ? m.packs : []) {
+      const rel = String(p?.path || (p?.name ? `packs/${p.name}` : "")).replace(/\.db$/, "");
+      if (rel) out.push({ name: `${id}/${path.basename(rel)}`, file: path.join(data, `${kind}s`, id, rel, "LOCK") });
+    }
+  };
+  for (const id of dirs(path.join(data, "worlds"))) {
+    for (const n of dirs(path.join(data, "worlds", id, "data"))) out.push({ name: `${id}/${n}`, file: path.join(data, "worlds", id, "data", n, "LOCK") });
+    packs("world", id);
+  }
+  for (const id of dirs(path.join(data, "systems"))) packs("system", id);
+  for (const id of dirs(path.join(data, "modules"))) packs("module", id);
+  return out;
+}
+
+/** Is a database still held? While one is open its LOCK is opened for no one else on Windows, so opening it (to read, for an instant) fails with
+    EBUSY. No such file: not open. A file this account may not read says nothing about Foundry: "unreadable". Any other failure counts as held.
+    Only for when no world runs: the instant could trip Foundry opening the same database. */
+export function lockHeld(file) {
+  try { fs.closeSync(fs.openSync(file, "r")); return false; } catch (e) { return e.code === "ENOENT" || e.code === "ENOTDIR" ? false : e.code === "EACCES" || e.code === "EPERM" ? "unreadable" : true; }
+}
+
+/** Wait until every database is let go, twice in a row, then a moment more (Foundry's last sweep). { closed, atFirst, still: [names], unreadable: [names], seconds } */
+export async function databasesClosed(cfg, ms) {
+  const t0 = Date.now(), locks = databaseLocks(cfg), sleep = n => new Promise(r => setTimeout(r, n)), look = () => locks.filter(l => lockHeld(l.file) === true);
+  let held = look(), free = held.length ? 0 : 1; const atFirst = held.length;
+  while (free < 2 && Date.now() - t0 < ms) { await sleep(500); held = look(); free = held.length ? 0 : free + 1; }
+  if (free >= 2) await sleep(cfg.worldCloseSettleMs ?? (process.platform === "win32" ? 2000 : 8000));
+  return { closed: free >= 2, atFirst, still: held.map(l => l.name), unreadable: locks.filter(l => lockHeld(l.file) === "unreadable").map(l => l.name), seconds: Math.round((Date.now() - t0) / 100) / 10 };
+}
+
+/** What Foundry writes to its log from now on. Its debug log has every line; the error log only the failures, so it is used only when alone. */
+export class FoundryLog {
+  constructor(cfg) { this.dir = cfg.foundryLogsPath; this.start = new Map(this.files().map(f => [f, this.size(f)])); }
+  files() { let all; try { all = fs.readdirSync(this.dir).filter(f => /\.log$/i.test(f)).sort(); } catch { return []; } const debug = all.filter(f => /^debug/i.test(f)); return debug.length ? debug : all; }
+  size(f) { try { return fs.statSync(path.join(this.dir, f)).size; } catch { return 0; } }
+  /** The text added since, at most the last 8 MB of each file. */
+  text() {
+    let out = "";
+    for (const f of this.files()) {
+      const end = this.size(f); let from = this.start.get(f) ?? 0; if (end < from) from = 0; if (end <= from) continue;
+      from = Math.max(from, end - 8 * 1024 * 1024);
+      try { const fd = fs.openSync(path.join(this.dir, f), "r"), b = Buffer.alloc(end - from); try { out += b.toString("utf8", 0, fs.readSync(fd, b, 0, b.length, from)) + "\n"; } finally { fs.closeSync(fd); } } catch { /* being rotated */ }
+    }
+    return out;
+  }
+}
+
+/** What a stretch of Foundry's log says about its databases: broken (unusable until a full relaunch), pending (failed to open, and Foundry's own
+    repair hasn't brought it back yet), repaired (it opened after all), unnamed (failures that name none), launched. */
+export function databaseFaults(text) {
+  const broken = new Set(), failed = new Set(), repaired = new Set(); let unnamed = 0;
+  for (const line of String(text).split(/\r?\n/)) {
+    let m;
+    if ((m = line.match(/Migration failed for database \\?"([^"\\]+)/i)) || (m = line.match(/Database \\?"?([\w.-]+)\\?"? failed migration and cannot be accessed/i))) broken.add(m[1]);
+    else if ((m = line.match(/Failed to connect to database \\?"([^"\\]+)/i))) { failed.add(m[1]); repaired.delete(m[1]); }
+    else if ((m = line.match(/Connected to database \\?"([^"\\]+)/i))) { if (failed.delete(m[1])) repaired.add(m[1]); }
+    else if (/Database is not open/i.test(line)) unnamed++;
+  }
+  const ok = n => !broken.has(n);
+  return { broken: [...broken], pending: [...failed].filter(ok), repaired: [...repaired].filter(ok), unnamed, launched: /Launching World[^\n]*Complete/i.test(text) };
+}
+
 /* ---------- the Foundry desktop app itself (0.5.1): close it and start it on a world, for when the admin password can't be used ---------- */
 
 /** The app's program: foundryExe, or on Windows the .exe in Foundry's default install folder. */
@@ -417,6 +491,9 @@ export async function restartApp(cfg, admin, worldId, ms, { log = () => {}, mark
     if (!gone) {
       st = await state();
       if (st?.active) throw new Error(`The Foundry app didn't close (${r1.out || "no answer"}) and ${st.world} is still running, so it wasn't forced: close Foundry yourself, then call again.`);
+      /* no world running isn't yet no database open: a forced end while they close could leave one half-written (0.19.0) */
+      const c = await databasesClosed(cfg, Math.max(5000, Math.min(30000, left() - 60000)));
+      if (!c.closed) throw new Error(`The Foundry app didn't close (${r1.out || "no answer"}) and is still closing its databases (${c.still.slice(0, 8).join(", ")}), so it wasn't forced. Give it a minute; if Foundry has closed by then, start it yourself, else call again.`);
       const r2 = await close(true);
       gone = await admin.until(async () => !(await state()), 10000);
       if (!gone) throw new Error(`The Foundry app didn't close, even forced (${r2.out || r1.out || "no answer"}).`);
@@ -425,6 +502,7 @@ export async function restartApp(cfg, admin, worldId, ms, { log = () => {}, mark
        (seen live 2026-12-05 with 0.5.1), so wait for them, and force what is left only now that no world runs */
     if (pids) {
       let left2 = await admin.until(async () => (await appPids(cfg, exe, 10000))?.length ? null : true, 20000);
+      if (!left2 && !(await databasesClosed(cfg, Math.max(10000, Math.min(60000, left() - 45000)))).closed) throw new Error("The Foundry app stopped answering but is still closing its databases, so its processes weren't forced to end. Wait until it has closed, then start it yourself: it isn't started again.");
       if (!left2) { await run("taskkill", [...((await appPids(cfg, exe, 10000)) ?? []).flatMap(p => ["/PID", p]), "/T", "/F"], left()); left2 = await admin.until(async () => (await appPids(cfg, exe, 10000))?.length ? null : true, 10000); }
       if (!left2) throw new Error("The Foundry app's processes didn't end.");
     }

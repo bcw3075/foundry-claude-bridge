@@ -143,8 +143,7 @@ export class FoundryClient {
     try {
       browser = await chromium.launch(launchOptions(this.cfg));
       const ctx = await browser.newContext({ viewport: VIEWPORT, ignoreHTTPSErrors: localFoundry(this.cfg.foundryUrl) });
-      const page = await ctx.newPage();
-      if (this.cfg.hideCursor !== false) await page.addInitScript(hideCursorScript);
+      const page = await this.openPage(ctx);
       this.browser = browser; this.page = page;
     } catch (e) {
       await browser?.close().catch(() => {});
@@ -160,13 +159,38 @@ export class FoundryClient {
       this.state = "down"; this.lastError = "the browser closed"; this.log("foundry", "the browser closed: starting it again");
       clearTimeout(this.retry); this.retry = setTimeout(() => this.start().catch(() => {}), 2000);
     });
-    watchConsole(this.page, this.console, this.log, "foundry");
-    this.page.on("crash", () => { this.state = "down"; this.lastError = "page crashed"; });
     this.launched = true;
     if (this.onLaunch) { const f = this.onLaunch; this.onLaunch = null; try { f(); } catch { /* the record can't be written: the launcher counts on */ } }
     this.join().catch(e => this.fail(e));
     return true;
   }
+
+  async openPage(ctx) {
+    const page = await ctx.newPage();
+    if (this.cfg.hideCursor !== false) await page.addInitScript(hideCursorScript);
+    watchConsole(page, this.console, this.log, "foundry");
+    page.on("crash", () => { if (this.page !== page) return; this.state = "down"; this.lastError = "page crashed"; });
+    return page;
+  }
+
+  /** Leave Foundry (0.19.0), also out of a join that is stuck, and stay out until rejoin(): for seeing whether anyone else is connected, and for
+      starting afresh. Never throws. The page is replaced, because a stuck join goes on waiting on its page for up to two minutes. */
+  async leave() {
+    this.held = true;
+    const old = this.page; if (!old) return;
+    await withTimeout(old.evaluate(() => { try { window.game?.socket?.disconnect(); } catch {} }), 3000).catch(() => {});
+    const opening = this.openPage(old.context());
+    const page = await withTimeout(opening, 15000).catch(() => null);
+    this.state = "down";
+    if (!page) { /* no new page: keep the old one, off Foundry, and close the new one should it still come */
+      opening.then(p => p.close()).catch(() => {});
+      await withTimeout(old.goto("about:blank", { timeout: 5000 }), 6000).catch(() => {}); return;
+    }
+    this.page = page;
+    await withTimeout(old.close(), 10000).catch(() => {});
+  }
+  /** Let the watchdog join again after leave(). */
+  rejoin() { this.held = false; }
 
   async stop() {
     this.stopping = true;
@@ -176,8 +200,13 @@ export class FoundryClient {
 
   /** Join the running world as the configured user. */
   async join() {
+    if (this.held) throw new Error("staying out while the world is switched");
     this.state = "joining";
-    const info = await joinWorld(this.page, { foundryUrl: this.cfg.foundryUrl, user: this.cfg.foundryUser, pass: this.cfg.foundryPassword });
+    const page = this.page;
+    let info;
+    try { info = await joinWorld(page, { foundryUrl: this.cfg.foundryUrl, user: this.cfg.foundryUser, pass: this.cfg.foundryPassword }); }
+    catch (e) { if (page !== this.page) return; throw e; }   /* leave() replaced the page: that join is over */
+    if (page !== this.page) return;
     this.state = "ready"; this.lastError = null; this.since = new Date().toISOString();
     this.log("foundry", `joined "${info.world}" as ${info.user} (role ${info.role})`);
     if (info.role < 3) this.log("foundry", "warning: the bridge user is not a GM, most tools will be refused by Foundry");
@@ -197,7 +226,7 @@ export class FoundryClient {
 
   /** Watchdog: notice a restart or a dropped connection and rejoin. */
   async check() {
-    if (!this.page || this.state === "joining" || this.state === "starting") return;
+    if (!this.page || this.held || this.state === "joining" || this.state === "starting") return;
     let alive = false;
     try {
       alive = await withTimeout(this.page.evaluate(() => !!(window.game?.ready && game.socket?.connected && location.pathname.endsWith("/game"))), 10000).catch(() => false);

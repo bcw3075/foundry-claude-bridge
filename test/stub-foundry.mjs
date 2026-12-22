@@ -6,7 +6,7 @@ import path from "node:path";
    and the page records real input (clicks, drags, keys) in window.__stub so the UI tools can be checked. */
 import express from "express";
 
-export function startStub(port = 30999, { backupsDir = null } = {}) {
+export function startStub(port = 30999, { backupsDir = null, foundryDir = null } = {}) {
   const app = express();
   app.use(express.urlencoded({ extended: false }));
   app.use(express.text({ type: "*/*" }));
@@ -15,6 +15,26 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
   const stubAdmin = { signedIn: 0, failed: 0, refusedOrigin: 0, backups: [], launches: [] };
   /* worlds made in an older Foundry: launched from the setup page they migrate; started with --world they leave the app on its setup page */
   const OLD = new Set(["old-world"]);   /* setup sign-ins as Foundry would log them */
+  /* like the real one (2026-12-22): /api/status says no world is active as soon as the shutdown is asked for, while the world's databases are
+     still closing (closeMs). A world launched meanwhile comes up with databases it can't open: its page never gets ready and only Foundry's
+     log says why. A database's LOCK can't be opened while Foundry holds it; here it is a link to itself, which can't be opened either. */
+  const DBS = ["actors", "messages"], SWEEP = 1200, dbs = { failStatus: 0, closeMs: 2500, closing: 0, broken: false, breakNext: false };
+  const lockOf = (id, db) => path.join(foundryDir, "Data", "worlds", id, "data", db, "LOCK");
+  /* a module's compendium is held and let go with them; the last sweep (SWEEP ms after the locks are free) closes whatever is open then */
+  const setLocks = (id, held) => { if (foundryDir) for (const f of [...DBS.map(db => lockOf(id, db)), path.join(foundryDir, "Data", "modules", "packed-mod", "packs", "monsters", "LOCK")]) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.rmSync(f, { force: true }); if (held) fs.symlinkSync(f, f); else fs.writeFileSync(f, ""); } };
+  const foundryLog = (level, message) => { if (!foundryDir) return; const dir = path.join(foundryDir, "Logs"); fs.mkdirSync(dir, { recursive: true }); const line = JSON.stringify({ level, message, timestamp: new Date().toISOString() }) + "\n";
+    fs.appendFileSync(path.join(dir, "debug.2026-12-22.log"), line); if (level === "error") fs.appendFileSync(path.join(dir, "error.2026-12-22.log"), line); };
+  const closeWorld = () => { const id = world.id; world.active = false; online.clear(); setLocks(id, true); dbs.closing = Date.now() + dbs.closeMs + SWEEP; dbs.asked = 0; setTimeout(() => setLocks(id, false), dbs.closeMs); };
+  const openWorld = id => { const early = Date.now() < dbs.closing; dbs.broken = early || dbs.breakNext; dbs.breakNext = false;
+    world = { active: false, id, title: WORLDS[id] };
+    setTimeout(() => {
+      foundryLog("info", 'Connected to database "actors"');
+      foundryLog("error", 'Failed to connect to database "messages": Database is not open'); foundryLog("warn", "Attempting database repair");
+      if (dbs.broken) foundryLog("error", 'Migration failed for database "actors": Error: Database is not open');
+      setLocks(id, true); world.active = true; setTimeout(() => { foundryLog("info", 'Connected to database "messages"'); foundryLog("info", "Launching World | Complete"); }, 1500);
+    }, 1500); };
+  app.post("/stub/db", (req, res) => { if (req.query.breakNext) dbs.breakNext = true; if (req.query.failStatus) dbs.failStatus = Number(req.query.failStatus); if (req.query.closeMs) dbs.closeMs = Number(req.query.closeMs); if (req.query.broken) dbs.broken = req.query.broken === "1"; res.json(dbs); });
+  app.post("/stub/someone", (req, res) => { if (req.query.on === "1") online.add("u1"); else online.delete("u1"); res.json([...online]); });
   const files = new Map();   /* the GitHub stand-in's files (path -> Buffer or string), filled by the test */
   const cookies = req => Object.fromEntries((req.headers.cookie ?? "").split(";").map(c => c.trim().split("=")).filter(c => c[0]));
   const online = new Set();
@@ -85,7 +105,7 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
         handOff:async(c,id,reason,meta)=>{window.__stubApi.handoffs.push({combat:c.id,id,reason,meta});return {state:"requested",handedOff:true}},
         route:{wanted:()=>({ok:true,want:window.__stubApi.want,wake:window.__stubApi.wake,launch:window.__stubApi.launch}),note:async n=>{window.__stubApi.notes.push(n);return n},
           alive:async g=>{window.__stubApi.alives++;return {ok:true}},spend:async(c,u)=>{window.__stubApi.spends.push({combat:c.id,...u});return true}}}}};
-      window.game={ready:true,version:"14.369",paused:false,world:${JSON.stringify({ id: world.id, title: world.title })},system:{id:"pf2e",version:"8.6.1"},
+      window.game={ready:${!dbs.broken},version:"14.369",paused:false,world:${JSON.stringify({ id: world.id, title: world.title })},system:{id:"pf2e",version:"8.6.1"},
         user:Object.assign(users.find(u=>u.id==="${uid}"),{targets:new Set()}),users:Object.assign(coll(users),{activeGM:users[1]}),
         time:{worldTime:12345},modules:Object.assign([{id:"lythara-survey-sheet",version:"0.2.2",active:true,api:{createSheet:async a=>{await new Promise(r=>setTimeout(r,300));return {name:a.name||"Sheet",scene:"s9"}},renderSheet:async(s,o)=>({map:{bytes:1000,fingerprint:1}}),syncExploration:async()=>({harvested:1,restored:[["Village sheet",5]]}),exploredArea:()=>66.29,exportSheet:s=>({ok:true,scene:s.id,fingerprint:-356423167}),applySheet:async d=>({ok:true,sheets:[]})}},encounterBuilder,mapGenerator],{get(id){return this.find(m=>m.id===id)}}),
         settings:{get:(ns,k)=>window.__stubSettings[k]},
@@ -212,7 +232,7 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
     res.json({ results: [{ id: "b1", type: "heading_2", heading_2: { rich_text: [{ plain_text: "The road" }] }, has_children: false }, { id: "b2", type: "paragraph", paragraph: { rich_text: [{ plain_text: "Wolves hunt here at night." }] }, has_children: false }, { id: "tg1", type: "toggle", toggle: { rich_text: [{ plain_text: "Lairs" }] }, has_children: true }], has_more: false }); });
   app.get("/stub/alive", (req, res) => res.json({ alive: world.active, online: [...online].map(id => userNames[id]).concat(world.active && gmOnline ? ["Gamemaster"] : []) }));
   /* Foundry's status and setup routes as the admin tools use them (0.5.0) */
-  app.get("/api/status", (req, res) => !appUp ? res.status(503).send("down") : res.json(world.active ? { active: true, version: "14.369", world: world.id, system: "pf2e", users: online.size } : { active: false, version: "14.369" }));
+  app.get("/api/status", (req, res) => dbs.closing && !world.active && ++dbs.asked > 1 && dbs.failStatus-- > 0 ? res.status(500).send("busy") : !appUp ? res.status(503).send("down") : res.json(world.active ? { active: true, version: "14.369", world: world.id, system: "pf2e", users: online.size } : { active: false, version: "14.369" }));
   /* Foundry 14's origin check on every POST (dist/server/express.mjs): Sec-Fetch-Site must be same-origin, or without it the Origin must be
      its own protocol://host; else 400 before any handler. A browser page sends Origin by itself; Node's fetch sends neither. */
   app.use(["/auth", "/setup", "/join"], (req, res, next) => {
@@ -238,7 +258,7 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
     if (body.action === "worldShutdown") {
       const gm = ["u1", "u2", "u4"].includes(cookies(req).session) && online.has(cookies(req).session);   /* a Gamemaster's own session needs no password */
       if (!gm && body.adminPassword !== ADMIN_PW) return res.redirect("/join");
-      world.active = false; online.clear(); return res.redirect("/");
+      closeWorld(); return res.redirect("/");
     }
     if (world.active) return res.status(400).json({ error: "This request cannot be processed while a World is active." });
     if (cookies(req).admin !== "yes") return res.status(401).json({ error: "You must be authenticated as an administrator." });
@@ -257,15 +277,14 @@ export function startStub(port = 30999, { backupsDir = null } = {}) {
     if (body.action === "launchWorld") {
       if (!WORLDS[body.world]) return res.json({ error: `The world ${body.world} does not exist.` });
       stubAdmin.launches.push({ world: body.world, at: Date.now(), migrated: OLD.has(body.world) }); OLD.delete(body.world);
-      world = { active: false, id: body.world, title: WORLDS[body.world] };
-      setTimeout(() => { world.active = true; }, 1500);
+      openWorld(body.world);
       return res.json({});
     }
     res.status(400).json({ error: "unknown action" });
   });
   /* the desktop app: test/fake-foundry.mjs closes it and starts it with --world */
-  app.post("/stub/app/quit", (req, res) => { appUp = false; world.active = false; online.clear(); res.json({ ok: true }); });
-  app.post("/stub/app/launch", (req, res) => { appUp = true; const id = req.query.world; if (WORLDS[id] && !OLD.has(id)) { world = { active: false, id, title: WORLDS[id] }; setTimeout(() => { world.active = true; }, 1500); } res.json({ ok: true }); });
+  app.post("/stub/app/quit", (req, res) => { appUp = false; if (world.id) setLocks(world.id, false); dbs.closing = 0; world.active = false; online.clear(); res.json({ ok: true }); });
+  app.post("/stub/app/launch", (req, res) => { appUp = true; const id = req.query.world; if (WORLDS[id] && !OLD.has(id)) openWorld(id); res.json({ ok: true }); });
   app.post("/stub/gm", (req, res) => { gmOnline = req.query.on === "1"; res.json({ gmOnline }); });
   app.get("/stub/world", (req, res) => res.json(world));
   app.use("/stub/gh", (req, res) => { const f = files.get(req.path); if (f === undefined) return res.status(404).send("not found"); res.send(f); });

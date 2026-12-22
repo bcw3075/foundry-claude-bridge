@@ -71,8 +71,11 @@ export class SessionManager {
     this.cfg = cfg; this.log = log;
     this.browser = null; this.browserSince = null;
     this.sessions = Object.fromEntries(SESSION_KEYS.map(k => [k, new Session(k, cfg.uiAccounts[k], cfg, log)]));
-    this.watch = setInterval(() => this.check().catch(() => {}), 15000);
+    this.watch = null;   /* runs while there may be a session */
   }
+
+  /** Sessions with a page that may be signed in to Foundry. */
+  get open() { return Object.values(this.sessions).filter(s => s.state !== "stopped").length; }
 
   accountOf(key) { return this.cfg.uiAccounts[key]; }
 
@@ -109,6 +112,7 @@ export class SessionManager {
     if (s.state === "ready") return { ...s.status(), started: false, note: "already running" };
     if (await isOnline(s.name)) throw new Error(`"${s.name}" is already logged in somewhere else (a browser tab, perhaps). Starting a session would log that client out, so it was refused.`);
     await this.launch();
+    if (!this.watch) this.watch = setInterval(() => this.check().catch(() => {}), 15000);   /* stopAll (a world switch) ends it (0.19.0) */
     const info = await s.join(this.browser);
     return { ...s.status(), started: true, role: info.role, world: info.world };
   }
@@ -127,7 +131,7 @@ export class SessionManager {
     return { ...s.status(), stopped: was !== "stopped" };
   }
 
-  async stopAll() { clearInterval(this.watch); for (const k of SESSION_KEYS) await this.stop(k).catch(() => {}); }
+  async stopAll() { clearInterval(this.watch); this.watch = null; for (const k of SESSION_KEYS) await this.stop(k).catch(() => {}); }
 
   /** Mark a session down when its page has left the game (a world restart, a kick); it is not rejoined by itself. */
   async check() {

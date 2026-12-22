@@ -1,4 +1,5 @@
 /* End-to-end test: stub Foundry → bridge → OAuth handshake the way Claude does it → every tool through an MCP client. */
+import { FoundryClient } from "../src/foundry.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,7 +17,7 @@ import { verifyDraft, helperKey, bodyHash, refusalLog, pictureSize, pictureTooBi
 import { png } from "./stub-comfy.mjs";
 import http from "node:http";
 import express from "express";
-import { crc32, readZip, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
+import { crc32, readZip, databaseFaults, databaseLocks, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
 import zlib from "node:zlib";
 import vm from "node:vm";
 
@@ -30,7 +31,7 @@ const cfgPath = path.join(ROOT, "test", ".config.json"); process.env.FOUNDRY_BRI
 const ownCfg = path.join(ROOT, "config.json"), ownBefore = fs.existsSync(ownCfg) ? fs.readFileSync(ownCfg, "utf8") : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", modelsUrl: "http://127.0.0.1:30999/stub/api/v1/models", modelsTickS: 1, apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
-  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2,
+  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2, worldCloseSettleMs: 1500,
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
   paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.8,
@@ -70,7 +71,8 @@ const makeZip = (entries, deflate = true) => {
 };
 
 const results = []; const check = (name, ok, info = "") => { results.push([name, ok, info]); console.log(`${ok ? "PASS" : "FAIL"} ${name}${info ? " — " + info : ""}`); };
-const stub = await startStub(30999, { backupsDir: path.join(fdata, "Backups") });
+fs.mkdirSync(path.join(fdata, "Data", "modules", "packed-mod"), { recursive: true }); fs.writeFileSync(path.join(fdata, "Data", "modules", "packed-mod", "module.json"), JSON.stringify({ id: "packed-mod", version: "1", packs: [{ name: "monsters", path: "packs/monsters" }] }));
+const stub = await startStub(30999, { backupsDir: path.join(fdata, "Backups"), foundryDir: fdata });
 let bridge2 = null;
 const bridge = spawn(process.execPath, ["src/server.mjs"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
 let out = ""; bridge.stdout.on("data", d => { out += d; }); bridge.stderr.on("data", d => { out += d; });
@@ -1050,6 +1052,17 @@ try {
     check("newer models: off with newerModels false or no key; the key is never logged", new ApiWorker({ ...cfgW, newerModels: false }, {}, () => {}, () => {}).models === null && new ApiWorker({ ...cfgW, anthropicApiKey: "" }, {}, () => {}, () => {}).models === null && !logged.join(" ").includes(KEY));
     }
   check("admin: version compare and the secret scrub", newer("14.371", "13.351") && !newer("14.369", "14.369") && newer("14.10", "14.9") && scrub("a pw b pw", "pw") === "a [hidden] b [hidden]");
+  { const L = (...m) => m.map(x => JSON.stringify({ level: "info", message: x, timestamp: "2026-12-22 05:30:00" })).join("\n"), f = databaseFaults(L('Connected to database "effects"', 'Connected to database "actors"',
+      'Failed to connect to database "messages": Database is not open', 'Connected to database "messages"', 'Migration failed for database "effects": Error: Database is not open', "Launching World | Complete", "Database actors failed migration and cannot be accessed."));
+    check("admin: Foundry's log says which databases are unusable and which it repaired (0.19.0)", f.broken.join() === "effects,actors" && f.repaired.join() === "messages" && f.launched
+      && databaseFaults(L('Failed to connect to database "fog": Database is not open')).pending.join() === "fog" && databaseFaults(L("Database is not open")).unnamed === 1 && databaseFaults(L('Connected to database "fog"')).broken.length === 0); }
+  { const f = new FoundryClient({ foundryUser: "x" }, () => {}), gone = []; let late; const ctx = { newPage: () => new Promise((_, no) => { late = no; no(new Error("no page")); }) };
+    f.page = { evaluate: async () => {}, context: () => ctx, goto: async u => { gone.push(u); }, close: async () => { gone.push("closed"); } }; f.state = "joining"; const old = f.page;
+    await f.leave(); const held = f.held; f.rejoin();
+    check("leave() never throws: with no new page the old one goes off Foundry and the bridge can come back (0.19.0)", held && !f.held && f.page === old && f.state === "down" && gone.join() === "about:blank"); }
+  { const d = fs.mkdtempSync(path.join(ROOT, "test", ".data", "locks-")), real = path.join(d, "real"), D = path.join(d, "Data"); fs.mkdirSync(path.join(real, "packs"), { recursive: true }); fs.mkdirSync(path.join(D, "modules"), { recursive: true });
+    fs.writeFileSync(path.join(real, "module.json"), JSON.stringify({ packs: [{ name: "a", path: "packs/a.db" }, { name: "b" }] })); fs.symlinkSync(real, path.join(D, "modules", "m"), "dir");
+    check("admin: the compendiums of a linked module folder are watched too (0.19.0)", databaseLocks({ foundryDataPath: D }).map(l => path.relative(D, l.file).split(path.sep).join("/")).join() === "modules/m/packs/a/LOCK,modules/m/packs/b/LOCK"); fs.rmSync(d, { recursive: true, force: true }); }
   const adminTools = (await client.listTools()).tools.map(t => t.name);
   check("admin tools listed with allowAdmin", adminTools.includes("module_swap") && adminTools.includes("world_switch"));
   const rel = makeZip([{ name: "test-mod/module.json", data: JSON.stringify({ id: "test-mod", version: "0.2.0", manifest: GH + "/test-mod/module.json" }) }, { name: "test-mod/scripts/main.mjs", data: "// 0.2.0\n" }, { name: "test-mod/lang/en.json", data: "{\"a\":1}" }]);
@@ -1187,6 +1200,32 @@ try {
   check("world_switch launches from the setup screen through the sign-in (UTF-8 password file with a BOM, no line end)", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app (closed|restarted)/.test(x.step)), r.text.slice(0, 300));
   r = await sw({ world: "pf2-test", relaunch: true });
   check("world_switch relaunch restarts the running world through the sign-in", r.ok && r.data.changed && r.data.from === "pf2-test" && r.data.to === "pf2-test" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app (closed|restarted)/.test(x.step)), r.text.slice(0, 300));
+  /* 0.19.0: Foundry says "no world" before its databases are closed (seen live 2026-12-22): launching then breaks the new world */
+  const db = q => fetch("http://127.0.0.1:30999/stub/db?" + q, { method: "POST" }).then(x => x.json());
+  check("world_switch waits until the old world's databases are closed before it launches (0.19.0)", r.ok && (await db("")).broken === false && r.data.steps.some(x => /databases closed \(3 were still open/.test(x.step)), r.text.slice(0, 400));
+  check("world_switch says when Foundry repaired a database, without failing for it (0.19.0)", r.ok && r.data.notes?.some(n => /messages/.test(n) && /repair/.test(n)) && !r.data.notes.some(n => /actors/.test(n)), r.text.slice(0, 600));
+  await db("failStatus=1");
+  r = await sw({ world: "pf2-test", relaunch: true });
+  check("world_switch still waits for the databases when a status look fails just after the shutdown (0.19.0)", r.ok && r.data.bridge === "joined" && r.data.steps.some(x => /databases closed \(3/.test(x.step)) && (await db("")).broken === false && (await db("")).failStatus < 1, r.text.slice(0, 500));
+  await db("closeMs=600000"); 
+  r = await sw({ world: "pf2-test", relaunch: true });
+  check("world_switch launches nothing while the databases don't close, and says so (0.19.0)", !r.ok && /still closing/.test(r.text) && /actors/.test(r.text) && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).active === false, r.text);
+  r = await sw({ world: "pf2-test", force: true });
+  check("world_switch with force restarts the app when a database is never let go (0.19.0)", r.ok && r.data.steps.some(x => /app restarted on pf2-test/.test(x.step)) && r.data.notes.some(n => /still held/.test(n)) && r.data.bridge === "joined", r.text.slice(0, 600));
+  await fetch("http://127.0.0.1:30999/stub/app/quit", { method: "POST" }); await db("closeMs=2500"); await db("breakNext=1");
+  await fetch("http://127.0.0.1:30999/stub/app/launch?world=pf2-test", { method: "POST" });
+  for (let i = 0; i < 40; i++) { await new Promise(z => setTimeout(z, 1000)); const o = await (await fetch("http://127.0.0.1:30999/stub/online")).json(); if (o.includes("Angel Bridge")) break; }
+  /* the bridge is now stuck joining a broken world */
+  r = await call("foundry_status"); check("the bridge is stuck joining the broken world (test set-up)", r.data.connected === false && r.data.state === "joining", r.text.slice(0, 200));
+  await fetch("http://127.0.0.1:30999/stub/someone?on=1", { method: "POST" });
+  r = await sw({ world: "pf2-test", relaunch: true });
+  check("world_switch from a stuck bridge still refuses while someone is connected (0.19.0)", !r.ok && /isn't joined/.test(r.text) && /force/.test(r.text) && (await (await fetch("http://127.0.0.1:30999/stub/world")).json()).active === true, r.text);
+  await fetch("http://127.0.0.1:30999/stub/someone?on=0", { method: "POST" });
+  await db("breakNext=1");
+  r = await sw({ world: "pf2-test", relaunch: true });
+  check("world_switch fails plainly when Foundry couldn't open a database, naming it (0.19.0)", !r.ok && /couldn't open/.test(r.text) && /actors/.test(r.text) && !/"messages"|messages,/.test(r.text) && /relaunch: true/.test(r.text), r.text);
+  r = await sw({ world: "pf2-test", relaunch: true });
+  check("world_switch recovers a broken world with no force once nobody is connected, and the bridge joins (0.19.0)", r.ok && r.data.bridge === "joined" && r.data.notes?.some(n => /nobody/.test(n)), r.text.slice(0, 500));
   /* a world from an older Foundry (0.16.2): Foundry won't launch it from the command line, so without the sign-in the switch stops and
      starts the old world again; with it, Foundry backs the world up, then migrates it as it launches */
   put(secretFile, "wrong password\n");

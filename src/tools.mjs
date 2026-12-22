@@ -3,7 +3,7 @@
 import path from "node:path";
 import { z } from "zod";
 import * as ui from "./ui.mjs";
-import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping, folderBytes, freeMBAt } from "./admin.mjs";
+import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping, folderBytes, freeMBAt, databasesClosed, FoundryLog, databaseFaults } from "./admin.mjs";
 import { updateBridge, lastUpdate, isUpdating } from "./update.mjs";
 
 const json = v => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 1) }] });
@@ -64,6 +64,7 @@ async function fightPlanOnce({ combatId, requestId, plan, generation, model, che
 }
 
 /* the MCP server is built fresh for every request, so the running world switch is kept here, once per process */
+let lateLaunch = 0;   /* when a launch last ran out of time: that world may still be loading (0.19.0) */
 let switching = null;
 
 export function registerTools(server, foundry, cfg, audit, sessions = null, worker = null, painter = null, hooks = {}) {
@@ -354,7 +355,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
 
     tool("world_switch", {
       title: "Switch or relaunch the world",
-      description: "Return Foundry to its setup screen and launch a world (by id or title), then wait until the bridge has joined it again. With no world: lists the installed worlds and which one runs. The world already running: refused unless relaunch: true (a relaunch makes Foundry list modules swapped in since). Refused while anyone but the bridge and the owner's own test accounts is online, or while an Encounter Builder monster turn is busy, unless force: true; refused for a world made in an older Foundry (it would be migrated) unless migrate: true; then Foundry backs that world up first (its own Backups folder) and migrates it as it launches. Ends live test sessions first. Takes up to about three minutes; a migration also waits for its backup (up to worldBackupS more), so follow it with world_switch and no world.",
+      description: "Return Foundry to its setup screen and launch a world (by id or title), then wait until the bridge has joined it again. With no world: lists the installed worlds and which one runs. The world already running: refused unless relaunch: true (a relaunch makes Foundry list modules swapped in since). Refused while anyone but the bridge and the owner's own test accounts is online, or while an Encounter Builder monster turn is busy, unless force: true (a bridge that can't join leaves first, and goes on only if Foundry then counts nobody connected); refused for a world made in an older Foundry (it would be migrated) unless migrate: true; then Foundry backs that world up first (its own Backups folder) and migrates it as it launches. Ends live test sessions first. Waits until the old world's databases are closed before launching, and fails, naming them, if Foundry couldn't open one in the new world. Takes up to about three minutes; a migration also waits for its backup (up to worldBackupS more), so follow it with world_switch and no world.",
       inputSchema: {
         world: z.string().min(1).max(120).optional(), relaunch: z.boolean().default(false),
         force: z.boolean().default(false).describe("Switch even with other people online or a monster turn busy: they are disconnected"),
@@ -381,6 +382,22 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       return json({ inProgress: true, to: world, steps: rec.steps, note: "Still switching. Call world_switch with no world to see lastSwitch; it says done, with the result or the error, when it ends." });
     });
 
+    /* The bridge can't join, so it can't read who is online: it leaves, ends its own test sessions, and asks Foundry how many people are
+       connected (/api/status counts them). Answers null when nobody is, for three seconds running, else why not in words. (0.19.0) */
+    const connected = async admin => { const n = (await admin.status(5000).catch(() => null))?.users; return Number.isInteger(n) ? n : null; };
+    const emptied = async (admin, force) => {
+      const count = () => connected(admin);
+      const mine = 1 + (sessions?.open ?? 0), n0 = await count();
+      const why = n0 === null ? "Foundry doesn't say how many are connected" : n0 > mine ? `Foundry counts ${n0} connected, more than the bridge's own ${mine}` : null;
+      if (why && !force) return why;
+      await foundry.leave();   /* forced too: it ends a stuck join */
+      if (why) return why;
+      if (sessions?.open) await within(sessions.stopAll().catch(() => {}), 10000);
+      let zero = 0, n = null;
+      for (let i = 0; i < 15 && zero < 4; i++) { n = await count(); zero = n === 0 ? zero + 1 : 0; if (zero < 4) await new Promise(r => setTimeout(r, 1000)); }
+      return zero >= 4 ? null : `with the bridge gone Foundry still counts ${n ?? "an unknown number"} connected`;
+    };
+
     /* every step takes its time from one budget (worldSwitchS), so the call answers before a client gives up on it */
     const switchWorld = async ({ world, relaunch, force, migrate, backup = true, steps = [] }) => {
       let backupMs = 0;   /* time spent on a pre-migration backup is added to the budget */
@@ -395,6 +412,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       const migrates = !!(st.version && (!w.coreVersion || newer(st.version, w.coreVersion)));
       if (migrates && !migrate)
         throw new Error(`${w.title} was last saved by Foundry ${w.coreVersion ?? "(unknown version)"} and this is ${st.version}: launching it would migrate it (one way). Call again with migrate: true to migrate it; Foundry backs the world up first.`);
+      if (!st.active && !force && Date.now() - lateLaunch < 120000) throw new Error("The last launch hadn't come up when the bridge stopped waiting, and Foundry may still be loading that world. Call again in two minutes, or see foundry_status.");
       /* the password file is read now so a migration that can't work is refused before anything is shut down */
       const pw = readAdminPassword(cfg, { optional: true }), notes = [];
       if (migrates && !pw) throw new Error(`${w.title} needs a migration, which Foundry only starts from its setup page, and there is no admin password file (${cfg.adminPasswordFile}) to sign in there. Nothing was changed.`);
@@ -405,7 +423,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
         const freeMB = freeMBAt(cfg.foundryBackupsPath);
         if (freeMB != null && worldMB != null && freeMB < worldMB * 1.2 + 1024) throw new Error(`Not enough disk space for Foundry's backup of ${w.title} (${worldMB} MB) before its migration: ${freeMB} MB free where ${cfg.foundryBackupsPath} is. Nothing was changed.`);
       }
-      let online = null;
+      let online = null, alone = false;   /* alone: judged by Foundry's count, with the bridge gone */
       if (st.active) {
         const own = new Set([cfg.foundryUser, ...Object.values(cfg.uiAccounts ?? {}), ...(cfg.ownAccounts ?? [])]);
         if (foundry.state === "ready") {
@@ -413,7 +431,12 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
           const people = online.filter(n => !own.has(n)), busy = await foundry.eval(fightBusy, undefined, { timeout: 10000 });
           if (people.length && !force) throw new Error(`Not switching: ${people.join(", ")} ${people.length > 1 ? "are" : "is"} online in ${st.world}. force: true would disconnect them.`);
           if (busy.busy && !force) throw new Error("Not switching: an Encounter Builder monster turn is busy. Wait for it, or force: true.");
-        } else if (!force) throw new Error(`The bridge isn't joined to ${st.world} (${foundry.state}), so it can't see who is online. force: true switches anyway.`);
+        } else {
+          const why = await emptied(admin, force).catch(e => `the bridge couldn't leave (${e.message})`);
+          if (why && !force) { foundry.rejoin(); throw new Error(`The bridge isn't joined to ${st.world} (${foundry.lastError ?? foundry.state}), so it can't see who is online, and ${why}. force: true switches anyway.`); }
+          alone = !why;
+          if (alone) notes.push(`The bridge wasn't joined to ${st.world}, so it left; Foundry then counted nobody connected.`);
+        }
       }
       /* the admin password is used when it works; without it the bridge closes the world as a GM and restarts the app on the new world */
       const mark = what => steps.push({ step: what, s: Math.round((Date.now() - t0) / 100) / 10 });
@@ -425,14 +448,57 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
         if (!st.active || st.world === w.id) return " Foundry is on its setup page with no world running.";
         /* signed in: launch it over HTTP, which closes nothing (a backup Foundry may still be writing goes on) */
         if (signedIn) {
-          try { await admin.launch(st.world, Math.max(30000, Math.min(90000, left() - 10000))); mark(`${st.world} launched again`); return ` ${st.world} was launched again.`; }
+          try { await launch(st.world, () => Math.max(30000, Math.min(90000, left() - 10000))); mark(`${st.world} launched again`); return ` ${st.world} was launched again.`; }
           catch (e) { if (noKill) return ` Launching ${st.world} again failed too (${scrub(e.message, pw)}); Foundry is on its setup page.`; }
         }
-        try { const r = await restartApp(cfg, admin, st.world, Math.max(60000, left() - 10000), { log, mark }); return r.starting ? ` ${st.world} is starting again.` : ` ${st.world} was started again.`; }
+        try { const r = await restart(st.world, Math.max(60000, left() - 10000)); return r.starting ? ` ${st.world} is starting again.` : ` ${st.world} was started again.`; }
         catch (e) { return ` Starting ${st.world} again failed too (${e.message}).`; }
+      };
+      /* Foundry says "no world" before the old one's databases are closed; launching then breaks the new one (0.19.0) */
+      const closed = async () => {
+        const byApp = !migrates && (!pw || force);   /* the app restart can take over: it ends Foundry, and any database it holds with it */
+        const c = await databasesClosed(cfg, Math.max(5000, Math.min(cfg.worldCloseS * 1000, left() - (byApp ? 90000 : 60000))));
+        const names = `${c.still.slice(0, 8).join(", ")}${c.still.length > 8 ? ` and ${c.still.length - 8} more` : ""}`;
+        if (!c.closed && byApp) { notes.push(`These databases were still held after ${c.seconds} s, so the app was restarted instead: ${names}.`); return false; }
+        if (!c.closed) throw new Error(`Foundry is still closing ${st.active ? st.world : "a world"}'s databases after ${c.seconds} s (${names}), so nothing was launched. Call world_switch again in a minute${migrates ? "" : "; if it keeps saying this, force: true restarts the Foundry app instead"}.`);
+        if (c.unreadable.length) notes.push(`These databases' LOCK files can't be read by the bridge, so whether they had closed is unknown: ${c.unreadable.slice(0, 8).join(", ")}.`);
+        if (c.atFirst || st.active) mark(`databases closed (${c.atFirst} were still open, ${c.seconds} s)`);
+        return true;
+      };
+      /* every launch over HTTP goes through here, so none can happen while a database is still closing */
+      let shut = false, flog = new FoundryLog(cfg);   /* the log is read from the launch on: an old broken world's lines don't count */
+      const launch = async (id, ms) => {
+        if (!shut && !(await closed())) throw new Error("the databases of the last world are still held");
+        shut = false; flog = new FoundryLog(cfg);
+        try { await admin.launch(id, Math.max(15000, ms())); } catch (e) { if (!/^Foundry couldn't launch/.test(e.message)) lateLaunch = Date.now(); throw e; }
+      };
+      const restart = async (id, ms) => {
+        flog = new FoundryLog(cfg);
+        /* once the app has closed, the old world's last lines don't count */
+        const r = await restartApp(cfg, admin, id, ms, { log, mark: x => { mark(x); if (x === "the Foundry app closed") flog = new FoundryLog(cfg); } });
+        if (r.starting) lateLaunch = Date.now();
+        return r;
+      };
+      /* someone may have joined since the count was zero */
+      const stillAlone = async () => {
+        if (force || !st.active) return;
+        const most = alone ? 0 : online?.length ?? 0;   /* the bridge's own and the owner's accounts, when it could read them */
+        const now = await admin.until(async () => ({ s: await admin.status(5000) }), 10000);
+        if (!now) throw new Error(`Foundry stopped answering, so whether someone has connected to ${st.world} couldn't be checked; it wasn't closed.`);
+        if (now.s.active && !(now.s.users <= most)) throw new Error(`Someone connected to ${st.world} just now, so it wasn't closed. force: true would disconnect them.`);
+      };
+      /* what Foundry's log says about the databases of the world just launched; throws when one can't be used. One it is still repairing gets
+         until ms are over; `last`: after that it counts as unusable */
+      const opened = async (ms, last = false) => {
+        let f = databaseFaults(flog.text());
+        for (const end = Date.now() + ms; (!f.launched || f.pending.length) && !f.broken.length && Date.now() < end;) { await new Promise(r => setTimeout(r, 1000)); f = databaseFaults(flog.text()); }
+        const bad = [...f.broken, ...(last ? f.pending : [])];
+        if (bad.length) throw new Error(`${w.id} is running, but Foundry couldn't open ${bad.length > 1 ? "these databases" : "this database"} of it: ${bad.join(", ")} (from Foundry's own log). The world can't be used like this. ${migrates ? "It was being migrated: look at Foundry's log before anything else" + (backup ? "; its backup is in Foundry's Backups folder." : ".") : "Its files may be fine: world_switch with relaunch: true closes it fully and opens it again. If that fails the same way, stop and look at Foundry's log."}`);
+        return f;
       };
       try {
         if (st.active) {
+          await stillAlone();
           const gm = foundry.state === "ready" ? await foundry.eval(() => (typeof game.user.hasRole === "function" ? game.user.hasRole("GAMEMASTER") : game.user.role >= 4), undefined, { timeout: 5000 }).catch(() => false) : false;
           if (gm) {
             /* what Game#shutDown sends, from the bridge's own page (its session is a Gamemaster's): no password needed */
@@ -446,8 +512,11 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
           } else mark(`${st.world} left running: the app restart closes it`);
           if (sessions) { await within(sessions.stopAll().catch(() => {}), 10000); mark("test sessions ended"); }
         }
+        /* decided once: a status that fails for a moment is asked again, never read as "still running" and then as "closed" */
+        const now = await admin.until(async () => ({ s: await admin.status(5000) }), 20000), down = !!now && !now.s.active;
+        if (down) shut = await closed();
         let launched = false, starting = false;
-        if (pw && !(await admin.status(5000).catch(() => ({ active: true }))).active) {
+        if (pw && shut) {
           try { await admin.auth(pw); mark("signed in to setup"); }
           catch (e) { notes.push(`${scrub(e.message, pw)}${migrates ? "" : " So the app was restarted instead."}`); }
           if (steps.some(x => x.step === "signed in to setup")) {
@@ -459,10 +528,12 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
               mark(`${w.id} backed up by Foundry (${bk.id}, ${bk.seconds} s)`);
             } else if (migrates) mark(`no backup of ${w.id} (backup: false)`);
             if (left() < 30000) throw new Error(`Out of time before the launch; ${w.title} was not launched.${await putBack({ signedIn: true })}`);
-            try { await admin.launch(w.id, left() - 25000); }
+            try { await launch(w.id, () => left() - 25000); }
             catch (e) {
               /* Foundry answered a refusal: nothing launched, so put the old world back; a timeout may be a long migration still going */
               if (/^Foundry couldn't launch/.test(e.message)) throw new Error(`${e.message}${await putBack({ signedIn: true })}`);
+              const f = databaseFaults(flog.text());
+              if (f.broken.length || f.pending.length) e.message += ` Foundry's log says it couldn't open: ${[...f.broken, ...f.pending].join(", ")}.`;
               throw new Error(migrates ? `${e.message} Foundry may still be migrating it: check with world_switch and no world, or foundry_status, before trying again.` : e.message);
             }
             mark(`${w.id} running${migrates ? ` (migrated from ${w.coreVersion})` : ""}`); launched = true;
@@ -472,11 +543,14 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
            so restarting the app can't do this one: stop with the reason instead */
         if (!launched && migrates) throw new Error(`${w.title} needs a migration, which Foundry only starts from its setup page, and the bridge ${steps.some(x => x.step === "signed in to setup") || notes.some(n => /^Foundry (refused|is refusing|didn't open|signs)|^This Foundry/.test(n)) ? "couldn't sign in there" : "couldn't get Foundry back to that page"}.${notes.length ? " " + notes.splice(0).join(" ") : ""}${await putBack()}`);
         if (!launched) {
-          const r = await restartApp(cfg, admin, w.id, left() - 20000, { log, mark });
+          if (!down) await stillAlone();
+          const r = await restart(w.id, left() - 20000);
           if (r.starting) starting = true; else mark(`the app restarted on ${w.id}`);
         }
         if (starting) return { changed: true, from: st.active ? st.world : null, to: w.id, title: w.title, bridge: foundry.state, starting: true, seconds: Math.round((Date.now() - t0) / 1000), steps,
           note: `The app is still starting ${w.id}; foundry_status shows when the bridge has joined. Don't call world_switch again meanwhile.`, ...(notes.length ? { notes } : {}) };
+        const seen = await opened(Math.max(0, Math.min(20000, left() - 40000)));
+        foundry.rejoin();
         /* joined means the bridge's page is live in the new world: socket connected, on /game, that world's id */
         const live = () => foundry.eval(() => ({ id: game.world.id, live: !!(game.socket?.connected && location.pathname.endsWith("/game")) }), undefined, { timeout: 5000 }).catch(() => null);
         const joined = await admin.until(async () => {
@@ -487,10 +561,16 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
           return !!(again?.live && again.id === w.id);
         }, Math.max(0, left() - 5000));
         if (joined) mark("bridge joined");
+        const after = await opened(seen.launched && !seen.pending.length && !databaseFaults(flog.text()).pending.length ? 0 : Math.max(5000, Math.min(20000, left())), true);
+        if (!after.launched) notes.push(`Foundry's log (${cfg.foundryLogsPath}) didn't show the launch, so whether every database opened couldn't be checked.`);
+        else mark("every database opened");
+        if (after.unnamed) notes.push(`Foundry's log also says "Database is not open" ${after.unnamed} time${after.unnamed > 1 ? "s" : ""} without naming one: check the world before relying on it.`);
+        if (after.repaired.length) notes.push(`Foundry couldn't open ${after.repaired.join(", ")} at first, repaired ${after.repaired.length > 1 ? "them" : "it"} and then could.`);
         log("admin", `world_switch: ${st.active ? st.world : "setup"} -> ${w.id}${joined ? "" : " (bridge not joined yet)"}`);
         return { changed: true, from: st.active ? st.world : null, to: w.id, title: w.title, bridge: joined ? "joined" : foundry.state, seconds: Math.round((Date.now() - t0) / 1000), steps,
-          ...(online ? { onlineBefore: online } : {}), ...(joined ? {} : { note: "Foundry is up; the bridge's watchdog joins within about 15 s." }), ...(notes.length ? { notes } : {}) };
+          ...(online ? { onlineBefore: online } : {}), ...(joined ? {} : { note: `Foundry is up, but the bridge hasn't joined yet (${foundry.lastError ?? foundry.state}); it keeps trying. Check foundry_status before using the world.` }), ...(notes.length ? { notes } : {}) };
       } catch (e) { throw new Error(scrub(e.message, pw) + (notes.length ? ` ${notes.join(" ")}` : "") + (steps.length ? ` (done before that: ${steps.map(s => s.step).join(", ")})` : "") + (steps.some(x => x.step === "the Foundry app closed") && !steps.some(x => /app started/.test(x.step)) ? " Foundry is closed: start it yourself." : "")); }
+      finally { foundry.rejoin(); }
     };
   }
 
