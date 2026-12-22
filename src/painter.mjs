@@ -473,11 +473,14 @@ export class Painter {
   /** The helper as last seen: "never", "away" (no poll for draftSeenS and no job in its hands), or the state it reported. */
   helperState() {
     if (!this.helper) return "never";
-    /* 0.18.1: it doesn't poll while it paints, so a job it holds (at most draftJobS, see draftSweep) counts as being seen */
-    if (this.drafts.some(j => j.takenAt && !j.answering)) return this.helper.state;
+    /* 0.18.1: it doesn't poll while it paints, so a job it holds (at most draftJobS, see draftSweep) counts as being seen; 0.18.2: until its
+       answer is handed in, and an answer or a job given up is itself a sign of it (`draftHeard`), so it isn't away until its next poll */
+    if (this.drafts.some(j => j.takenAt)) return this.helper.state;
     return Date.now() - this.helper.at > Math.max(1, +this.cfg.draftSeenS || 20) * 1000 ? "away" : this.helper.state;
   }
   draftWaiting() { return this.drafts.filter(j => !j.takenAt && !j.taking && !j.answering).length; }
+  /** 0.18.2: the helper sent an answer or gave a job up: it is there, in the state it last said. */
+  draftHeard() { if (this.helper) this.helper.at = Date.now(); }
   draftSeen(state, round, why, vote = false) { this.helper = { at: Date.now(), state, round, why, vote: vote === true }; }   /* 0.18.0: `vote`, the helper says it can vote between three paintings */
   /** A job the helper has taken and not yet answered, by its id, or null. */
   draftTaken(id) { return id ? this.drafts.find(j => j.id === id && j.takenAt && !j.answering) ?? null : null; }
@@ -545,7 +548,7 @@ export class Painter {
   /** The helper's painting for a taken job (bytes already checked to be PNG or JPEG): saved at the paint target, checked on Foundry, handed in
       with the round the helper reported when it took the job. 0.18.0: to an ask that carried a vote the answer says `votes: 3`, or `unvoted`
       with the fixed word why it is one painting (`how`, the route's; "failed" when the helper gave none or the vote's boxes were refused). */
-  async draftAnswer(job, data, ext, how = null) {
+  async draftAnswer(job, data, ext, how = null) { this.draftHeard();
     const cfg = this.cfg, ask = job.ask, model = cfg.draftModel;
     const r = await this.draftClose(job, async () => {
       const seconds = (Date.now() - job.at) / 1000;
@@ -569,7 +572,7 @@ export class Painter {
     return !!r && !r.result.failed && !r.res?.error;
   }
   /** The helper gave a taken job up (/draft/fail). */
-  async draftGaveUp(job, why, state) {
+  async draftGaveUp(job, why, state) { this.draftHeard();
     return this.draftClose(job, async () => ({ failed: `The draft painter on the PC stopped${why ? `: ${why}` : "."}`, model: this.cfg.draftModel, seconds: (Date.now() - job.at) / 1000, draft: { away: true, state: state ?? this.helperState() } }));
   }
   /* each tick, not held by a painting: jobs past their wait or draftJobS are answered failed, and the module is told how the helper stands
