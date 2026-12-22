@@ -21,7 +21,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
   const DBS = ["actors", "messages"], SWEEP = 1200, dbs = { failStatus: 0, closeMs: 2500, closing: 0, broken: false, breakNext: false };
   const lockOf = (id, db) => path.join(foundryDir, "Data", "worlds", id, "data", db, "LOCK");
   /* a module's compendium is held and let go with them; the last sweep (SWEEP ms after the locks are free) closes whatever is open then */
-  const setLocks = (id, held) => { if (foundryDir) for (const f of [...DBS.map(db => lockOf(id, db)), path.join(foundryDir, "Data", "modules", "packed-mod", "packs", "monsters", "LOCK")]) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.rmSync(f, { force: true }); if (held) fs.symlinkSync(f, f); else fs.writeFileSync(f, ""); } };
+  const setLocks = (id, held) => { if (foundryDir) for (const f of [...DBS.map(db => lockOf(id, db)), path.join(foundryDir, "Data", "modules", "packed-mod", "packs", "monsters", "LOCK")]) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.rmSync(f, { force: true }); if (held && !dbs.noLocks) fs.symlinkSync(f, f); else fs.writeFileSync(f, ""); } };
   const foundryLog = (level, message) => { if (!foundryDir) return; const dir = path.join(foundryDir, "Logs"); fs.mkdirSync(dir, { recursive: true }); const line = JSON.stringify({ level, message, timestamp: new Date().toISOString() }) + "\n";
     fs.appendFileSync(path.join(dir, "debug.2026-12-22.log"), line); if (level === "error") fs.appendFileSync(path.join(dir, "error.2026-12-22.log"), line); };
   const closeWorld = () => { const id = world.id; world.active = false; online.clear(); setLocks(id, true); dbs.closing = Date.now() + dbs.closeMs + SWEEP; dbs.asked = 0; setTimeout(() => setLocks(id, false), dbs.closeMs); };
@@ -33,7 +33,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
       if (dbs.broken) foundryLog("error", 'Migration failed for database "actors": Error: Database is not open');
       setLocks(id, true); world.active = true; setTimeout(() => { foundryLog("info", 'Connected to database "messages"'); foundryLog("info", "Launching World | Complete"); }, 1500);
     }, 1500); };
-  app.post("/stub/db", (req, res) => { if (req.query.breakNext) dbs.breakNext = true; if (req.query.failStatus) dbs.failStatus = Number(req.query.failStatus); if (req.query.closeMs) dbs.closeMs = Number(req.query.closeMs); if (req.query.broken) dbs.broken = req.query.broken === "1"; res.json(dbs); });
+  app.post("/stub/db", (req, res) => { if (req.query.breakNext) dbs.breakNext = true; if (req.query.noLocks) dbs.noLocks = req.query.noLocks === "1"; if (req.query.failStatus) dbs.failStatus = Number(req.query.failStatus); if (req.query.closeMs) dbs.closeMs = Number(req.query.closeMs); if (req.query.broken) dbs.broken = req.query.broken === "1"; res.json(dbs); });
   app.post("/stub/someone", (req, res) => { if (req.query.on === "1") online.add("u1"); else online.delete("u1"); res.json([...online]); });
   const files = new Map();   /* the GitHub stand-in's files (path -> Buffer or string), filled by the test */
   const cookies = req => Object.fromEntries((req.headers.cookie ?? "").split(";").map(c => c.trim().split("=")).filter(c => c[0]));

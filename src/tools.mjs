@@ -3,7 +3,7 @@
 import path from "node:path";
 import { z } from "zod";
 import * as ui from "./ui.mjs";
-import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping, folderBytes, freeMBAt, databasesClosed, FoundryLog, databaseFaults } from "./admin.mjs";
+import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping, folderBytes, freeMBAt, databasesClosed, locksSeen, FoundryLog, databaseFaults } from "./admin.mjs";
 import { updateBridge, lastUpdate, isUpdating } from "./update.mjs";
 
 const json = v => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 1) }] });
@@ -313,15 +313,16 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     const log = (area, msg) => foundry.log?.(area, msg);
     tool("module_swap", {
       title: "Swap in a module release",
-      description: "Replace an installed module's folder with a release: downloads the module's manifest (default: the manifest URL in its installed module.json) or a zip, only from the sources in config.json; backs the old folder up beside Foundry's Data folder; writes every file over the old one; removes files the release no longer has (clean: false keeps them); reads every file back and compares it with the zip by sha256. Only from the module's own repo (main branch or a release) when its installed manifest is on GitHub. sha256 is required (a dryRun reports it): only the zip with that hash is installed. dryRun: check and report, change nothing. Pages run the new files once they reload; Foundry lists the new version after a world relaunch (world_switch with relaunch: true).",
+      description: "Replace an installed module's folder with a release: downloads the module's manifest (default: the manifest URL in its installed module.json) or a zip, only from the sources in config.json; backs the old folder up beside Foundry's Data folder; writes every file over the old one; removes files the release no longer has (clean: false keeps them); reads every file back and compares it with the zip by sha256. Only from the module's own repo (main branch or a release) when its installed manifest is on GitHub. sha256 is required (a dryRun reports it): only the zip with that hash is installed. restore puts back one of the bridge's own backups of the module instead (restore: \"list\" shows them; a swap's answer has its undo), only if every file still matches the fingerprint saved when it was made; sha256 is then that backup's. dryRun: check and report, change nothing. Pages run the new files once they reload; Foundry lists the new version after a world relaunch (world_switch with relaunch: true).",
       inputSchema: {
         id: z.string().min(1).max(100).describe("The module's id, e.g. angel-conditions-manager"),
         manifest: z.string().url().max(500).optional().describe("A manifest URL to use instead of the installed one's"),
         zip: z.string().url().max(500).optional().describe("A zip URL to use instead of the manifest's download"),
+        restore: z.string().min(1).max(200).optional().describe("Put back this backup made by an earlier module_swap, or \"list\" to see them"),
         sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(), clean: z.boolean().default(true), dryRun: z.boolean().default(false)
       }, annotations: ADMIN
     }, async args => {
-      if (args.manifest && args.zip) throw new Error("Give manifest or zip, not both.");
+      if ([args.manifest, args.zip, args.restore].filter(Boolean).length > 1) throw new Error("Give one of manifest, zip or restore.");
       return json(await swapModule(cfg, args, log));
     });
 
@@ -439,6 +440,8 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
         }
       }
       /* the admin password is used when it works; without it the bridge closes the world as a GM and restarts the app on the new world */
+      let blindSaid = false;
+      const seen = st.active ? locksSeen(cfg, st.world) : null;   /* looked at while the world still runs, so the wait below is known to work here */
       const mark = what => steps.push({ step: what, s: Math.round((Date.now() - t0) / 100) / 10 });
       /* when a migrating launch can't go ahead after the old world was shut down, start the old world again rather than leave Foundry
          on its setup page; answers words for the error */
@@ -457,12 +460,13 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       /* Foundry says "no world" before the old one's databases are closed; launching then breaks the new one (0.19.0) */
       const closed = async () => {
         const byApp = !migrates && (!pw || force);   /* the app restart can take over: it ends Foundry, and any database it holds with it */
-        const c = await databasesClosed(cfg, Math.max(5000, Math.min(cfg.worldCloseS * 1000, left() - (byApp ? 90000 : 60000))));
+        const c = await databasesClosed(cfg, Math.max(5000, Math.min(cfg.worldCloseS * 1000, left() - (byApp ? 90000 : 60000))), seen === 0 && !blindSaid ? 20000 : 0);
+        if (seen === 0 && !c.atFirst && c.closed && !blindSaid) { blindSaid = true; notes.push(`None of ${st.world}'s databases showed as open while it ran, so the bridge can't see when they close here; it waited ${c.seconds} s instead.`); }
         const names = `${c.still.slice(0, 8).join(", ")}${c.still.length > 8 ? ` and ${c.still.length - 8} more` : ""}`;
         if (!c.closed && byApp) { notes.push(`These databases were still held after ${c.seconds} s, so the app was restarted instead: ${names}.`); return false; }
         if (!c.closed) throw new Error(`Foundry is still closing ${st.active ? st.world : "a world"}'s databases after ${c.seconds} s (${names}), so nothing was launched. Call world_switch again in a minute${migrates ? "" : "; if it keeps saying this, force: true restarts the Foundry app instead"}.`);
         if (c.unreadable.length) notes.push(`These databases' LOCK files can't be read by the bridge, so whether they had closed is unknown: ${c.unreadable.slice(0, 8).join(", ")}.`);
-        if (c.atFirst || st.active) mark(`databases closed (${c.atFirst} were still open, ${c.seconds} s)`);
+        if (c.atFirst || st.active) mark(`databases closed (${c.atFirst} were still open, ${c.seconds} s${seen ? `; ${seen} of the world's own were seen open before` : ""})`);
         return true;
       };
       /* every launch over HTTP goes through here, so none can happen while a database is still closing */

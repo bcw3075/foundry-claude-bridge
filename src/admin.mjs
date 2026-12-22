@@ -130,73 +130,135 @@ export async function download(url, { timeoutMs = 60000, maxBytes = 200 * 1024 *
   return Buffer.concat(parts);
 }
 
+/* ---------- the bridge's own module backups, and putting one back (0.20.0, the owner's OK 2026-12-22) ----------
+   Every swap backs the old folder up and keeps its fingerprint (each file's sha256) in the bridge's data folder, apart from the backup. Only a
+   backup with a fingerprint, whose files all still match it, can be put back: nothing goes in that wasn't installed here before. */
+/** A backup's name: no path, nothing Windows would change. Anything else in a version is written as _. */
+const backupName = name => /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(name) && windowsSafe(name);
+const inName = version => String(version ?? "unknown").replace(/[^A-Za-z0-9_.+-]+/g, "_").slice(0, 60).replace(/\.+$/, "") || "unknown";
+/** There while a module's folder may be a mix of two versions: written before a swap's first file, taken away when every file checks out. */
+const mixedFile = (cfg, id) => path.join(cfg.dataDir, "module-backups", `${id}.mixed`);
+const recordFile = (cfg, name) => path.join(cfg.dataDir, "module-backups", `${name}.json`);
+/** One hash for a whole folder: its files' paths and hashes, in order. */
+const folderSha = files => sha256(Buffer.from(Object.keys(files).sort().map(f => `${files[f]}  ${f}\n`).join("")));
+
+/** The backups of a module that can be put back, newest first: [{ backup, version, at, files, sha256, mixed? }]. mixed: a swap before it hadn't gone in whole. */
+export function moduleBackups(cfg, id) {
+  let names; try { names = fs.readdirSync(path.join(cfg.dataDir, "module-backups")).filter(f => f.endsWith(".json")); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    try {
+      const name = n.slice(0, -5), r = parseJson(fs.readFileSync(recordFile(cfg, name)));
+      if (backupName(name) && r.id === id && fs.existsSync(path.join(cfg.moduleBackupDir, name, "module.json"))) out.push({ backup: name, version: r.version, at: r.at, files: Object.keys(r.files).length, sha256: folderSha(r.files), ...(r.mixed ? { mixed: true } : {}) });
+    } catch { /* a damaged record: that backup can't be put back */ }
+  }
+  return out.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+}
+
+/** A backup's files, checked against its fingerprint and read again one at a time as they go in: { files: [{ rel, sha, data() }], sha256 }. */
+function readBackup(cfg, id, name) {
+  if (!backupName(name)) throw new Error("That isn't a backup's name.");
+  let rec; try { rec = parseJson(fs.readFileSync(recordFile(cfg, name))); } catch { throw new Error(`There is no fingerprint for a backup "${name}", so it can't be put back (backups made before 0.20.0 have none). restore: "list" shows those that can.`); }
+  if (rec.id !== id) throw new Error(`That backup is of "${rec.id}", not "${id}".`);
+  const dir = path.join(cfg.moduleBackupDir, name);
+  if (!fs.existsSync(dir)) throw new Error(`The backup ${dir} is gone.`);
+  if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`${dir} is a link, not a backup.`);
+  const present = new Set(walk(dir)), wrong = Object.keys(rec.files).filter(f => !present.has(f)), files = [];
+  for (const rel of present) {
+    const read = () => fs.readFileSync(path.join(dir, ...rel.split("/"))), sha = Object.hasOwn(rec.files, rel) ? rec.files[rel] : null;
+    if (sha256(read()) !== sha) wrong.push(rel);
+    files.push({ rel, sha, data: () => { const d = read(); if (sha256(d) !== sha) throw new Error("it changed in the backup just now"); return d; } });
+  }
+  if (wrong.length) throw new Error(`The backup ${name} has changed since it was made (${wrong.slice(0, 5).join(", ")}), so it wasn't put back. Nothing was changed.`);
+  return { files, sha256: folderSha(rec.files), mixed: !!rec.mixed };
+}
+
 let swapping = false;
 export const isSwapping = () => swapping;
 
 /**
  * Put a release of an installed module in place of its folder.
  * args: id; manifest (default: the installed module.json's manifest) or zip (a zip's address); sha256 (the zip's expected hash);
+ * restore (instead of a download: the name of one of the bridge's own backups of it, or "list" to see them; sha256 is then that backup's);
  * clean (remove files the release doesn't have, default true); dryRun (check and report, change nothing).
  */
-export async function swapModule(cfg, { id, manifest, zip, sha256: want, clean = true, dryRun = false }, log = () => {}) {
+export async function swapModule(cfg, { id, manifest, zip, restore, sha256: want, clean = true, dryRun = false }, log = () => {}) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(id)) throw new Error("That isn't a module id.");
   const allowed = url => typeof url === "string" && allowedSource(url, cfg.swapSources);
   const sources = (cfg.swapSources ?? []).join(", ") || "none: add swapSources to config.json";
   const modulesDir = path.join(cfg.foundryDataPath, "modules"), target = path.join(modulesDir, id);
-  if (!fs.existsSync(path.join(target, "module.json"))) throw new Error(`No module "${id}" is installed in ${modulesDir} (module_swap only replaces installed modules).`);
+  /* a swap that failed partway can leave a broken or missing module.json: putting a backup back must still work then */
+  if (!fs.existsSync(restore ? target : path.join(target, "module.json"))) throw new Error(`No module "${id}" is installed in ${modulesDir} (module_swap only replaces installed modules).`);
   const real = fs.realpathSync.native(target), same = process.platform === "win32" ? real.toLowerCase() === path.resolve(target).toLowerCase() : real === path.resolve(target);
   if (fs.lstatSync(target).isSymbolicLink() || !same) throw new Error(`${target} is a link (to ${real}); module_swap only works on a plain folder.`);
-  const cur = parseJson(fs.readFileSync(path.join(target, "module.json")));
+  let cur; try { cur = parseJson(fs.readFileSync(path.join(target, "module.json"))); } catch (e) { if (!restore) throw e; cur = { version: "unknown", broken: true }; }
+  if (restore === "list") return { id, installed: cur.version, backups: moduleBackups(cfg, id), changed: false };
   if (swapping) throw new Error("Another module swap is running; try again when it ends.");
   swapping = true;
   try {
-    let zipUrl = zip, manifestUrl = null, manifestVersion = null;
-    if (!zipUrl) {
-      manifestUrl = manifest || cur.manifest;
-      /* only the module's own repo, from main or a release (0.12.0): a zip elsewhere under the same account doesn't qualify */
-      if (manifestUrl && cur.manifest && !sameHome(manifestUrl, cur.manifest)) throw new Error(`The manifest ${JSON.stringify(manifestUrl)} isn't from ${id}'s own repo's main branch (${cur.manifest}).`);
-      if (!allowed(manifestUrl)) throw new Error(`The manifest ${manifestUrl ? JSON.stringify(manifestUrl) : "(none in the installed module.json)"} isn't from an allowed source (${sources}).`);
-      const man = parseJson(await download(new URL(manifestUrl).href, { maxBytes: 1024 * 1024 }));
-      if (man.id !== id) throw new Error(`That manifest is for "${man.id}", not "${id}".`);
-      zipUrl = man.download; manifestVersion = man.version ?? null;
+    let files, source, wasMixed = false;
+    if (restore) {
+      const b = readBackup(cfg, id, restore);
+      if ((want || !dryRun) && String(want ?? "").toLowerCase() !== b.sha256) throw new Error(want ? `That backup's sha256 is ${b.sha256}, not the ${want} asked for. Nothing was changed.` : "Give the backup's sha256 (restore: \"list\" or a dryRun shows it).");
+      files = b.files; wasMixed = b.mixed; source = { restored: restore, sha256: b.sha256, ...(b.mixed ? { mixed: true } : {}) };
+    } else {
+      let zipUrl = zip, manifestUrl = null, manifestVersion = null;
+      if (!zipUrl) {
+        manifestUrl = manifest || cur.manifest;
+        /* only the module's own repo, from main or a release (0.12.0): a zip elsewhere under the same account doesn't qualify */
+        if (manifestUrl && cur.manifest && !sameHome(manifestUrl, cur.manifest)) throw new Error(`The manifest ${JSON.stringify(manifestUrl)} isn't from ${id}'s own repo's main branch (${cur.manifest}).`);
+        if (!allowed(manifestUrl)) throw new Error(`The manifest ${manifestUrl ? JSON.stringify(manifestUrl) : "(none in the installed module.json)"} isn't from an allowed source (${sources}).`);
+        const man = parseJson(await download(new URL(manifestUrl).href, { maxBytes: 1024 * 1024 }));
+        if (man.id !== id) throw new Error(`That manifest is for "${man.id}", not "${id}".`);
+        zipUrl = man.download; manifestVersion = man.version ?? null;
+      }
+      if (!allowed(zipUrl)) throw new Error(`The zip ${JSON.stringify(zipUrl)} isn't from an allowed source (${sources}).`);
+      if (cur.manifest && !sameHome(zipUrl, cur.manifest)) throw new Error(`The zip ${JSON.stringify(zipUrl)} isn't from ${id}'s own repo's main branch or releases.`);
+      /* the zip's hash is required (0.12.0): only the exact zip named is installed; a dry run says what it is */
+      if (!dryRun && !/^[0-9a-fA-F]{64}$/.test(String(want ?? ""))) throw new Error("Give the zip's sha256 (a dryRun shows it): module_swap installs only the exact zip named.");
+      zipUrl = new URL(zipUrl).href;
+      const buf = await download(zipUrl, { timeoutMs: 120000 });
+      const zipSha = sha256(buf);
+      if (want && want.toLowerCase() !== zipSha) throw new Error(`The zip's sha256 is ${zipSha}, not the ${want} asked for. Nothing was changed.`);
+      const all = readZip(buf), root = moduleRoot(all);
+      files = all.filter(f => f.name.startsWith(root)).map(f => ({ rel: f.name.slice(root.length), sha: sha256(f.data), data: () => f.data }));
+      source = { manifestVersion, zip: { url: zipUrl, sha256: zipSha, bytes: buf.length } };
     }
-    if (!allowed(zipUrl)) throw new Error(`The zip ${JSON.stringify(zipUrl)} isn't from an allowed source (${sources}).`);
-    if (cur.manifest && !sameHome(zipUrl, cur.manifest)) throw new Error(`The zip ${JSON.stringify(zipUrl)} isn't from ${id}'s own repo's main branch or releases.`);
-    /* the zip's hash is required (0.12.0): only the exact zip named is installed; a dry run says what it is */
-    if (!dryRun && !/^[0-9a-fA-F]{64}$/.test(String(want ?? ""))) throw new Error("Give the zip's sha256 (a dryRun shows it): module_swap installs only the exact zip named.");
-    zipUrl = new URL(zipUrl).href;
-    const buf = await download(zipUrl, { timeoutMs: 120000 });
-    const zipSha = sha256(buf);
-    if (want && want.toLowerCase() !== zipSha) throw new Error(`The zip's sha256 is ${zipSha}, not the ${want} asked for. Nothing was changed.`);
-    const all = readZip(buf), root = moduleRoot(all);
-    const files = all.filter(f => f.name.startsWith(root)).map(f => ({ rel: f.name.slice(root.length), data: f.data }));
-    const next = parseJson(files.find(f => f.rel === "module.json").data);
-    if (next.id !== id) throw new Error(`That zip holds "${next.id}", not "${id}". Nothing was changed.`);
+    let next; try { next = parseJson(files.find(f => f.rel === "module.json")?.data() ?? Buffer.from("{}")); if (restore && !next.id) throw 0; } catch (e) { if (!restore) throw e; throw new Error("That backup's module.json is broken or missing (it was made after a swap that failed): pick another. Nothing was changed."); }
+    if (next.id !== id) throw new Error(`That ${restore ? "backup" : "zip"} holds "${next.id}", not "${id}". Nothing was changed.`);
     const keep = new Set(files.map(f => f.rel.toLowerCase()));
     const present = walk(target), stale = present.filter(r => !keep.has(r.toLowerCase()));
     /* a file whose name changes only in case: Windows would keep the old name, so it is removed before the new one is written */
     const byLower = new Map(present.map(r => [r.toLowerCase(), r]));
     const recased = files.map(f => byLower.get(f.rel.toLowerCase())).filter((old, i) => old && old !== files[i].rel);
-    const report = { id, from: cur.version, to: next.version, manifestVersion, zip: { url: zipUrl, sha256: zipSha, bytes: buf.length }, files: files.length, stale: clean ? stale : [], kept: clean ? [] : stale };
+    const report = { id, from: cur.version, to: next.version, ...source, files: files.length, stale: clean ? stale : [], kept: clean ? [] : stale };
     if (dryRun) return { ...report, dryRun: true, changed: false };
 
     /* back up the whole folder first, and check the copy */
     fs.mkdirSync(cfg.moduleBackupDir, { recursive: true });
-    let backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${cur.version}`);
-    for (let n = 2; fs.existsSync(backup); n++) backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${cur.version}-${n}`);
+    let backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${inName(cur.version)}`);
+    for (let n = 2; fs.existsSync(backup); n++) backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${inName(cur.version)}-${n}`);
     fs.cpSync(target, backup, { recursive: true, errorOnExist: true, force: false });
     /* the backup is compared file by file by hash, not size (0.12.0) */
-    const short = present.filter(r => { try { return sha256(fs.readFileSync(path.join(backup, ...r.split("/")))) !== sha256(fs.readFileSync(path.join(target, ...r.split("/")))); } catch { return true; } });
+    const hashes = {}, short = present.filter(r => { try { hashes[r] = sha256(fs.readFileSync(path.join(backup, ...r.split("/")))); return hashes[r] !== sha256(fs.readFileSync(path.join(target, ...r.split("/")))); } catch { return true; } });
     if (short.length) throw new Error(`The backup in ${backup} doesn't match the folder (${short.slice(0, 5).join(", ")}). Nothing was changed.`);
+    /* its fingerprint, so this backup can be put back later; without it the swap still goes on */
+    let backupSha = null;
+    const mixed = mixedFile(cfg, id);
+    try {
+      const rec = { id, version: cur.version ?? null, at: new Date().toISOString(), ...(fs.existsSync(mixed) ? { mixed: true } : {}), files: hashes };
+      const f = recordFile(cfg, path.basename(backup)); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(rec)); backupSha = folderSha(rec.files);
+    } catch (e) { log("admin", `module_swap ${id}: the backup's fingerprint wasn't saved (${e.code || e.message})`); }
     log("admin", `module_swap ${id}: backup ${backup}`);
 
+    try { fs.writeFileSync(mixed, ""); } catch { /* only a label for the next backup */ }
     /* write every file over the old one (Copy-Item -Force style), then take away what the release no longer has */
     const failed = [];
     for (const old of recased) { try { fs.unlinkSync(path.join(target, ...old.split("/"))); } catch (e) { failed.push({ file: old, error: `not renamed: ${e.code || e.message}` }); } }
     for (const f of files) {
       const dest = path.join(target, ...f.rel.split("/"));
       if (!dest.startsWith(target + path.sep)) { failed.push({ file: f.rel, error: "outside the folder" }); continue; }
-      try { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, f.data); } catch (e) { failed.push({ file: f.rel, error: e.code || e.message }); }
+      try { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, f.data()); } catch (e) { failed.push({ file: f.rel, error: e.code || e.message }); }
     }
     const removed = [];
     if (clean && !failed.length) {
@@ -206,12 +268,15 @@ export async function swapModule(cfg, { id, manifest, zip, sha256: want, clean =
 
     /* read every file back and compare it with the zip by its hash */
     const mismatched = [];
-    for (const f of files) { let ok = false; try { ok = sha256(fs.readFileSync(path.join(target, ...f.rel.split("/")))) === sha256(f.data); } catch { ok = false; } if (!ok) mismatched.push(f.rel); }
+    for (const f of files) { let ok = false; try { ok = sha256(fs.readFileSync(path.join(target, ...f.rel.split("/")))) === f.sha; } catch { ok = false; } if (!ok) mismatched.push(f.rel); }
     const ok = !failed.length && !mismatched.length;
-    log("admin", `module_swap ${id}: ${cur.version} -> ${next.version}, ${files.length - mismatched.length}/${files.length} files match${removed.length ? `, ${removed.length} removed` : ""}${ok ? "" : ", NOT CLEAN"}`);
-    return { ...report, changed: true, ok, backup, verified: files.length - mismatched.length, mismatched, removed, failed,
-      next: ok ? "Pages load the new files when they reload; Foundry lists the new version after the world is relaunched (world_switch with relaunch: true)."
-        : `Some files didn't go in. The old folder is in ${backup}; put it back or try again.` };
+    if (ok && !wasMixed) { try { fs.rmSync(mixed, { force: true }); } catch { /* only a label */ } }
+    log("admin", `module_swap ${id}: ${cur.version} -> ${next.version}, ${files.length - mismatched.length}/${files.length} files match the ${restore ? `backup ${restore}` : "zip"}${removed.length ? `, ${removed.length} removed` : ""}${ok ? "" : ", NOT CLEAN"}`);
+    /* a folder whose module.json was broken can't be put back, so no undo is offered for it */
+    const undo = backupSha && !cur.broken ? { restore: path.basename(backup), sha256: backupSha } : null;
+    return { ...report, changed: true, ok, backup, undo, verified: files.length - mismatched.length, mismatched, removed, failed,
+      next: ok ? (wasMixed ? "This backup was taken after a swap that hadn't gone in whole, so the folder may be a mix of two versions. " : "") + "Pages load the new files when they reload; Foundry lists the new version after the world is relaunched (world_switch with relaunch: true)."
+        : `Some files didn't go in. The old folder is in ${backup}; ${undo ? "put it back with module_swap (undo has the arguments)" : cur.broken ? "it was already broken, so put another backup back (restore: \"list\" shows them)" : "module_swap can't put it back, because its fingerprint wasn't saved: copy it back by hand"}, or try again.` };
   } finally { swapping = false; }
 }
 
@@ -401,17 +466,21 @@ export function databaseLocks(cfg) {
 
 /** Is a database still held? While one is open its LOCK is opened for no one else on Windows, so opening it (to read, for an instant) fails with
     EBUSY. No such file: not open. A file this account may not read says nothing about Foundry: "unreadable". Any other failure counts as held.
-    Only for when no world runs: the instant could trip Foundry opening the same database. */
+    Not while a world launches: the instant could trip Foundry opening the same database. */
 export function lockHeld(file) {
   try { fs.closeSync(fs.openSync(file, "r")); return false; } catch (e) { return e.code === "ENOENT" || e.code === "ENOTDIR" ? false : e.code === "EACCES" || e.code === "EPERM" ? "unreadable" : true; }
 }
 
-/** Wait until every database is let go, twice in a row, then a moment more (Foundry's last sweep). { closed, atFirst, still: [names], unreadable: [names], seconds } */
-export async function databasesClosed(cfg, ms) {
+/** How many of a running world's own databases show as held. All of them should: 0 means this check can't see Foundry's locks here, so a
+    "closed" from it proves nothing. */
+export const locksSeen = (cfg, id) => { const dir = path.join(cfg.foundryDataPath, "worlds", id, "data") + path.sep; return databaseLocks(cfg).filter(l => l.file.startsWith(dir) && lockHeld(l.file) === true).length; };
+
+/** Wait until every database is let go, twice in a row, then a moment more (Foundry's last sweep; at least blindMs when no lock was seen at all). { closed, atFirst, still: [names], unreadable: [names], seconds } */
+export async function databasesClosed(cfg, ms, blindMs = 0) {
   const t0 = Date.now(), locks = databaseLocks(cfg), sleep = n => new Promise(r => setTimeout(r, n)), look = () => locks.filter(l => lockHeld(l.file) === true);
   let held = look(), free = held.length ? 0 : 1; const atFirst = held.length;
   while (free < 2 && Date.now() - t0 < ms) { await sleep(500); held = look(); free = held.length ? 0 : free + 1; }
-  if (free >= 2) await sleep(cfg.worldCloseSettleMs ?? (process.platform === "win32" ? 2000 : 8000));
+  if (free >= 2) await sleep(Math.max(cfg.worldCloseSettleMs ?? (process.platform === "win32" ? 2000 : 8000), atFirst ? 0 : blindMs));
   return { closed: free >= 2, atFirst, still: held.map(l => l.name), unreadable: locks.filter(l => lockHeld(l.file) === "unreadable").map(l => l.name), seconds: Math.round((Date.now() - t0) / 100) / 10 };
 }
 

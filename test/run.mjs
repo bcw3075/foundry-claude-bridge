@@ -1093,8 +1093,72 @@ try {
   check("module_swap backs up, swaps, cleans and hash-checks every file", r.ok && r.data.ok && r.data.verified === 3 && r.data.files === 3 && r.data.removed.includes("old.txt") && !r.data.mismatched.length
     && modFile("scripts/main.mjs") === "// 0.2.0\n" && modFile("lang/en.json") === "{\"a\":1}" && modFile("old.txt") === null && JSON.parse(modFile("module.json")).version === "0.2.0", r.text.slice(0, 400));
   check("module_swap's backup holds the old folder whole", bdirs.length === 1 && /-test-mod-0\.1\.0$/.test(bdirs[0]) && fs.readFileSync(path.join(BACKUPS, bdirs[0], "old.txt"), "utf8") === "only in 0.1.0" && fs.readFileSync(path.join(BACKUPS, bdirs[0], "scripts", "main.mjs"), "utf8") === "// 0.1.0\n", bdirs.join(","));
+  /* 0.20.0: putting a backup back */
+  { const undo = r.data.undo;
+    r = await call("module_swap", { id: "test-mod", restore: "list" });
+    check("module_swap lists the backups it can put back (0.20.0)", r.ok && r.data.backups.length === 1 && r.data.backups[0].backup === undo.restore && r.data.backups[0].version === "0.1.0" && r.data.backups[0].sha256 === undo.sha256, r.text);
+    r = await call("module_swap", { id: "test-mod", restore: undo.restore });
+    check("module_swap needs the backup's sha256 (0.20.0)", !r.ok && /sha256/.test(r.text) && modFile("scripts/main.mjs") === "// 0.2.0\n", r.text);
+    const f = path.join(BACKUPS, undo.restore, "old.txt"), was = fs.readFileSync(f); fs.writeFileSync(f, "changed");
+    r = await call("module_swap", { id: "test-mod", ...undo }); fs.writeFileSync(f, was);
+    check("module_swap refuses a backup that changed since it was made (0.20.0)", !r.ok && /old\.txt/.test(r.text) && modFile("scripts/main.mjs") === "// 0.2.0\n", r.text);
+    fs.writeFileSync(path.join(BACKUPS, undo.restore, "extra.mjs"), "x"); r = await call("module_swap", { id: "test-mod", ...undo }); fs.unlinkSync(path.join(BACKUPS, undo.restore, "extra.mjs"));
+    check("module_swap refuses a backup with a file added (0.20.0)", !r.ok && /extra\.mjs/.test(r.text), r.text);
+    fs.cpSync(path.join(BACKUPS, undo.restore), path.join(BACKUPS, "by-hand"), { recursive: true });
+    const bad = [await call("module_swap", { id: "test-mod", restore: "by-hand", sha256: undo.sha256 }), await call("module_swap", { id: "test-mod", restore: "../modules/test-mod", sha256: undo.sha256 }), await call("module_swap", { id: "packed-mod", ...undo })];
+    fs.rmSync(path.join(BACKUPS, "by-hand"), { recursive: true });
+    check("module_swap refuses a folder it didn't back up, a path, and another module's backup (0.20.0)", bad.every(x => !x.ok) && /fingerprint/.test(bad[0].text) && /name/.test(bad[1].text) && /is of "test-mod"/.test(bad[2].text), bad.map(x => x.text).join(" | "));
+    r = await call("module_swap", { id: "test-mod", ...undo });
+    check("module_swap puts the old version back, whole, and backs up the one it replaces (0.20.0)", r.ok && r.data.ok && r.data.from === "0.2.0" && r.data.to === "0.1.0" && r.data.restored === undo.restore && modFile("scripts/main.mjs") === "// 0.1.0\n" && modFile("old.txt") === "only in 0.1.0" && modFile("lang/en.json") === null, r.text);
+    r = await call("module_swap", { id: "test-mod", ...r.data.undo });
+    check("module_swap undoes the undo (0.20.0)", r.ok && r.data.to === "0.2.0" && modFile("scripts/main.mjs") === "// 0.2.0\n" && modFile("old.txt") === null, r.text); }
   r = await call("module_swap", { id: "test-mod", clean: false, zip: GH + "/test-mod/test-mod.zip", sha256: relSha });
-  check("module_swap again (same release, by zip) is clean", r.ok && r.data.ok && r.data.from === "0.2.0" && fs.readdirSync(BACKUPS).length === 2, r.text.slice(0, 200));
+  check("module_swap again (same release, by zip) is clean", r.ok && r.data.ok && r.data.from === "0.2.0" && fs.readdirSync(BACKUPS).length === 4, r.text.slice(0, 200));
+
+  /* 0.20.0: putting a backup back when things have gone wrong */
+  { const swapIt = (more = {}) => call("module_swap", { id: "test-mod", zip: GH + "/test-mod/test-mod.zip", sha256: relSha, ...more }), marks = path.join(dataDir, "module-backups");
+    const good = r.data.undo, whole = () => modFile("scripts/main.mjs") === "// 0.2.0\n" && modFile("lang/en.json") === "{\"a\":1}";
+    const wrong = [await call("module_swap", { id: "test-mod", restore: good.restore, sha256: "0".repeat(64) }), await call("module_swap", { id: "test-mod", restore: good.restore, sha256: "0".repeat(64), dryRun: true })];
+    check("module_swap refuses a wrong sha256 for a backup, in a dry run too (0.20.0)", wrong.every(x => !x.ok && x.text.includes(good.sha256)) && whole(), wrong.map(x => x.text).join(" | "));
+    const bdir = path.join(BACKUPS, good.restore), lang = path.join(bdir, "lang", "en.json"), was = fs.readFileSync(lang); fs.unlinkSync(lang);
+    r = await call("module_swap", { id: "test-mod", ...good }); fs.writeFileSync(lang, was);
+    check("module_swap refuses a backup with a file missing (0.20.0)", !r.ok && /lang\/en\.json/.test(r.text) && whole(), r.text);
+    fs.renameSync(bdir, bdir + "-x"); fs.symlinkSync(bdir + "-x", bdir, "junction");
+    r = await call("module_swap", { id: "test-mod", ...good }); fs.unlinkSync(bdir); fs.renameSync(bdir + "-x", bdir);
+    check("module_swap refuses a backup that is a link (0.20.0)", !r.ok && /link/.test(r.text) && whole(), r.text);
+    /* a swap that fails partway (a folder stands where a file goes), then leaves module.json cut to nothing */
+    fs.unlinkSync(path.join(MODDIR, "lang", "en.json")); fs.mkdirSync(path.join(MODDIR, "lang", "en.json")); fs.writeFileSync(path.join(MODDIR, "lang", "en.json", "x"), "x");
+    r = await swapIt(); const half = r;
+    check("a swap that fails partway says so and gives its undo (0.20.0)", r.ok && r.data.ok === false && r.data.failed.length === 1 && !!r.data.undo && /undo has/.test(r.data.next), r.text);
+    fs.rmSync(path.join(MODDIR, "lang", "en.json"), { recursive: true }); /* what was in the way is gone; the half-done folder stays */
+    fs.writeFileSync(path.join(MODDIR, "module.json"), "");
+    r = await call("module_swap", { id: "test-mod", restore: "list" }); const listed = r;
+    r = await call("module_swap", { id: "test-mod", ...good });
+    check("module_swap lists and puts a backup back over a broken module.json (0.20.0)", listed.ok && listed.data.backups.some(b => b.backup === good.restore) && r.ok && r.data.ok && r.data.from === "unknown" && r.data.to === "0.2.0" && whole(), listed.text.slice(0, 200) + " | " + r.text);
+    const broken = { restore: path.basename(r.data?.backup ?? "x") };
+    check("no undo is offered for a folder whose module.json was broken (0.20.0)", r.data?.undo === null, r.text);
+    r = await call("module_swap", { id: "test-mod", restore: "list" }); broken.sha256 = r.data?.backups?.find(b => b.backup === broken.restore)?.sha256;
+    check("a backup of a half-done folder is listed as mixed, the others aren't (0.20.0)", r.ok && r.data.backups.filter(b => b.mixed).map(b => b.backup).join() === broken?.restore, r.text);
+    r = await call("module_swap", { id: "test-mod", ...broken });
+    check("a backup whose module.json is broken is refused in plain words (0.20.0)", !r.ok && /module\.json is broken/.test(r.text) && whole(), r.text);
+    /* a half-done folder that can still be read: it goes back, and still says it is a mix */
+    fs.writeFileSync(path.join(marks, "test-mod.mixed"), ""); r = await swapIt(); const mixedUndo = r.data?.undo;
+    r = await call("module_swap", { id: "test-mod", ...mixedUndo }); const again = await swapIt(), list = await call("module_swap", { id: "test-mod", restore: "list" });
+    check("putting a mixed backup back says so and keeps the label (0.20.0)", r.ok && r.data.ok && r.data.mixed === true && /mix of two/.test(r.data.next) && list.data.backups.find(b => b.backup === again.data.undo?.restore)?.mixed === true, r.text);
+    /* odd versions: the undo offered must work */
+    const odd = [];
+    for (const v of ["1.0.0 (beta)", "1.0~1", "1.0.", "1.0é", "1.0/2", "../../x"]) {
+      fs.writeFileSync(path.join(MODDIR, "module.json"), JSON.stringify({ ...JSON.parse(modFile("module.json")), version: v }));
+      const s1 = await swapIt(), u = s1.data?.undo, s2 = u && await call("module_swap", { id: "test-mod", ...u });
+      odd.push({ v, ok: !!s1.data?.ok && !!s2?.data?.ok && s2.data.to === v && path.dirname(s1.data.backup) === BACKUPS, name: u?.restore, text: s2?.ok ? "" : s2?.text ?? s1.text });
+    }
+    await swapIt();
+    check("a version with characters a folder name can't hold can be undone (0.20.0)", odd.every(o => o.ok) && whole(), JSON.stringify(odd));
+    /* no fingerprint saved: the swap goes on, and says there is no undo */
+    fs.renameSync(marks, marks + "-x"); fs.writeFileSync(marks, "in the way");
+    r = await swapIt(); fs.unlinkSync(marks); fs.renameSync(marks + "-x", marks);
+    check("a swap whose fingerprint can't be saved still goes in, with no undo (0.20.0)", r.ok && r.data.ok && r.data.undo === null && whole(), r.text);
+    check("no mixed marker is left after clean swaps (0.20.0)", !fs.readdirSync(marks).some(f => f.endsWith(".mixed")) && half.data.changed === true); }
 
   /* ---- bridge_update (0.7.0) ---- */
   check("bridge_update listed with allowAdmin", adminTools.includes("bridge_update"));
@@ -1204,6 +1268,11 @@ try {
   const db = q => fetch("http://127.0.0.1:30999/stub/db?" + q, { method: "POST" }).then(x => x.json());
   check("world_switch waits until the old world's databases are closed before it launches (0.19.0)", r.ok && (await db("")).broken === false && r.data.steps.some(x => /databases closed \(3 were still open/.test(x.step)), r.text.slice(0, 400));
   check("world_switch says when Foundry repaired a database, without failing for it (0.19.0)", r.ok && r.data.notes?.some(n => /messages/.test(n) && /repair/.test(n)) && !r.data.notes.some(n => /actors/.test(n)), r.text.slice(0, 600));
+  check("world_switch says it saw the running world's databases open before it closed them (0.20.0)", r.data.steps.some(x => /; [1-9]\d* of the world's own were seen open before\)/.test(x.step)) && !r.data.notes?.some(n => /can't see when they close/.test(n)), r.text.slice(0, 400));
+  { /* locks that can't be seen: a longer wait, and a note */
+    await db("noLocks=1"); for (const l of databaseLocks({ foundryDataPath: path.join(fdata, "Data") })) fs.rmSync(l.file, { force: true });
+    r = await sw({ world: "pf2-test", relaunch: true });
+    check("world_switch waits longer, and says so, where it can't see the databases' locks (0.20.0)", r.ok && r.data.bridge === "joined" && r.data.notes?.some(n => /can't see when they close/.test(n)) && r.data.steps.some(x => { const m = /databases closed \(.* ([\d.]+) s\)/.exec(x.step); return m && Number(m[1]) >= 20; }), r.text.slice(0, 600)); await db("noLocks=0"); r = await sw({ world: "pf2-test", relaunch: true }); }
   await db("failStatus=1");
   r = await sw({ world: "pf2-test", relaunch: true });
   check("world_switch still waits for the databases when a status look fails just after the shutdown (0.19.0)", r.ok && r.data.bridge === "joined" && r.data.steps.some(x => /databases closed \(3/.test(x.step)) && (await db("")).broken === false && (await db("")).failStatus < 1, r.text.slice(0, 500));
