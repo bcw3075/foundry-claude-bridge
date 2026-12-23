@@ -85,11 +85,11 @@ export function readZip(buf, { maxBytes = 300 * 1024 * 1024, maxFiles = 10000 } 
 }
 
 /** Where module.json sits in a module zip: at the top, or in one folder that holds everything. */
-export function moduleRoot(files) {
-  if (files.some(f => f.name === "module.json")) return "";
+export function moduleRoot(files, name = "module.json") {
+  if (files.some(f => f.name === name)) return "";
   const tops = new Set(files.map(f => f.name.split("/")[0]));
-  if (tops.size === 1) { const t = [...tops][0] + "/"; if (files.some(f => f.name === t + "module.json")) return t; }
-  throw new Error("That zip has no module.json at its top (or in its one top folder).");
+  if (tops.size === 1) { const t = [...tops][0] + "/"; if (files.some(f => f.name === t + name)) return t; }
+  throw new Error(`That zip has no ${name} at its top (or in its one top folder).`);
 }
 
 /** Every file under a folder, as paths relative to it with forward slashes. */
@@ -97,7 +97,7 @@ export function walk(dir, rel = "") {
   const out = [];
   for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
     const r = rel ? `${rel}/${e.name}` : e.name;
-    if (e.isSymbolicLink()) throw new Error(`${path.join(dir, r)} is a link (symlink or junction); module_swap only works on a plain folder.`);
+    if (e.isSymbolicLink()) throw new Error(`${path.join(dir, r)} is a link (symlink or junction); the bridge only replaces plain folders.`);
     if (e.isDirectory()) out.push(...walk(dir, r)); else out.push(r);
   }
   return out;
@@ -137,29 +137,29 @@ export async function download(url, { timeoutMs = 60000, maxBytes = 200 * 1024 *
 const backupName = name => /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(name) && windowsSafe(name);
 const inName = version => String(version ?? "unknown").replace(/[^A-Za-z0-9_.+-]+/g, "_").slice(0, 60).replace(/\.+$/, "") || "unknown";
 /** There while a module's folder may be a mix of two versions: written before a swap's first file, taken away when every file checks out. */
-const mixedFile = (cfg, id) => path.join(cfg.dataDir, "module-backups", `${id}.mixed`);
+const mixedFile = (cfg, id, kind = "module") => path.join(cfg.dataDir, "module-backups", `${kind === "module" ? "" : `${kind}~`}${id}.mixed`);
 const recordFile = (cfg, name) => path.join(cfg.dataDir, "module-backups", `${name}.json`);
 /** One hash for a whole folder: its files' paths and hashes, in order. */
 const folderSha = files => sha256(Buffer.from(Object.keys(files).sort().map(f => `${files[f]}  ${f}\n`).join("")));
 
-/** The backups of a module that can be put back, newest first: [{ backup, version, at, files, sha256, mixed? }]. mixed: a swap before it hadn't gone in whole. */
-export function moduleBackups(cfg, id) {
+/** The backups of a module (or system, 0.21.0) that can be put back, newest first: [{ backup, version, at, files, sha256, mixed? }]. mixed: a swap before it hadn't gone in whole. */
+export function moduleBackups(cfg, id, kind = "module") {
   let names; try { names = fs.readdirSync(path.join(cfg.dataDir, "module-backups")).filter(f => f.endsWith(".json")); } catch { return []; }
   const out = [];
   for (const n of names) {
     try {
       const name = n.slice(0, -5), r = parseJson(fs.readFileSync(recordFile(cfg, name)));
-      if (backupName(name) && r.id === id && fs.existsSync(path.join(cfg.moduleBackupDir, name, "module.json"))) out.push({ backup: name, version: r.version, at: r.at, files: Object.keys(r.files).length, sha256: folderSha(r.files), ...(r.mixed ? { mixed: true } : {}) });
+      if (backupName(name) && r.id === id && (r.kind ?? "module") === kind && fs.existsSync(path.join(cfg.moduleBackupDir, name, `${kind}.json`))) out.push({ backup: name, version: r.version, at: r.at, files: Object.keys(r.files).length, sha256: folderSha(r.files), ...(r.mixed ? { mixed: true } : {}) });
     } catch { /* a damaged record: that backup can't be put back */ }
   }
   return out.sort((a, b) => String(b.at).localeCompare(String(a.at)));
 }
 
 /** A backup's files, checked against its fingerprint and read again one at a time as they go in: { files: [{ rel, sha, data() }], sha256 }. */
-function readBackup(cfg, id, name) {
+function readBackup(cfg, id, name, kind = "module") {
   if (!backupName(name)) throw new Error("That isn't a backup's name.");
   let rec; try { rec = parseJson(fs.readFileSync(recordFile(cfg, name))); } catch { throw new Error(`There is no fingerprint for a backup "${name}", so it can't be put back (backups made before 0.20.0 have none). restore: "list" shows those that can.`); }
-  if (rec.id !== id) throw new Error(`That backup is of "${rec.id}", not "${id}".`);
+  if (rec.id !== id || (rec.kind ?? "module") !== kind) throw new Error(`That backup is of "${rec.id}"${rec.id === id ? ` the ${rec.kind ?? "module"}` : ""}, not "${id}"${rec.id === id ? ` the ${kind}` : ""}.`);
   const dir = path.join(cfg.moduleBackupDir, name);
   if (!fs.existsSync(dir)) throw new Error(`The backup ${dir} is gone.`);
   if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`${dir} is a link, not a backup.`);
@@ -171,6 +171,85 @@ function readBackup(cfg, id, name) {
   }
   if (wrong.length) throw new Error(`The backup ${name} has changed since it was made (${wrong.slice(0, 5).join(", ")}), so it wasn't put back. Nothing was changed.`);
   return { files, sha256: folderSha(rec.files), mixed: !!rec.mixed };
+}
+
+/** Do a file step, trying again for a few seconds while something (a virus scanner, mostly) holds the file. */
+function holding(f, budget) {
+  for (;;) {
+    try { return f(); } catch (e) {
+      if (!["EBUSY", "EPERM", "EACCES"].includes(e.code) || budget.ms <= 0) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250); budget.ms -= 250;
+    }
+  }
+}
+
+/** Put a package's files in its folder: back the old folder up with its fingerprint, write, clean and read everything back. The caller holds `swapping`.
+    putBack: the folder is a failed install whose backup goes in again, so it isn't backed up itself. */
+function place(cfg, { id, kind, target, cur, files, source, restore, wasMixed, clean, dryRun, tool, putBack = false }, log) {
+  const label = kind === "module" ? id : `${kind}-${id}`;
+  let next; try { next = parseJson(files.find(f => f.rel === `${kind}.json`)?.data() ?? Buffer.from("{}")); if (restore && !next.id) throw 0; } catch (e) { if (!restore) throw e; throw new Error(`That backup's ${kind}.json is broken or missing (it was made after a swap that failed): pick another. Nothing was changed.`); }
+  if (next.id !== id) throw new Error(`That ${restore ? "backup" : "zip"} holds "${next.id}", not "${id}". Nothing was changed.`);
+  /* a package that says persistentStorage keeps its own data in storage/: what is there now stays as it is, whatever goes in (0.21.0) */
+  const stores = !!(cur.persistentStorage || next.persistentStorage), present = walk(target);
+  if (stores) { const own = new Set(present.filter(x => /^storage\//i.test(x)).map(x => x.toLowerCase())); files = files.filter(f => !own.has(f.rel.toLowerCase())); }
+  const keep = new Set(files.map(f => f.rel.toLowerCase()));
+  const stale = present.filter(r => !keep.has(r.toLowerCase()) && !(stores && /^storage\//i.test(r)));
+  /* a file whose name changes only in case: Windows would keep the old name, so it is removed before the new one is written */
+  const byLower = new Map(present.map(r => [r.toLowerCase(), r]));
+  const recased = files.map(f => byLower.get(f.rel.toLowerCase())).filter((old, i) => old && old !== files[i].rel);
+  const report = { id, from: cur.version, to: next.version, ...source, files: files.length, stale: clean ? stale : [], kept: clean ? [] : stale };
+  if (dryRun) return { ...report, dryRun: true, changed: false };
+
+  const mixed = mixedFile(cfg, id, kind), wait = { ms: 6000 };
+  let backup = null, backupSha = null;
+  if (!putBack) {
+    /* back up the whole folder first, and check the copy */
+    fs.mkdirSync(cfg.moduleBackupDir, { recursive: true });
+    backup = path.join(cfg.moduleBackupDir, `${stamp()}-${label}-${inName(cur.version)}`);
+    for (let n = 2; fs.existsSync(backup); n++) backup = path.join(cfg.moduleBackupDir, `${stamp()}-${label}-${inName(cur.version)}-${n}`);
+    fs.cpSync(target, backup, { recursive: true, errorOnExist: true, force: false });
+    /* the backup is compared file by file by hash, not size (0.12.0) */
+    const hashes = {}, short = present.filter(r => { try { hashes[r] = sha256(fs.readFileSync(path.join(backup, ...r.split("/")))); return hashes[r] !== sha256(fs.readFileSync(path.join(target, ...r.split("/")))); } catch { return true; } });
+    if (short.length) throw new Error(`The backup in ${backup} doesn't match the folder (${short.slice(0, 5).join(", ")}). Nothing was changed.`);
+    /* its fingerprint, so this backup can be put back later; without it the swap still goes on */
+    try {
+      const rec = { id, ...(kind === "module" ? {} : { kind }), version: cur.version ?? null, at: new Date().toISOString(), ...(fs.existsSync(mixed) ? { mixed: true } : {}), files: hashes };
+      const f = recordFile(cfg, path.basename(backup)); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(rec)); backupSha = folderSha(rec.files);
+    } catch (e) { log("admin", `${tool} ${label}: the backup's fingerprint wasn't saved (${e.code || e.message})`); }
+    log("admin", `${tool} ${label}: backup ${backup}`);
+  }
+
+  try { fs.writeFileSync(mixed, ""); } catch { /* only a label for the next backup */ }
+  /* write every file over the old one (Copy-Item -Force style), then take away what the release no longer has */
+  const failed = [], matches = f => { try { return sha256(fs.readFileSync(path.join(target, ...f.rel.split("/")))) === f.sha; } catch { return false; } };
+  /* a file of the old version stands where the new one has a folder, or (putting back) the other way round */
+  const above = rel => rel.toLowerCase().split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/"));
+  const folders = new Set(files.flatMap(f => above(f.rel)));
+  const clash = clean ? stale.filter(o => folders.has(o.toLowerCase()) || (putBack && above(o).some(d => keep.has(d)))) : [];
+  for (const old of [...recased, ...clash]) { try { fs.unlinkSync(path.join(target, ...old.split("/"))); } catch (e) { failed.push({ file: old, error: `not renamed: ${e.code || e.message}` }); } }
+  if (putBack) { try { removeEmptyDirs(target); } catch { /* the write says it */ } }
+  for (const f of files) {
+    const dest = path.join(target, ...f.rel.split("/"));
+    if (!dest.startsWith(target + path.sep)) { failed.push({ file: f.rel, error: "outside the folder" }); continue; }
+    try { if (matches(f)) continue; fs.mkdirSync(path.dirname(dest), { recursive: true }); holding(() => fs.writeFileSync(dest, f.data()), wait); } catch (e) { failed.push({ file: f.rel, error: e.code || e.message }); }
+  }
+  const removed = clash.filter(o => !failed.some(f => f.file === o));
+  if (clean && !failed.length) {
+    for (const r of stale.filter(x => !clash.includes(x))) { try { holding(() => fs.unlinkSync(path.join(target, ...r.split("/"))), wait); removed.push(r); } catch (e) { failed.push({ file: r, error: `not removed: ${e.code || e.message}` }); } }
+    try { removeEmptyDirs(target); } catch { /* an empty folder left behind is harmless */ }
+  }
+
+  /* read every file back and compare it with the zip by its hash */
+  const mismatched = [];
+  for (const f of files) { if (!matches(f)) mismatched.push(f.rel); }
+  const ok = !failed.length && !mismatched.length;
+  if (ok && !wasMixed) { try { fs.rmSync(mixed, { force: true }); } catch { /* only a label */ } }
+  log("admin", `${tool} ${label}: ${cur.version} -> ${next.version}, ${files.length - mismatched.length}/${files.length} files match the ${restore ? `backup ${restore}` : "zip"}${removed.length ? `, ${removed.length} removed` : ""}${ok ? "" : ", NOT CLEAN"}`);
+  /* a folder whose manifest was broken can't be put back, so no undo is offered for it */
+  const undo = backupSha && !cur.broken ? { restore: path.basename(backup), sha256: backupSha } : null;
+  return { ...report, changed: true, ok, ...(wasMixed ? { mixed: true } : {}), backup, undo, verified: files.length - mismatched.length, mismatched, removed, failed,
+    next: ok ? (wasMixed ? "This backup was taken after a swap that hadn't gone in whole, so the folder may be a mix of two versions. " : "") + "Pages load the new files when they reload; Foundry lists the new version after the world is relaunched (world_switch with relaunch: true)."
+      : `Some files didn't go in. The old folder is in ${backup}; ${undo ? `put it back with ${tool} (undo has the arguments)` : cur.broken ? "it was already broken, so put another backup back (restore: \"list\" shows them)" : "the bridge can't put it back, because its fingerprint wasn't saved: copy it back by hand"}, or try again.` };
 }
 
 let swapping = false;
@@ -224,60 +303,224 @@ export async function swapModule(cfg, { id, manifest, zip, restore, sha256: want
       files = all.filter(f => f.name.startsWith(root)).map(f => ({ rel: f.name.slice(root.length), sha: sha256(f.data), data: () => f.data }));
       source = { manifestVersion, zip: { url: zipUrl, sha256: zipSha, bytes: buf.length } };
     }
-    let next; try { next = parseJson(files.find(f => f.rel === "module.json")?.data() ?? Buffer.from("{}")); if (restore && !next.id) throw 0; } catch (e) { if (!restore) throw e; throw new Error("That backup's module.json is broken or missing (it was made after a swap that failed): pick another. Nothing was changed."); }
-    if (next.id !== id) throw new Error(`That ${restore ? "backup" : "zip"} holds "${next.id}", not "${id}". Nothing was changed.`);
-    const keep = new Set(files.map(f => f.rel.toLowerCase()));
-    const present = walk(target), stale = present.filter(r => !keep.has(r.toLowerCase()));
-    /* a file whose name changes only in case: Windows would keep the old name, so it is removed before the new one is written */
-    const byLower = new Map(present.map(r => [r.toLowerCase(), r]));
-    const recased = files.map(f => byLower.get(f.rel.toLowerCase())).filter((old, i) => old && old !== files[i].rel);
-    const report = { id, from: cur.version, to: next.version, ...source, files: files.length, stale: clean ? stale : [], kept: clean ? [] : stale };
-    if (dryRun) return { ...report, dryRun: true, changed: false };
-
-    /* back up the whole folder first, and check the copy */
-    fs.mkdirSync(cfg.moduleBackupDir, { recursive: true });
-    let backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${inName(cur.version)}`);
-    for (let n = 2; fs.existsSync(backup); n++) backup = path.join(cfg.moduleBackupDir, `${stamp()}-${id}-${inName(cur.version)}-${n}`);
-    fs.cpSync(target, backup, { recursive: true, errorOnExist: true, force: false });
-    /* the backup is compared file by file by hash, not size (0.12.0) */
-    const hashes = {}, short = present.filter(r => { try { hashes[r] = sha256(fs.readFileSync(path.join(backup, ...r.split("/")))); return hashes[r] !== sha256(fs.readFileSync(path.join(target, ...r.split("/")))); } catch { return true; } });
-    if (short.length) throw new Error(`The backup in ${backup} doesn't match the folder (${short.slice(0, 5).join(", ")}). Nothing was changed.`);
-    /* its fingerprint, so this backup can be put back later; without it the swap still goes on */
-    let backupSha = null;
-    const mixed = mixedFile(cfg, id);
-    try {
-      const rec = { id, version: cur.version ?? null, at: new Date().toISOString(), ...(fs.existsSync(mixed) ? { mixed: true } : {}), files: hashes };
-      const f = recordFile(cfg, path.basename(backup)); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(rec)); backupSha = folderSha(rec.files);
-    } catch (e) { log("admin", `module_swap ${id}: the backup's fingerprint wasn't saved (${e.code || e.message})`); }
-    log("admin", `module_swap ${id}: backup ${backup}`);
-
-    try { fs.writeFileSync(mixed, ""); } catch { /* only a label for the next backup */ }
-    /* write every file over the old one (Copy-Item -Force style), then take away what the release no longer has */
-    const failed = [];
-    for (const old of recased) { try { fs.unlinkSync(path.join(target, ...old.split("/"))); } catch (e) { failed.push({ file: old, error: `not renamed: ${e.code || e.message}` }); } }
-    for (const f of files) {
-      const dest = path.join(target, ...f.rel.split("/"));
-      if (!dest.startsWith(target + path.sep)) { failed.push({ file: f.rel, error: "outside the folder" }); continue; }
-      try { fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, f.data()); } catch (e) { failed.push({ file: f.rel, error: e.code || e.message }); }
-    }
-    const removed = [];
-    if (clean && !failed.length) {
-      for (const r of stale) { try { fs.unlinkSync(path.join(target, ...r.split("/"))); removed.push(r); } catch (e) { failed.push({ file: r, error: `not removed: ${e.code || e.message}` }); } }
-      try { removeEmptyDirs(target); } catch { /* an empty folder left behind is harmless */ }
-    }
-
-    /* read every file back and compare it with the zip by its hash */
-    const mismatched = [];
-    for (const f of files) { let ok = false; try { ok = sha256(fs.readFileSync(path.join(target, ...f.rel.split("/")))) === f.sha; } catch { ok = false; } if (!ok) mismatched.push(f.rel); }
-    const ok = !failed.length && !mismatched.length;
-    if (ok && !wasMixed) { try { fs.rmSync(mixed, { force: true }); } catch { /* only a label */ } }
-    log("admin", `module_swap ${id}: ${cur.version} -> ${next.version}, ${files.length - mismatched.length}/${files.length} files match the ${restore ? `backup ${restore}` : "zip"}${removed.length ? `, ${removed.length} removed` : ""}${ok ? "" : ", NOT CLEAN"}`);
-    /* a folder whose module.json was broken can't be put back, so no undo is offered for it */
-    const undo = backupSha && !cur.broken ? { restore: path.basename(backup), sha256: backupSha } : null;
-    return { ...report, changed: true, ok, backup, undo, verified: files.length - mismatched.length, mismatched, removed, failed,
-      next: ok ? (wasMixed ? "This backup was taken after a swap that hadn't gone in whole, so the folder may be a mix of two versions. " : "") + "Pages load the new files when they reload; Foundry lists the new version after the world is relaunched (world_switch with relaunch: true)."
-        : `Some files didn't go in. The old folder is in ${backup}; ${undo ? "put it back with module_swap (undo has the arguments)" : cur.broken ? "it was already broken, so put another backup back (restore: \"list\" shows them)" : "module_swap can't put it back, because its fingerprint wasn't saved: copy it back by hand"}, or try again.` };
+    return place(cfg, { id, kind: "module", target, cur, files, source, restore, wasMixed, clean, dryRun, tool: "module_swap" }, log);
   } finally { swapping = false; }
+}
+
+/* ---------- other makers' packages (0.21.0, the owner's OK 2026-12-23: "From now on, hands-free") ----------
+   module_swap installs only from swapSources. package_update brings a module or game system that is ALREADY installed to its maker's newest
+   release, the way Foundry's own Update button does: the address is always the `manifest` in the package's installed manifest file, never one a caller
+   gives, and the zip is the one that manifest names. The caller names the zip's sha256 (from a dry run), so only what was looked at goes in. */
+const KINDS = ["system", "module"];
+const PACKAGE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const LIMITS = { zip: 600 * 1024 * 1024, unpacked: { maxBytes: 1500 * 1024 * 1024, maxFiles: 40000 } };
+
+/** Whether an address may be fetched for a package: https at a public name (no number addresses, no names of this network); updateTestOrigins is for tests. */
+export function publicAddress(url, testOrigins = []) {
+  let u; try { u = new URL(url); } catch { return false; }
+  if (u.username || u.password) return false;
+  if ((testOrigins ?? []).includes(u.origin)) return true;
+  const h = u.hostname.toLowerCase().replace(/\.$/, "");
+  return u.protocol === "https:" && (u.port === "" || u.port === "443") && /^[a-z0-9.-]+\.[a-z][a-z0-9-]*$/.test(h) && !/(^|\.)(localhost|local|internal|lan|home|arpa)$/.test(h);
+}
+
+/** An address as it may be shown or logged: no user, password or query, which can hold a key. */
+const shown = url => { try { const u = new URL(url); return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 200); } catch { return "an address that can't be read"; } };
+
+/** Fetch from a package maker's host: every redirect (at most six) must be a public address too; read in pieces up to maxBytes. */
+async function fetchPublic(cfg, url, { timeoutMs = 10000, maxBytes = 5 * 1024 * 1024 } = {}) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let u = url, r;
+  for (let hop = 0; ; hop++) {
+    if (!publicAddress(u, cfg.updateTestOrigins)) throw new Error(`${hop ? `${shown(url)} redirects to ` : ""}${shown(u)}${hop ? ", which" : ""} isn't a public https address, so the bridge doesn't fetch it.`);
+    r = await fetch(u, { signal, redirect: "manual", headers: { "cache-control": "no-cache", "user-agent": "foundry-claude-bridge" } });
+    if (r.status < 300 || r.status >= 400) break;
+    await r.body?.cancel().catch(() => {});
+    if (hop >= 6) throw new Error(`${shown(url)} redirects too many times.`);
+    try { u = new URL(r.headers.get("location") ?? "", u).href; } catch { throw new Error(`${shown(url)} redirects to no address.`); }
+  }
+  if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`${shown(url)} answered ${r.status}.`); }
+  const parts = []; let n = 0;
+  for await (const chunk of r.body ?? []) { n += chunk.length; if (n > maxBytes) throw new Error(`${shown(url)} is larger than ${Math.round(maxBytes / 1048576)} MB.`); parts.push(Buffer.from(chunk)); }
+  return Buffer.concat(parts);
+}
+
+const same = (a, b) => String(a ?? "").replace(/^v/i, "") === String(b ?? "").replace(/^v/i, "");
+/** Whether version v is past a compatibility maximum: "14" allows every 14.x. */
+const list = x => Array.isArray(x) ? x : [];
+const past = (v, max) => { const n = String(max).split(".").length; return newer(String(v).split(".").slice(0, n).join("."), max); };
+
+/** Why a manifest can't run here, in words: Foundry's core version, and the installed (or about to be installed) systems it names. */
+export function unsupported(man, { core, systems = {}, ids = null }) {
+  const out = [], c = man.compatibility ?? {};
+  if (core && c.minimum && newer(c.minimum, core)) out.push(`needs Foundry ${c.minimum} or later (this is ${core})`);
+  if (core && c.maximum && past(core, c.maximum)) out.push(`says it only runs up to Foundry ${c.maximum} (this is ${core})`);
+  const named = list(man.relationships?.systems).filter(x => x?.id && systems[x.id]);
+  for (const x of named) {
+    if (x.compatibility?.minimum && newer(x.compatibility.minimum, systems[x.id])) out.push(`needs ${x.id} ${x.compatibility.minimum} or later (${systems[x.id]} is installed)`);
+    if (x.compatibility?.maximum && past(systems[x.id], x.compatibility.maximum)) out.push(`says it only runs up to ${x.id} ${x.compatibility.maximum} (${systems[x.id]} is installed)`);
+  }
+  const missing = ids ? list(man.relationships?.requires).map(x => x?.id).filter(x => x && !ids.has(x)) : [];
+  if (missing.length) out.push(`needs ${missing.join(", ")}, which ${missing.length > 1 ? "aren't" : "isn't"} installed`);
+  return out;
+}
+
+/** Every module and system installed, from their manifest files: [{ kind, id, version, manifest, ... }]. */
+export function installedPackages(cfg) {
+  const out = [];
+  for (const kind of KINDS) {
+    const dir = path.join(cfg.foundryDataPath, `${kind}s`);
+    let names; try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const n of names.sort()) {
+      const f = path.join(dir, n, `${kind}.json`); if (!fs.existsSync(f)) continue;
+      try { const m = parseJson(fs.readFileSync(f)); if (m.id !== n) throw new Error(`its ${kind}.json says it is "${m.id}"`); out.push({ kind, id: n, version: String(m.version), manifest: m.manifest || null, protected: !!m.protected, cur: m, ...(fs.existsSync(mixedFile(cfg, n, kind)) ? { mixed: true } : {}) }); }
+      catch (e) { out.push({ kind, id: n, version: null, error: `its ${kind}.json can't be used: ${e.message}` }); }
+    }
+  }
+  return out;
+}
+
+/** The newest manifest of an installed package, from its own maker's address. Its download must be a public address, and the owner's own modules keep module_swap's rule (0.12.0). */
+async function newestManifest(cfg, p) {
+  if (p.error) throw new Error(p.error);
+  if (p.protected) throw new Error("it is a paid (protected) package, which only Foundry's setup page can update");
+  if (!p.manifest) throw new Error(`its ${p.kind}.json names no manifest address`);
+  let man; const buf = await fetchPublic(cfg, p.manifest);
+  try { man = parseJson(buf); } catch { throw new Error(`${shown(p.manifest)} isn't a manifest`); }
+  if (man?.id !== p.id) throw new Error(`${shown(p.manifest)} is for "${man?.id}", not "${p.id}"`);
+  if (!man.version || typeof man.download !== "string") throw new Error(`${shown(p.manifest)} names no version or no download`);
+  if (!publicAddress(man.download, cfg.updateTestOrigins)) throw new Error(`its download ${shown(man.download)} isn't a public https address`);
+  if (allowedSource(p.manifest, cfg.swapSources) && !sameHome(man.download, p.manifest)) throw new Error(`its download isn't from its own repo's main branch or releases`);
+  return man;
+}
+
+/** Whether version a is older than b: number parts first, and at the same numbers a beta (1.2.0-beta1) before the release. "1.2.3b" counts as 1.2.3. */
+export function olderVersion(a, b) {
+  const cut = v => { const m = String(v ?? "").trim().replace(/^v/i, "").match(/^([\d.]*\d)?(.*)$/); return { n: (m[1] ?? "").split(".").map(Number), pre: /^[-_. ]?(alpha|beta|rc|pre|dev|test)/i.test(m[2]), rest: m[2] }; };
+  const x = cut(a), y = cut(b);
+  for (let i = 0; i < Math.max(x.n.length, y.n.length); i++) { const d = (x.n[i] ?? 0) - (y.n[i] ?? 0); if (d) return d < 0; }
+  if (x.pre !== y.pre) return x.pre;
+  return x.rest !== y.rest && x.rest.localeCompare(y.rest, "en", { numeric: true }) < 0;
+}
+const isOlder = (man, p) => olderVersion(man.version, p.version);
+
+/** The game system of a world when its folder may be half one version and half another ({ id, backup }), else null. */
+export function halfSystem(cfg, worldId) {
+  const id = new FoundryAdmin(cfg).find(worldId)?.system;
+  if (!id || !fs.existsSync(mixedFile(cfg, id, "system"))) return null;
+  return { id, backup: moduleBackups(cfg, id, "system").find(b => !b.mixed)?.backup ?? null };
+}
+
+/** What is new: every installed package against its maker's newest manifest. Reads only. */
+export async function checkPackages(cfg, core) {
+  const all = installedPackages(cfg), updates = [], unchecked = [], systems = Object.fromEntries(all.filter(p => p.kind === "system" && p.version).map(p => [p.id, p.version]));
+  const ids = new Set(all.map(p => p.id));
+  let i = 0, current = 0;
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    while (i < all.length) {
+      const p = all[i++];
+      try {
+        const m = await newestManifest(cfg, p);
+        if (same(m.version, p.version) && !p.mixed) {
+          /* an address that names the installed version itself never tells of a newer one */
+          if (p.version.length > 2 && new URL(p.manifest).pathname.split("/").some(x => same(x, p.version))) throw new Error(`its manifest address names version ${p.version} itself, so it can't say whether there is a newer one`);
+          current++; continue;
+        }
+        const why = [...(isOlder(m, p) ? [`is older than the installed ${p.version}`] : []), ...unsupported(m, { core, systems, ids })];
+        /* a new game system can leave installed modules behind: the ones whose own manifests say so */
+        const behind = p.kind === "system" ? all.filter(x => x.kind === "module" && x.cur && unsupported(x.cur, { systems: { [p.id]: String(m.version) } }).length).map(x => x.id) : [];
+        updates.push({ kind: p.kind, id: p.id, from: p.version, to: String(m.version), ...(p.mixed ? { halfInstalled: true } : {}), ...(why.length ? { unsupported: why } : {}),
+          compatibility: m.compatibility ?? null, notes: m.changelog || m.url || null, ...(behind.length ? { modulesNotReadyForIt: behind } : {}), ...(m.manifest && m.manifest !== p.manifest ? { newManifestAddress: shown(m.manifest) } : {}) });
+      } catch (e) { unchecked.push({ kind: p.kind, id: p.id, version: p.version, why: e.message }); }
+    }
+  }));
+  const by = (a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id);
+  return { core: core ?? null, installed: all.length, current, updates: updates.sort(by), unchecked: unchecked.sort(by) };
+}
+
+const TOTAL_ZIPS = 1500 * 1024 * 1024;   /* the packed zips of one run stay in memory until they are put in */
+
+/** Why the disk can't hold a run, in words, or null: each old folder's backup, and the new files beside the old ones. */
+function noRoom(cfg, out) {
+  const need = Math.round(out.reduce((n, p) => n + (p.oldBytes ?? 0) + (p.newBytes ?? 0), 0) / 1048576) + 1024;
+  const free = [cfg.moduleBackupDir, cfg.foundryDataPath].map(freeMBAt).filter(x => x != null);
+  return free.length && Math.min(...free) < need ? `this needs about ${need} MB free (the old versions are kept as backups in ${cfg.moduleBackupDir}), and there are ${Math.min(...free)} MB` : null;
+}
+
+/**
+ * Get packages ready while the world still runs: download and check each zip (or a backup, with restore). Changes nothing.
+ * wanted: [{ id, kind = "module", sha256, restore }]. Answers [{ kind, id, from, to, sha256, install() }]; install() runs with no world open.
+ */
+export async function preparePackages(cfg, wanted, { core, dryRun = false } = {}, log = () => {}) {
+  const all = installedPackages(cfg), out = [], keys = new Set(); let held = 0; const ids = new Set(all.map(p => p.id));
+  const systems = Object.fromEntries(all.filter(p => p.kind === "system" && p.version).map(p => [p.id, p.version]));
+  for (const w of [...wanted].sort((a, b) => KINDS.indexOf(a.kind ?? "module") - KINDS.indexOf(b.kind ?? "module"))) {   /* a system first: the modules are then judged against its new version */
+    const kind = w.kind ?? "module", id = w.id, name = kind === "module" ? id : `${kind} ${id}`;
+    try {
+      if (!KINDS.includes(kind) || !PACKAGE_ID.test(id)) throw new Error("that isn't a package id");
+      if (keys.has(`${kind} ${id}`)) throw new Error("it is named twice"); keys.add(`${kind} ${id}`);
+      const p = all.find(x => x.kind === kind && x.id === id), target = path.join(cfg.foundryDataPath, `${kind}s`, id);
+      if (!p && !(w.restore && fs.existsSync(target))) throw new Error(`no ${kind} "${id}" is installed (package_update only updates what is installed)`);
+      const real = fs.realpathSync.native(target), plain = process.platform === "win32" ? real.toLowerCase() === path.resolve(target).toLowerCase() : real === path.resolve(target);
+      if (fs.lstatSync(target).isSymbolicLink() || !plain) throw new Error(`${target} is a link; the bridge only replaces plain folders`);
+      const want = String(w.sha256 ?? "").toLowerCase(), cur = p?.cur ?? { version: "unknown", broken: true };
+      if (!dryRun && !/^[0-9a-f]{64}$/.test(want)) throw new Error("give its sha256 (a dryRun shows it)");
+      const put = (files, source, extra = {}) => { swapping = true; try { return place(cfg, { id, kind, target, cur, files, source, clean: true, dryRun: false, tool: "package_update", ...extra }, log); } finally { swapping = false; } };
+      if (w.restore) {
+        const b = readBackup(cfg, id, w.restore, kind);
+        if (want ? want !== b.sha256 : !dryRun) throw new Error(`that backup's sha256 is ${b.sha256}, not the one asked for`);
+        const to = parseJson(b.files.find(f => f.rel === `${kind}.json`)?.data() ?? Buffer.from("{}")).version ?? "unknown";
+        if (kind === "system") systems[id] = to;
+        out.push({ kind, id, from: cur.version, to, restore: w.restore, sha256: b.sha256, files: b.files.length, oldBytes: folderBytes(target), newBytes: folderBytes(path.join(cfg.moduleBackupDir, w.restore)), install: () => put(readBackup(cfg, id, w.restore, kind).files, { restored: w.restore, sha256: b.sha256 }, { restore: w.restore, wasMixed: b.mixed }) });
+        continue;
+      }
+      const man = await newestManifest(cfg, p), why = [...(isOlder(man, p) ? [`is older than the installed ${p.version} (restore puts an older one back)`] : []), ...unsupported(man, { core, systems, ids })];
+      if (why.length) throw new Error(`${man.version} ${why.join(" and ")}`);
+      const buf = await fetchPublic(cfg, man.download, { timeoutMs: 600000, maxBytes: LIMITS.zip }), sha = sha256(buf);
+      if (want && want !== sha) throw new Error(`the zip's sha256 is ${sha}, not the ${want} asked for (a newer release, or a changed one: do a dryRun again)`);
+      if ((held += dryRun ? 0 : buf.length) > TOTAL_ZIPS) throw new Error("the zips of this run come to more than 1500 MB: do it in two runs");
+      const open = () => { const z = readZip(buf, LIMITS.unpacked), root = moduleRoot(z, `${kind}.json`); return z.filter(f => f.name.startsWith(root)).map(f => ({ rel: f.name.slice(root.length), sha: sha256(f.data), data: () => f.data })); };
+      /* opened once now, so a damaged or wrong zip is refused before the world closes, and again at the install (only the packed zip is kept in memory) */
+      const files = open(), next = parseJson(files.find(f => f.rel === `${kind}.json`).data());
+      if (next.id !== id) throw new Error(`the zip holds "${next.id}"`);
+      if (!same(next.version, man.version)) throw new Error(`the zip holds version ${next.version}, but its manifest says ${man.version}`);
+      if (kind === "system") systems[id] = String(next.version);
+      out.push({ kind, id, from: cur.version, to: String(next.version), sha256: sha, bytes: buf.length, oldBytes: folderBytes(target), newBytes: files.reduce((n, f) => n + f.data().length, 0), files: files.length, download: shown(man.download), ...(next.manifest && next.manifest !== p.manifest ? { newManifestAddress: shown(next.manifest) } : {}),
+        install: () => put(open(), { zip: { url: man.download, sha256: sha, bytes: buf.length } }) });
+    } catch (e) { if (!dryRun) throw new Error(`Not updating anything: ${name}: ${e.message}.`); out.push({ kind, id, error: e.message }); }
+  }
+  const room = dryRun ? null : noRoom(cfg, out);
+  if (room) throw new Error(`Not updating anything: ${room}.`);
+  return out;
+}
+
+/** Put the version before an install back from its backup, with no world open. Answers whether it is whole again; never throws. */
+export function putBack(cfg, { kind, id, to, undo }, log = () => {}) {
+  if (swapping) return false;
+  swapping = true;
+  try {
+    const b = readBackup(cfg, id, undo.restore, kind), target = path.join(cfg.foundryDataPath, `${kind}s`, id);
+    return place(cfg, { id, kind, target, cur: { version: `${to}, partly` }, files: b.files, source: {}, restore: undo.restore, wasMixed: b.mixed, clean: true, dryRun: false, tool: "package_update", putBack: true }, log).ok && !b.mixed;
+  } catch (e) { log("admin", `package_update ${id}: not put back (${e.message})`); return false; } finally { swapping = false; }
+}
+
+/** Put prepared packages in, one by one, with no world open. One that doesn't go in whole is put back from its backup, and the rest are left. Never throws. */
+export function installPrepared(cfg, prepared, log = () => {}) {
+  const done = []; let stop = false;
+  for (const p of prepared) {
+    const what = { kind: p.kind, id: p.id, from: p.from, to: p.to };
+    if (stop) { done.push({ ...what, ok: false, skipped: true, error: "left as it was, because one before it failed" }); continue; }
+    if (swapping) { done.push({ ...what, ok: false, error: "a module swap was running; nothing was changed" }); stop = true; continue; }
+    let r = null, error = null;
+    try { r = p.install(); } catch (e) { error = e.message; }
+    if (r?.ok) { done.push({ ...what, ok: true, files: r.files, verified: r.verified, removed: r.removed.length, ...(r.mixed ? { mixed: true, note: "This backup was made of a folder that may already have been a mix of two versions: put a release in, or an older backup." } : {}), backup: r.backup, undo: r.undo ? { id: p.id, kind: p.kind, ...r.undo } : null,
+      ...(p.kind === "system" && r.undo ? { undoNote: "Once a world has run on the new version its data is migrated: going back also needs that world's Foundry backup." } : {}) }); continue; }
+    stop = true;
+    if (!r) { done.push({ ...what, ok: false, error }); continue; }   /* place() throws only before its first write */
+    const back = r.undo ? putBack(cfg, { ...what, undo: r.undo }, log) : false;   /* false too when what went back was itself a mix */
+    done.push({ ...what, ok: false, error: `not every file went in (${[...r.failed.map(f => `${f.file}: ${f.error}`), ...r.mismatched].slice(0, 5).join("; ")})`, putBack: back, backup: r.backup, ...(back ? {} : { mixed: true, note: `The folder may be a mix of two versions; the old one is in ${r.backup}.` }) });
+  }
+  return done;
 }
 
 /* ---------- Foundry's own setup routes ---------- */
@@ -333,11 +576,17 @@ export class FoundryAdmin {
     const out = [];
     for (const n of names) {
       try {
-        const w = JSON.parse(fs.readFileSync(path.join(dir, n, "world.json"), "utf8"));
+        const w = parseJson(fs.readFileSync(path.join(dir, n, "world.json")));
         out.push({ id: w.id ?? n, title: w.title ?? n, system: w.system ?? null, coreVersion: w.coreVersion ?? w.compatibility?.verified ?? null });
       } catch { /* not a world */ }
     }
     return out;
+  }
+
+  /** World folders whose world.json is there but can't be read: worlds() leaves them out. */
+  unreadable() {
+    const dir = path.join(this.cfg.foundryDataPath, "worlds");
+    return fs.readdirSync(dir).filter(n => { const f = path.join(dir, n, "world.json"); if (!fs.existsSync(f)) return false; try { parseJson(fs.readFileSync(f)); return false; } catch { return true; } });
   }
 
   find(name) {

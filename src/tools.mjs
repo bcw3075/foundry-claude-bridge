@@ -3,7 +3,7 @@
 import path from "node:path";
 import { z } from "zod";
 import * as ui from "./ui.mjs";
-import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping, folderBytes, freeMBAt, databasesClosed, locksSeen, FoundryLog, databaseFaults } from "./admin.mjs";
+import { swapModule, FoundryAdmin, readAdminPassword, newer, scrub, loopback, within, restartApp, isSwapping, folderBytes, freeMBAt, databasesClosed, locksSeen, FoundryLog, databaseFaults, checkPackages, preparePackages, installPrepared, putBack, halfSystem, moduleBackups } from "./admin.mjs";
 import { updateBridge, lastUpdate, isUpdating } from "./update.mjs";
 
 const json = v => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 1) }] });
@@ -66,6 +66,8 @@ async function fightPlanOnce({ combatId, requestId, plan, generation, model, che
 /* the MCP server is built fresh for every request, so the running world switch is kept here, once per process */
 let lateLaunch = 0;   /* when a launch last ran out of time: that world may still be loading (0.19.0) */
 let switching = null;
+let updating = null;   /* package_update's last run: its packages, steps, result or error (0.21.0) */
+let installed = null;  /* its last run that put something in: kept when a dry run follows, for the undo */
 
 export function registerTools(server, foundry, cfg, audit, sessions = null, worker = null, painter = null, hooks = {}) {
   const tool = (name, def, run) => server.registerTool(name, def, async (args, extra) => {
@@ -322,6 +324,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
         sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(), clean: z.boolean().default(true), dryRun: z.boolean().default(false)
       }, annotations: ADMIN
     }, async args => {
+      if (args.restore !== "list" && updating && !updating.done && !updating.dryRun) throw new Error("package_update is putting packages in; try again when it ends (package_update with follow: true).");
       if ([args.manifest, args.zip, args.restore].filter(Boolean).length > 1) throw new Error("Give one of manifest, zip or restore.");
       return json(await swapModule(cfg, args, log));
     });
@@ -336,6 +339,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       }, annotations: ADMIN
     }, async ({ sha256, zip, dryRun, force }) => {
       if (!dryRun && switching && !switching.done) throw new Error(`Not updating: a world switch to ${switching.to} is running, and the restart would cut it off.`);
+      if (!dryRun && updating && !updating.done && !updating.dryRun) throw new Error("Not updating: package_update is putting packages in.");
       if (!dryRun && isSwapping()) throw new Error("Not updating: a module swap is running.");
       if (!dryRun && isUpdating()) throw new Error("An update is already running; foundry_status shows bridge.lastUpdate when it is done.");
       if (!dryRun && !force && foundry.state === "ready") {
@@ -383,6 +387,103 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
       return json({ inProgress: true, to: world, steps: rec.steps, note: "Still switching. Call world_switch with no world to see lastSwitch; it says done, with the result or the error, when it ends." });
     });
 
+    if (cfg.packageUpdates) tool("package_update", {
+      title: "Update installed packages",
+      description: "Bring installed modules and game systems, whoever made them, to their makers' newest releases, as Foundry's own Update button does. Only packages already installed, only from the manifest address in each one's installed manifest. With no packages: checks every installed one and lists what is new (updates, unsupported ones with the reason, and unchecked ones, which are never to be called up to date); changes nothing. With packages and dryRun: downloads and checks each and reports its sha256; changes nothing. With packages, each with that sha256: downloads and checks them all first, returns Foundry to its setup screen, backs up every world of a system being updated (Foundry's own backup), puts the packages in (each old folder is backed up, every file read back; one that fails is put back and the rest are left), and launches the world again. Refused while anyone but the bridge and the owner's own test accounts is online or a monster turn is busy; force overrides it. restore puts back one of the bridge's own backups instead (a result's undo has the arguments; restore: \"list\" shows them). Answers inProgress after about 45 s: follow it with package_update and follow: true.",
+      inputSchema: {
+        packages: z.array(z.object({ id: z.string().min(1).max(100), kind: z.enum(["module", "system"]).default("module"),
+          sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional().describe("The zip's sha256 from a dryRun (with restore: the backup's)"),
+          restore: z.string().min(1).max(200).optional().describe("Put back this backup made by the bridge, or \"list\" to see them") })).min(1).max(60).optional(),
+        world: z.string().min(1).max(120).optional().describe("The world to launch afterwards; default: the one running"),
+        dryRun: z.boolean().default(false), follow: z.boolean().default(false).describe("Only report the last install: its steps, results or error"),
+        force: z.boolean().default(false).describe("Go on even with other people online or a monster turn busy: they are disconnected")
+      }, annotations: ADMIN
+    }, async ({ packages, world, dryRun, follow, force }) => {
+      if (follow) return json(updating ? { ...updating, ...(installed && installed !== updating ? { lastInstall: installed } : {}) } : { note: "No install since the bridge started." });
+      const answer = async job => { const x = await within(job.then(r => ({ r }), e => ({ e })), cfg.worldSwitchAnswerS * 1000); if (x?.e) throw x.e; return x?.r; };
+      const core = (await new FoundryAdmin(cfg).status().catch(() => null))?.version ?? null;
+      if (!packages) { const r = await answer(checkPackages(cfg, core)); if (!r) throw new Error("The makers' sites are answering too slowly; try again."); return json(r); }
+      const lists = packages.filter(p => p.restore === "list");
+      if (lists.length) { if (lists.length < packages.length) throw new Error("restore: \"list\" can't be mixed with updates."); return json(lists.map(p => ({ id: p.id, kind: p.kind, backups: moduleBackups(cfg, p.id, p.kind) }))); }
+      if ((switching && !switching.done) || (updating && !updating.done)) throw new Error("A world switch or an update is still running: follow it with world_switch and no world, or with follow: true.");
+      if (isSwapping() || isUpdating()) throw new Error("A module swap or a bridge update is running; try again when it ends.");
+      const plain = p => { const { install, ...x } = p; return x; };
+      const rec = { packages: packages.map(p => p.id), dryRun, started: new Date().toISOString(), steps: [], done: false };
+      const run = async () => {
+        if (!core) throw new Error(`Foundry can't be reached at ${cfg.foundryUrl}, so nothing was done.`);
+        if (dryRun) return { dryRun: true, changed: false, packages: (await preparePackages(cfg, packages, { core, dryRun: true }, log)).map(plain) };
+        if (!loopback(cfg.foundryUrl)) throw new Error(`foundryUrl (${cfg.foundryUrl}) isn't on this machine, so the admin password won't be sent to it.`);
+        if (!readAdminPassword(cfg, { optional: true })) throw new Error(`Packages go in from Foundry's setup page, and there is no admin password file (${cfg.adminPasswordFile}) to sign in there. Nothing was changed.`);
+                const ready = await preparePackages(cfg, packages, { core }, log); rec.steps.push({ step: `${ready.length} downloaded and checked` });
+        const st = await new FoundryAdmin(cfg).status(), to = world ?? (st.active ? st.world : null);   /* read after the downloads: the world may have changed meanwhile */
+        if (!to) throw new Error("No world is running: name the world to launch afterwards.");
+        const half = halfSystem(cfg, to);
+        if (half && !ready.some(p => p.kind === "system" && p.id === half.id)) throw new Error(`The game system ${half.id} is half-installed, so ${to} must not be launched on it: update or restore ${half.id} in the same call. Nothing was changed.`);
+        if (switching && !switching.done) throw new Error(`A world switch to ${switching.to} started meanwhile; nothing was changed. Call again when it ends.`);
+        let results = null, stopped = null, broken = null;
+        /* the switch's own record, so world_switch and bridge_update see that one is running */
+        const sw = switching = { to, for: "package_update", started: new Date().toISOString(), steps: rec.steps, done: false };
+        const between = async ({ admin, mark }) => {
+          try {
+            const lost = ready.some(p => p.kind === "system") ? admin.unreadable() : [];
+            if (lost.length) throw new Error(`the world.json of ${lost.join(", ")} can't be read, so whether it needs a backup first is unknown`);
+            const systems = new Set(ready.filter(p => p.kind === "system").map(p => p.id));
+            for (const w of admin.worlds().filter(x => systems.has(x.system))) {
+              const free = freeMBAt(cfg.foundryBackupsPath), need = Math.round(folderBytes(path.join(cfg.foundryDataPath, "worlds", w.id)) / 1048576) * 1.2 + 1024;
+              if (free != null && free < need) throw new Error(`not enough disk space to back up ${w.title} (${free} MB free)`);
+              const b = await admin.backup(w.id, cfg.worldBackupS * 1000, "Before a system update, by the Foundry bridge's package_update"); mark(`${w.id} backed up by Foundry (${b.id})`);
+            }
+            /* looked at again right before the first write: a backup takes minutes, and someone could have launched a world meanwhile */
+            const now = await admin.status(), c = await databasesClosed(cfg, 30000);
+            if (now.active || !c.closed) throw new Error(now.active ? `${now.world} was launched meanwhile` : `these databases are open: ${c.still.slice(0, 8).join(", ")}`);
+            results = installPrepared(cfg, ready, log); rec.packages = results; installed = rec; mark(`${results.filter(x => x.ok).length} of ${ready.length} packages put in`);
+          } catch (e) { stopped = e.message; mark(`packages not put in: ${e.message}`); }
+          /* a world must not run on a game system that is half one version and half another: its data could be migrated wrongly */
+          broken = halfSystem(cfg, to);
+          return broken ? `The game system ${broken.id} is half-installed${stopped ? ` (${stopped})` : " and couldn't be put back"}, so no world was launched on it. ${broken.backup ? `Its last whole version is the backup ${broken.backup}: package_update puts it back (restore).` : "There is no whole backup of it: update it again."}` : null;
+        };
+        /* the world must not stay closed because of an update: once it is down and Foundry isn't loading it, launch it again, first without
+           what was put in when Foundry refused to launch with it, and at last by restarting the app. Answers words for the error. */
+        const reopen = async why => {
+          if (broken) return "";
+          const running = async () => { const x = await new FoundryAdmin(cfg).status().catch(() => null); return x?.active ? x.world : null; };
+          let up = await running(), said = "";
+          if (up) return ` ${up} is running.`;
+          if (Date.now() - lateLaunch < 120000) return ` Foundry may still be loading ${to}: see foundry_status.`;
+          if (/Foundry couldn't launch/.test(why) && results?.some(x => x.ok)) {
+            for (const x of [...results].reverse()) if (x.ok && x.undo) { x.ok = false; x.putBack = putBack(cfg, x, log); x.error = "Foundry wouldn't launch the world with it"; if (!x.putBack) x.mixed = true; }
+            said = ` The packages were put back${results.some(x => x.mixed) ? ` except ${results.filter(x => x.mixed).map(x => x.id).join(", ")}` : ""}.`; rec.steps.push({ step: "packages put back" });
+            if (halfSystem(cfg, to)) return `${said} No world was launched on a half-installed game system.`;
+          }
+          for (const hard of [false, true]) {
+            const steps = [];
+            try { await switchWorld({ world: to, relaunch: true, force: hard, migrate: false, steps }); } catch (e) { log("admin", `package_update: launching ${to} again: ${e.message}`); }
+            rec.steps.push(...steps); up = await running();
+            if (up) return `${said} ${up} was launched again.`;
+            if (Date.now() - lateLaunch < 120000) return `${said} ${to} is starting again: see foundry_status.`;
+          }
+          return `${said} ${to} could not be launched again: Foundry has no world running.`;
+        };
+        try {
+          const r = await switchWorld({ world: to, relaunch: true, force, migrate: false, steps: sw.steps, between });
+          sw.result = r;
+          if (!results) throw new Error(`No package was put in: ${(stopped ?? r.notes?.join(" ") ?? "the bridge couldn't sign in to Foundry's setup page").replace(/\.$/, "")}. ${r.title} is ${r.bridge === "joined" ? "running again" : "starting"}.`);
+          /* what Foundry itself now lists, read in the world: a package put in but listed at another version is said */
+          const listed = r.bridge === "joined" ? await foundry.eval(() => ({ module: Object.fromEntries([...game.modules].map(m => [m.id, m.version])), system: { [game.system.id]: game.system.version } }), undefined, { timeout: 10000 }).catch(() => null) : null;
+          for (const x of results) if (x.ok && listed?.[x.kind]?.[x.id] !== undefined) x.listed = listed[x.kind][x.id];
+          return { changed: true, ok: results.every(x => x.ok && (x.listed === undefined || String(x.listed) === String(x.to))), packages: results, world: r.to, bridge: r.bridge, seconds: r.seconds, steps: r.steps, ...(r.notes ? { notes: r.notes } : {}), ...(r.note ? { note: r.note } : {}) };
+        } catch (e) {
+          const said = /^No package was put in: /.test(e.message) ? "" : await reopen(e.message); sw.error = e.message + said;
+          throw new Error(results ? `${results.filter(x => x.ok).length} of ${results.length} packages are in (follow: true lists them with their undo), but: ${e.message}${said}` : `${e.message}${/No package was put in|^Not switching/.test(e.message) ? "" : " No package was put in."}${said}`);
+        }
+        finally { sw.done = true; sw.finished = new Date().toISOString(); }
+      };
+      updating = rec;
+      const job = run().then(r => { rec.result = r; return r; }, e => { rec.error = e.message; throw e; }).finally(() => { rec.done = true; rec.finished = new Date().toISOString(); });
+      job.catch(() => {}); job.then(() => true, () => false).then(ok => audit({ tool: "package_update (finished)", args: { packages, world, dryRun, force }, ok, ...(ok ? {} : { error: rec.error }), ms: Date.now() - Date.parse(rec.started) }));
+      return json(await answer(job) ?? { inProgress: true, steps: rec.steps, note: "Still working. Call package_update with follow: true to see how it goes; it says done, with the result or the error, when it ends." });
+    });
+
     /* The bridge can't join, so it can't read who is online: it leaves, ends its own test sessions, and asks Foundry how many people are
        connected (/api/status counts them). Answers null when nobody is, for three seconds running, else why not in words. (0.19.0) */
     const connected = async admin => { const n = (await admin.status(5000).catch(() => null))?.users; return Number.isInteger(n) ? n : null; };
@@ -400,10 +501,11 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
     };
 
     /* every step takes its time from one budget (worldSwitchS), so the call answers before a client gives up on it */
-    const switchWorld = async ({ world, relaunch, force, migrate, backup = true, steps = [] }) => {
-      let backupMs = 0;   /* time spent on a pre-migration backup is added to the budget */
+    const switchWorld = async ({ world, relaunch, force, migrate, backup = true, steps = [], between = null }) => {
+      let backupMs = 0;   /* time spent on a pre-migration backup, or on package_update's installs (between), is added to the budget */
       const admin = new FoundryAdmin(cfg), t0 = Date.now(), left = () => cfg.worldSwitchS * 1000 + backupMs - (Date.now() - t0);
       const st = await admin.status().catch(e => { throw new Error(`Foundry can't be reached at ${cfg.foundryUrl}: ${e.message}`); });
+      if (st.active) lateLaunch = 0;   /* the slow launch came up after all */
       const worlds = admin.worlds();
       if (!world) return { running: st.active ? st.world : null, core: st.version ?? null, worlds };
       const w = admin.find(world);
@@ -531,6 +633,7 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
                 .catch(async e => { throw new Error(`${e.message} ${w.title} was not launched or migrated.${await putBack({ signedIn: true, noKill: true })}`); });
               mark(`${w.id} backed up by Foundry (${bk.id}, ${bk.seconds} s)`);
             } else if (migrates) mark(`no backup of ${w.id} (backup: false)`);
+            if (between) { const b0 = Date.now(); const no = await between({ admin, mark }); backupMs += Date.now() - b0; shut = false; if (no) throw new Error(no); }   /* no world is open and every database is closed; between never throws, and answers why the world must not be launched, if so; the databases are looked at again before the launch */
             if (left() < 30000) throw new Error(`Out of time before the launch; ${w.title} was not launched.${await putBack({ signedIn: true })}`);
             try { await launch(w.id, () => left() - 25000); }
             catch (e) {

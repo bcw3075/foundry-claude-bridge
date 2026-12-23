@@ -87,6 +87,10 @@ const DEFAULTS = {
   moduleBackupDir: null,
   /* module_swap only downloads manifests and zips whose address starts with one of these (e.g. "https://raw.githubusercontent.com/<you>/") */
   swapSources: [],
+  /* package_update (0.21.0, with allowAdmin): bring installed modules and game systems to their own makers' newest releases, from the address in
+     each one's installed manifest. false turns it off. updateTestOrigins: origins allowed without https, for the tests only. */
+  packageUpdates: true,
+  updateTestOrigins: [],
   /* the file holding Foundry's setup-screen admin password, relative to the bridge's folder. Read only at the moment of use: never logged,
      audited, returned or sent anywhere but Foundry on this machine. */
   adminPasswordFile: "secrets/foundry-admin.txt",

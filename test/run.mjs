@@ -17,7 +17,7 @@ import { verifyDraft, helperKey, bodyHash, refusalLog, pictureSize, pictureTooBi
 import { png } from "./stub-comfy.mjs";
 import http from "node:http";
 import express from "express";
-import { crc32, readZip, databaseFaults, databaseLocks, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe } from "../src/admin.mjs";
+import { crc32, readZip, databaseFaults, databaseLocks, moduleRoot, newer, scrub, allowedSource, loopback, readAdminPassword, sameHome, windowsSafe, publicAddress, unsupported, olderVersion, checkPackages, preparePackages } from "../src/admin.mjs";
 import zlib from "node:zlib";
 import vm from "node:vm";
 
@@ -31,7 +31,7 @@ const cfgPath = path.join(ROOT, "test", ".config.json"); process.env.FOUNDRY_BRI
 const ownCfg = path.join(ROOT, "config.json"), ownBefore = fs.existsSync(ownCfg) ? fs.readFileSync(ownCfg, "utf8") : null;
 fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUrl: "http://127.0.0.1:30999", foundryUser: "Angel Bridge", passphrase: hashPassphrase(PASS), allowScripts: true, allowUi: true, headless: true, dataDir: "test/.data", evalTimeoutMs: 20000, fightWaitChunkS: 2,
   anthropicApiKey: KEY, apiUrl: "http://127.0.0.1:30999/stub/api/v1/messages", modelsUrl: "http://127.0.0.1:30999/stub/api/v1/models", modelsTickS: 1, apiPollS: 1, apiRetryMs: 50, apiMaxCallsPerHour: 5, apiAskRounds: 2, notionApiKey: NKEY, notionUrl: "http://127.0.0.1:30999/stub/notion/v1",
-  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2, worldCloseSettleMs: 1500,
+  allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2, worldCloseSettleMs: 1500, updateTestOrigins: ["http://127.0.0.1:30999"],
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
   paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.8,
@@ -1317,6 +1317,117 @@ try {
     check("world_switch with migrate signs in, has Foundry back the world up, then launches it once the backup is complete", r.ok && r.data.to === "old-world" && r.data.bridge === "joined" && r.data.steps.some(x => /old-world backed up by Foundry \(world\.old-world\.\d{4}-\d\d-\d\d\.\d+/.test(x.step)) && r.data.steps.some(x => /running \(migrated from 13\.351\)/.test(x.step)) && b && l?.migrated && l.at >= b.at && fs.existsSync(path.join(fdata, "Backups", "worlds", "old-world", b.id + ".json")), r.text.slice(0, 500) + " " + JSON.stringify(a).slice(0, 300)); }
   r = await sw({ world: "pf2-test" });
   check("world_switch back from the migrated world", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined", r.text.slice(0, 200));
+
+  /* ---- package_update (0.21.0): other makers' modules and game systems ---- */
+  { const DATA = path.join(fdata, "Data"), PK = "http://127.0.0.1:30999/stub/gh/pk", shaOf = b => crypto.createHash("sha256").update(b).digest("hex");
+    const rd = f => { try { return fs.readFileSync(path.join(DATA, ...f.split("/")), "utf8"); } catch { return null; } };
+    const stubGet = async p => (await fetch("http://127.0.0.1:30999" + p)).json();
+    const pu = async a => { let x = await call("package_update", a); for (let i = 0; i < 120 && x.ok && x.data?.inProgress; i++) { await new Promise(z => setTimeout(z, 1000)); const f = await call("package_update", { follow: true }); if (f.data?.done) x = f.data.error ? { ok: false, text: f.data.error, data: f.data } : { ok: true, text: JSON.stringify(f.data.result), data: f.data.result }; } return x; };
+    const pkg = (kind, id, version, more = {}, files = {}) => ({ [`${kind}s/${id}/${kind}.json`]: JSON.stringify({ id, version, manifest: `${PK}/${id}.json`, download: `${PK}/${id}.zip`, ...more }), ...Object.fromEntries(Object.entries(files).map(([k, v]) => [`${kind}s/${id}/${k}`, v])) });
+    const install = o => { for (const [k, v] of Object.entries(o)) put(path.join(DATA, ...k.split("/")), v); };
+    const publish = (kind, id, version, more = {}, files = {}, inZip = {}) => { const man = { id, version, manifest: `${PK}/${id}.json`, download: `${PK}/${id}.zip`, ...more };
+      const z = makeZip([{ name: `${kind}.json`, data: JSON.stringify({ ...man, ...inZip }) }, ...Object.entries(files).map(([name, data]) => ({ name, data }))]);
+      stub.files.set(`/pk/${id}.json`, JSON.stringify(man)); stub.files.set(`/pk/${id}.zip`, z); return shaOf(z); };
+    install(pkg("module", "pk-a", "1.0.0", { persistentStorage: true }, { "a.mjs": "// 1", "gone.txt": "old", "storage/hers.json": "mine", "packs/x/LOG": "log" }));
+    install(pkg("module", "pk-b", "1.0.0", {}, { "b.mjs": "// 1", "lang/en.json": "{}" })); install(pkg("module", "pk-same", "2.0.0"));
+    install(pkg("module", "pk-new", "1.0.0")); install(pkg("module", "pk-dead", "1.0.0")); install(pkg("module", "pk-paid", "1.0.0", { protected: true }));
+    install(pkg("module", "pk-lan", "1.0.0", { manifest: "https://192.168.1.1/module.json" })); install(pkg("module", "pk-old-sys", "1.0.0", { relationships: { systems: [{ id: "pk-sys", compatibility: { maximum: "1" } }] } }));
+    install(pkg("system", "pk-sys", "1.0.0", {}, { "sys.mjs": "// 1" }));
+    const shaA = publish("module", "pk-a", "v1.1.0", {}, { "a.mjs": "// 2", "storage/hers.json": "theirs", "storage/seed.json": "seed" }), shaB = publish("module", "pk-b", "1.1.0", {}, { "b.mjs": "// 2", "lang/en.json": "{\"a\":1}" });
+    publish("module", "pk-same", "2.0.0"); publish("module", "pk-new", "3.0.0", { compatibility: { minimum: "15" } }); publish("module", "pk-old-sys", "1.0.0", { relationships: { systems: [{ id: "pk-sys", compatibility: { maximum: "1" } }] } });
+    const shaS = publish("system", "pk-sys", "2.0.0", { compatibility: { minimum: "14", maximum: "14" } }, { "sys.mjs": "// 2" });
+
+    check("package_update: only public https addresses are fetched (0.21.0)", ["https://github.com/a/b.zip", "https://gitlab.com/x", "https://a.b-c.co.uk:443/x"].every(u => publicAddress(u))
+      && ["http://github.com/x", "https://localhost/x", "https://127.0.0.1/x", "https://2130706433/x", "https://0x7f.1/x", "https://[::1]/x", "https://nas/x", "https://nas.local/x", "https://nas.local./x", "https://a:b@github.com/x", "https://github.com:8080/x", "file:///c:/x", "nonsense"].every(u => !publicAddress(u)) && publicAddress("http://127.0.0.1:30999/x", ["http://127.0.0.1:30999"]));
+    check("package_update: what a manifest says it supports is judged as Foundry does (0.21.0)", !unsupported({ compatibility: { minimum: "14", maximum: "14" } }, { core: "14.371" }).length && unsupported({ compatibility: { maximum: "13" } }, { core: "14.371" }).length === 1 && unsupported({ compatibility: { minimum: "14.372" } }, { core: "14.371" }).length === 1
+      && unsupported({ compatibility: { maximum: "14.370" } }, { core: "14.371" }).length === 1 && unsupported({ relationships: { systems: [{ id: "s", compatibility: { minimum: "8.8.0" } }] } }, { core: "14.371", systems: { s: "8.7.2" } }).length === 1 && !unsupported({ relationships: { systems: [{ id: "other", compatibility: { minimum: "8.8.0" } }] } }, { core: "14.371", systems: { s: "8.7.2" } }).length
+      && /needs lib, which isn't installed/.test(unsupported({ relationships: { requires: [{ id: "lib" }, { id: "s" }] } }, { ids: new Set(["s"]) })[0]));
+    r = await call("package_update", {});
+    const up = id => r.data.updates.find(x => x.id === id), un = id => r.data.unchecked.find(x => x.id === id);
+    check("package_update lists what is new, what can't run here and what it couldn't check (0.21.0)", r.ok && up("pk-a")?.to === "v1.1.0" && !up("pk-a").unsupported && up("pk-b")?.from === "1.0.0" && !up("pk-same") && /needs Foundry 15/.test(up("pk-new")?.unsupported?.[0]) && up("pk-sys")?.kind === "system" && up("pk-sys").modulesNotReadyForIt?.join() === "pk-old-sys"
+      && /404/.test(un("pk-dead")?.why) && /protected/.test(un("pk-paid")?.why) && /public https/.test(un("pk-lan")?.why) && r.data.current + r.data.updates.length + r.data.unchecked.length === r.data.installed, r.text.slice(0, 900));
+    r = await pu({ dryRun: true, packages: [{ id: "pk-a" }, { id: "pk-sys", kind: "system" }, { id: "pk-new" }, { id: "not-installed" }, { id: "pk-paid" }, { id: "../worlds" }] });
+    const dr = id => r.data?.packages?.find(x => x.id === id);
+    check("package_update dryRun gives each sha256 or the reason, and changes nothing (0.21.0)", r.ok && r.data.changed === false && dr("pk-a")?.sha256 === shaA && dr("pk-sys")?.sha256 === shaS && /needs Foundry 15/.test(dr("pk-new")?.error) && /only updates what is installed/.test(dr("not-installed")?.error) && /protected/.test(dr("pk-paid")?.error) && /isn't a package id/.test(dr("../worlds")?.error) && rd("modules/pk-a/a.mjs") === "// 1", r.text.slice(0, 900));
+    const l0 = (await stubGet("/stub/admin")).launches.length, still = async () => (await stubGet("/stub/admin")).launches.length === l0 && rd("modules/pk-a/a.mjs") === "// 1" && rd("modules/pk-b/b.mjs") === "// 1";
+    const refused = [await pu({ packages: [{ id: "pk-a" }] }), await pu({ packages: [{ id: "pk-a", sha256: shaA }, { id: "pk-b", sha256: "0".repeat(64) }] }), await pu({ packages: [{ id: "pk-new", sha256: shaA }] }), await pu({ packages: [{ id: "pk-a", sha256: shaA }, { id: "pk-a", sha256: shaA }] })];
+    check("package_update puts nothing in, and closes nothing, unless every package checks out first (0.21.0)", refused.every(x => !x.ok) && /sha256/.test(refused[0].text) && /sha256 is/.test(refused[1].text) && /Foundry 15/.test(refused[2].text) && /twice/.test(refused[3].text) && await still(), refused.map(x => x.text).join(" | "));
+    const shaBad = publish("module", "pk-b", "1.1.0", {}, { "b.mjs": "x" }, { version: "9.9.9" }), shaOther = [await pu({ packages: [{ id: "pk-b", sha256: shaBad }] })]; shaOther.push(await pu({ packages: [{ id: "pk-b", sha256: publish("module", "pk-b", "1.1.0", {}, {}, { id: "pk-a" }) }] }));
+    stub.files.set("/pk/pk-b.json", JSON.stringify({ id: "pk-b", version: "1.1.0", download: "http://192.168.1.1/x.zip" })); shaOther.push(await pu({ packages: [{ id: "pk-b", sha256: shaB }] }));
+    check("package_update refuses a zip that isn't what its manifest says, or from a private address (0.21.0)", shaOther.every(x => !x.ok) && /9\.9\.9/.test(shaOther[0].text) && /holds "pk-a"/.test(shaOther[1].text) && /public https/.test(shaOther[2].text) && await still(), shaOther.map(x => x.text).join(" | "));
+    publish("module", "pk-b", "1.1.0", {}, { "b.mjs": "// 2", "lang/en.json": "{\"a\":1}" });
+    { const srv = http.createServer((q, a) => { a.writeHead(302, { location: "http://127.0.0.1:30999/stub/gh/pk/pk-b.json" }); a.end(); }).listen(0, "127.0.0.1"); await new Promise(z => srv.once("listening", z)); const at = `http://127.0.0.1:${srv.address().port}`;
+      const mk = o => checkPackages({ dataDir, foundryDataPath: DATA, swapSources: [], updateTestOrigins: o }, "14.371"), was = rd("modules/pk-b/module.json"); install(pkg("module", "pk-b", "1.0.0", { manifest: at + "/m.json" }));
+      const both = await mk([at, "http://127.0.0.1:30999"]), one = await mk([at]); install({ "modules/pk-b/module.json": was }); srv.close();
+      check("package_update follows a redirect only to an address it may fetch (0.21.0)", both.updates.some(x => x.id === "pk-b") && /redirects to .* isn't a public https/.test(one.unchecked.find(x => x.id === "pk-b")?.why ?? ""), JSON.stringify(one.unchecked)); }
+    { const mine = "https://raw.githubusercontent.com/me/mod/main/module.json"; let why = "";
+      const f = globalThis.fetch; globalThis.fetch = async () => new Response(JSON.stringify({ id: "pk-b", version: "9", download: "https://example.com/x.zip" })); const was = rd("modules/pk-b/module.json"); install(pkg("module", "pk-b", "1.0.0", { manifest: mine }));
+      try { why = (await checkPackages({ dataDir, foundryDataPath: DATA, swapSources: ["https://raw.githubusercontent.com/me/"] }, "14.371")).unchecked.find(x => x.id === "pk-b")?.why; } finally { globalThis.fetch = f; install({ "modules/pk-b/module.json": was }); }
+      check("package_update keeps the own-repo rule for the owner's own modules (0.21.0)", /own repo/.test(why), why); }
+    const gmOn = on => call("run_script", { code: `game.users.getName("Gamemaster").active = ${on}; return 1` });
+    await gmOn(true); r = await pu({ packages: [{ id: "pk-a", sha256: shaA }] }); await gmOn(false);
+    check("package_update is refused while someone else is online (0.21.0)", !r.ok && /Gamemaster .*online/.test(r.text) && await still(), r.text.slice(0, 300));
+    fs.renameSync(secretFile, secretFile + "-x"); r = await pu({ packages: [{ id: "pk-a", sha256: shaA }] }); fs.renameSync(secretFile + "-x", secretFile);
+    check("package_update with no password file refuses before closing anything (0.21.0)", !r.ok && /no admin password file/.test(r.text) && await still(), r.text.slice(0, 300));
+
+    r = await pu({ packages: [{ id: "pk-a", sha256: shaA }, { id: "pk-b", sha256: shaB }] });
+    const first = r, res = id => first.data?.packages?.find(x => x.id === id);
+    check("package_update closes the world, puts the packages in whole and launches it again (0.21.0)", r.ok && r.data.ok && r.data.world === "pf2-test" && r.data.bridge === "joined" && res("pk-a")?.ok && res("pk-b")?.verified === 3 && rd("modules/pk-a/a.mjs") === "// 2" && rd("modules/pk-a/gone.txt") === null && rd("modules/pk-b/lang/en.json") === "{\"a\":1}"
+      && (() => { const s = r.data.steps.map(x => x.step), at = re => s.findIndex(x => re.test(x)); return at(/databases closed/) >= 0 && at(/databases closed/) < at(/signed in/) && at(/signed in/) < at(/2 of 2 packages put in/) && at(/put in/) < at(/pf2-test running/); })(), r.text.slice(0, 900));
+    check("package_update leaves a module's own storage folder as it was (0.21.0)", rd("modules/pk-a/storage/hers.json") === "mine" && rd("modules/pk-a/storage/seed.json") === "seed");
+    r = await pu({ packages: [{ id: "pk-b", restore: "list" }] });
+    check("package_update lists the backups it can put back (0.21.0)", r.ok && r.data[0].backups[0].version === "1.0.0" && r.data[0].backups[0].backup === res("pk-b")?.undo?.restore, r.text);
+    r = await pu({ packages: [res("pk-b")?.undo] });
+    check("package_update puts an older version back with a result's undo (0.21.0)", r.ok && r.data.ok && r.data.packages[0].to === "1.0.0" && rd("modules/pk-b/b.mjs") === "// 1" && rd("modules/pk-b/lang/en.json") === "{}", r.text.slice(0, 500));
+
+    /* a file that can't be written: that package goes back, the ones after it are left, and the world still comes up */
+    install({ "modules/pk-b/inway/x.txt": "x" });
+    const b2 = publish("module", "pk-b", "1.2.0", {}, { "b.mjs": "// 3", "lang/en.json/x.txt": "a folder where a file was", inway: "a file where a folder is", "new.mjs": "n" }), s2 = publish("module", "pk-same", "2.1.0");
+    r = await pu({ packages: [{ id: "pk-b", sha256: b2 }, { id: "pk-same", sha256: s2 }] });
+    check("a package that doesn't go in whole is put back, the rest are left, and the world comes up (0.21.0)", r.ok && r.data.ok === false && r.data.bridge === "joined" && r.data.packages[0].ok === false && r.data.packages[0].putBack === true && r.data.packages[1].skipped && rd("modules/pk-b/b.mjs") === "// 1" && rd("modules/pk-b/new.mjs") === null && rd("modules/pk-b/inway/x.txt") === "x" && rd("modules/pk-b/lang/en.json") === "{}" && JSON.parse(rd("modules/pk-same/module.json")).version === "2.0.0", r.text.slice(0, 900));
+
+    /* a game system: every world that uses it is backed up by Foundry first, or it doesn't go in */
+    const wf = path.join(DATA, "worlds", "other-world", "world.json"), wWas = fs.readFileSync(wf, "utf8"); fs.writeFileSync(wf, JSON.stringify({ ...JSON.parse(wWas), system: "pk-sys" }));
+    await fetch("http://127.0.0.1:30999/stub/backupmode?mode=fail", { method: "POST" });
+    r = await pu({ packages: [{ id: "pk-sys", kind: "system", sha256: shaS }] }); await fetch("http://127.0.0.1:30999/stub/backupmode?mode=ok", { method: "POST" });
+    check("a game system isn't put in when a world's backup fails, and the world comes up again (0.21.0)", !r.ok && /No package was put in/.test(r.text) && /backup of other-world failed/.test(r.text) && /running again/.test(r.text) && rd("systems/pk-sys/sys.mjs") === "// 1", r.text.slice(0, 500));
+    const nb = (await stubGet("/stub/admin")).backups.length;
+    r = await pu({ packages: [{ id: "pk-sys", kind: "system", sha256: shaS }] }); fs.writeFileSync(wf, wWas);
+    const nb2 = (await stubGet("/stub/admin")).backups.slice(nb), sysUndo = r.data?.packages?.[0]?.undo;
+    check("a game system goes in after Foundry backed up the worlds that use it, and only those (0.21.0)", r.ok && r.data.ok && rd("systems/pk-sys/sys.mjs") === "// 2" && nb2.map(b => b.world).join() === "other-world" && sysUndo?.kind === "system" && /-system-pk-sys-1\.0\.0$/.test(sysUndo.restore), r.text.slice(0, 700));
+    const sysMark = path.join(dataDir, "module-backups", "system~pk-sys.mixed"); fs.writeFileSync(sysMark, ""); fs.writeFileSync(wf, JSON.stringify({ ...JSON.parse(wWas), system: "pk-sys" }));
+    publish("module", "pk-b", "1.1.0", {}, { "b.mjs": "// 2", "lang/en.json": "{\"a\":1}" });
+    r = await pu({ world: "other-world", packages: [{ id: "pk-b", sha256: shaB }] });
+    check("no world is closed or launched for an update while its game system is half-installed (0.21.0)", !r.ok && /pk-sys is half-installed/.test(r.text) && /Nothing was changed/.test(r.text), r.text.slice(0, 400));
+    fs.rmSync(sysMark); fs.writeFileSync(wf, wWas);
+    const asModule = await call("module_swap", { id: "pk-a", restore: sysUndo?.restore, sha256: sysUndo?.sha256 });
+    check("a system's backup can't go in as a module (0.21.0)", !asModule.ok && /is of "pk-sys"/.test(asModule.text), asModule.text);
+
+    publish("module", "pk-b", "1.1.0", {}, { "b.mjs": "// 2", "lang/en.json": "{\"a\":1}" }); put(secretFile, "wrong password\n"); r = await pu({ packages: [{ id: "pk-b", sha256: shaB }] }); put(secretFile, stub.adminPassword + "\n");
+    check("a refused password: nothing goes in, and the world is started again (0.21.0)", !r.ok && /No package was put in/.test(r.text) && /refused the admin password/.test(r.text) && !r.text.includes("wrong password") && rd("modules/pk-b/b.mjs") === "// 1", r.text.slice(0, 500));
+    const active = async () => { const w = await stubGet("/stub/world"); return w.active && w.id === "pf2-test"; };
+    for (let i = 0; i < 40 && !(await active()); i++) await new Promise(z => setTimeout(z, 1000));
+    check("after a refused password the world runs again (0.21.0)", await active());
+    for (let i = 0; i < 60; i++) { const st = await call("foundry_status", {}); if (st.ok && st.data?.connected && st.data?.worldId === "pf2-test") break; await new Promise(z => setTimeout(z, 1000)); }
+    await fetch("http://127.0.0.1:30999/stub/refuselaunch?n=1", { method: "POST" });
+    r = await pu({ packages: [{ id: "pk-b", sha256: shaB }] });
+    check("when Foundry won't launch the world with an update, it is put back and the world launched without it (0.21.0)", !r.ok && /could not be loaded/.test(r.text) && /put back/.test(r.text) && /launched again/.test(r.text) && r.data.packages[0].putBack === true && r.data.packages[0].ok === false && rd("modules/pk-b/b.mjs") === "// 1" && await active(), r.text.slice(0, 700));
+    for (let i = 0; i < 60; i++) { const st = await call("foundry_status", {}); if (st.ok && st.data?.connected) break; await new Promise(z => setTimeout(z, 1000)); }
+    { const dbs = q => fetch("http://127.0.0.1:30999/stub/db?" + q, { method: "POST" }); await dbs("closeMs=33000");
+      r = await pu({ packages: [{ id: "pk-b", sha256: shaB }] }); await dbs("closeMs=2500");
+      check("databases that close too slowly: nothing goes in, and the world is launched again once they have closed (0.21.0)", !r.ok && /still closing/.test(r.text) && /No package was put in/.test(r.text) && /launched again/.test(r.text) && rd("modules/pk-b/b.mjs") === "// 1" && await active(), r.text.slice(0, 700)); }
+    for (let i = 0; i < 60; i++) { const st = await call("foundry_status", {}); if (st.ok && st.data?.connected) break; await new Promise(z => setTimeout(z, 1000)); }
+    { const c2 = { foundryDataPath: DATA, swapSources: [], updateTestOrigins: ["http://127.0.0.1:30999"], dataDir, moduleBackupDir: BACKUPS }, why = async id => { try { await preparePackages(c2, [{ id, sha256: "0".repeat(64) }], { core: "14.371" }); return ""; } catch (e) { return e.message; } };
+      install(pkg("module", "pk-same", "9.0.0")); const older = [(await checkPackages(c2, "14.371")).updates.find(x => x.id === "pk-same")?.unsupported?.[0], await why("pk-same")]; install(pkg("module", "pk-same", "2.1.0"));
+      check("package_update never puts an older version in (0.21.0)", older.every(x => /is older than/.test(x ?? "")) && [["1.2.2", "1.2.3b"], ["2.0.0", "2.0.1-rc1"], ["1.2.1", "1.2.3-hotfix"], ["5.1.0-beta1", "5.1.0"], ["v1.9", "1.10"], ["5.1.0-beta1", "5.1.0-beta10"]].every(([a, b]) => olderVersion(a, b) && !olderVersion(b, a)) && !olderVersion("1.0", "1.0.0"), older.join(" | "));
+      const mark = path.join(dataDir, "module-backups", "pk-same.mixed"); fs.writeFileSync(mark, ""); const half = await checkPackages(c2, "14.371"); fs.rmSync(mark);
+      check("a half-installed package is never called up to date (0.21.0)", half.updates.find(x => x.id === "pk-same")?.halfInstalled === true && !(await checkPackages(c2, "14.371")).updates.some(x => x.id === "pk-same"));
+      install(pkg("module", "pk-same", "2.1.0", { manifest: `http://me:hidden1@127.0.0.1:30999/x.json?token=hidden2` })); install(pkg("module", "pk-dead", "1.0.0", { manifest: `${PK}/none.json?token=hidden3` })); const t = JSON.stringify(await checkPackages(c2, "14.371"));
+      check("a key in a package's address is never shown (0.21.0)", !/hidden/.test(t) && /none\.json/.test(t), t.slice(0, 600));
+      const big = await preparePackages({ ...c2, moduleBackupDir: "/proc/x" }, [{ id: "pk-b", sha256: shaB }], { core: "14.371" }).then(() => "", e => e.message);
+      check("package_update checks there is room for the backups first (0.21.0)", /MB free/.test(big), big); }
+    for (const d of ["modules/pk-a", "modules/pk-b", "modules/pk-same", "modules/pk-new", "modules/pk-dead", "modules/pk-paid", "modules/pk-lan", "modules/pk-old-sys", "systems/pk-sys"]) fs.rmSync(path.join(DATA, ...d.split("/")), { recursive: true, force: true });
+    for (let i = 0; i < 60; i++) { const st = await call("foundry_status", {}); if (st.ok && st.data?.connected && st.data?.worldId === "pf2-test") break; await new Promise(z => setTimeout(z, 1000)); } }
   check("world_switch answered \"in progress\" and lastSwitch carried the result", sawProgress);
   await fetch("http://127.0.0.1:30999/stub/app/quit", { method: "POST" });
   r = await call("world_switch", {});
@@ -1365,7 +1476,7 @@ try {
   const client2 = new Client({ name: "test", version: "1" });
   await client2.connect(new StreamableHTTPClientTransport(new URL(PUB + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + ref.access_token } } }));
   const tools2 = (await client2.listTools()).tools.map(t => t.name);
-  check("ui and admin tools absent when allowUi and allowAdmin are off", !tools2.some(t => /^ui_|^session$|^client_tools$|^module_swap$|^world_switch$/.test(t)) && tools2.includes("run_script"), tools2.join(","));
+  check("ui and admin tools absent when allowUi and allowAdmin are off", !tools2.some(t => /^ui_|^session$|^client_tools$|^module_swap$|^world_switch$|^package_update$/.test(t)) && tools2.includes("run_script"), tools2.join(","));
   check("fight tools stay when allowUi is off", tools2.includes("fight_wait") && tools2.includes("fight_plan"), tools2.join(","));
   const r2 = await client2.callTool({ name: "run_script", arguments: { code: "return 1", target: "gm" } });
   check("run_script on a session is refused when ui is off", r2.isError && /allowUi/.test(r2.content[0].text), r2.content[0].text);

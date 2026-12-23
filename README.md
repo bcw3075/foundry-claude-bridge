@@ -6,7 +6,7 @@ With its gates off (the default), nothing in it deletes documents, changes setti
 
 - `allowScripts`: `run_script`, which can do anything a GM can in the world, deleting documents and changing settings included.
 - `allowUi`: the test sessions (hidden sign-ins as two test accounts, with real mouse and keyboard input and screenshots, for testing modules without a visible browser).
-- `allowAdmin`: `module_swap` (replaces an installed module's files with a release from your listed sources, or puts back a backup it made itself), `world_switch` (stops and starts worlds) and `bridge_update` (replaces the bridge's own program with a release).
+- `allowAdmin`: `module_swap` (replaces an installed module's files with a release from your listed sources, or puts back a backup it made itself), `package_update` (brings installed modules and game systems to their makers' newest releases; `packageUpdates: false` turns it off), `world_switch` (stops and starts worlds) and `bridge_update` (replaces the bridge's own program with a release).
 
 Every call is written to `data/audit.log`.
 

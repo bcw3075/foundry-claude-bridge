@@ -244,6 +244,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
   });
   app.get("/stub/admin", (req, res) => res.json(stubAdmin));
   app.post("/stub/backupmode", (req, res) => { stubAdmin.backupMode = req.query.mode || "ok"; res.json({ mode: stubAdmin.backupMode }); });
+  app.post("/stub/refuselaunch", (req, res) => { stubAdmin.refuseLaunch = Number(req.query.n); res.json({}); });
   app.get("/auth", (req, res) => { if (world.active) return res.redirect("/join"); if (!cookies(req).session) res.setHeader("Set-Cookie", "session=s" + Date.now() + "; Path=/"); res.send("<form method=post><input name=adminPassword></form>"); });
   /* like Foundry: adminUsername must be absent (its configured name is null), success rotates the session and redirects to /setup,
      a wrong password re-renders the page with 401 */
@@ -275,6 +276,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
       return res.json({});
     }
     if (body.action === "launchWorld") {
+      if (stubAdmin.refuseLaunch > 0) { stubAdmin.refuseLaunch--; return res.json({ error: "The game system could not be loaded." }); }
       if (!WORLDS[body.world]) return res.json({ error: `The world ${body.world} does not exist.` });
       stubAdmin.launches.push({ world: body.world, at: Date.now(), migrated: OLD.has(body.world) }); OLD.delete(body.world);
       openWorld(body.world);
