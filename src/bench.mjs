@@ -27,7 +27,7 @@ export function cleanAsk(cfg, a) {
   if (typeof a.text !== "string" || !a.text || a.text.length > 400000) return bad("no text, or too long");
   if (a.system != null && (typeof a.system !== "string" || a.system.length > 400000)) return bad("a system prompt that isn't text");
   const maxTokens = Math.min(32000, Math.max(500, Math.floor(Number(a.maxTokens)) || 8000)), effort = ["low", "medium", "high", "xhigh", "max"].includes(a.effort) ? a.effort : null;
-  const body = { model: a.model, max_tokens: maxTokens, ...(a.system ? { system: [{ type: "text", text: a.system, cache_control: { type: "ephemeral" } }] } : {}), messages: [{ role: "user", content: a.text }], ...(effort ? { output_config: { effort } } : {}) };
+  const body = { model: a.model, max_tokens: maxTokens, stream: true, ...(a.system ? { system: [{ type: "text", text: a.system, cache_control: { type: "ephemeral" } }] } : {}), messages: [{ role: "user", content: a.text }], ...(effort ? { output_config: { effort } } : {}) };
   /* the most it can cost: every character a third of a token, written to the cache, and every output token used */
   const most = (((a.system?.length ?? 0) + a.text.length) / 3 * Math.max(price[0], price[1]) + maxTokens * price[3]) / 1e6;
   return { id: a.id, body, price, most };
@@ -74,12 +74,14 @@ export class BenchLane {
 
   /** One ask, four tries in all for a busy or failing API. A try that ran out of time may have been charged, so it is counted at its most. */
   async one({ id, body, price, most }) {
-    const url = this.cfg.apiUrl || "https://api.anthropic.com/v1/messages", limit = Math.max(10, Number(this.cfg.benchTimeoutS) || 600) * 1000, retry = Math.max(0, Number(this.cfg.apiRetryMs ?? 5000));
+    const url = this.cfg.apiUrl || "https://api.anthropic.com/v1/messages", limit = Math.max(10, Number(this.cfg.benchTimeoutS) || 1500) * 1000, retry = Math.max(0, Number(this.cfg.apiRetryMs ?? 5000));
     for (let attempt = 0; ; attempt++) {
       const t0 = Date.now(), ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), limit); let res, json = {};
-      try { res = await fetch(url, { method: "POST", redirect: "error", signal: ctl.signal, headers: { "x-api-key": this.worker.key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify(body) }); json = await res.json(); }
+      try { res = await fetch(url, { method: "POST", redirect: "error", signal: ctl.signal, headers: { "x-api-key": this.worker.key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify(body) }); json = await readAnswer(res); }
       catch (e) {
         const late = ctl.signal.aborted; if (late || res?.ok) { this.lane += most; this.calls++; this.save(); return { id, error: late ? "no answer in time" : "an answer that couldn't be read", cost: most }; }
+        /* cut off while the API was already thinking: it may be charged, so it is counted at its most and never sent again by itself */
+        if (!res && Date.now() - t0 > 30000) { this.lane += most; this.calls++; this.save(); return { id, error: "cut off while it was answering", cost: most }; }
         if (!res) { if (attempt < 3) { await sleep(retry * 2 ** attempt); continue; } return { id, error: "the API couldn't be reached" }; }   /* never the raw message: it can quote a header */
       } finally { clearTimeout(timer); }
       const seconds = (Date.now() - t0) / 1000;
@@ -100,5 +102,17 @@ export class BenchLane {
       return { id, error: why, again: res.status === 429 || res.status >= 500 };
     }
   }
+}
+/** The answer, streamed: Node gives up on a call that sends nothing for five minutes, and a long one that isn't streamed sends nothing until it is done
+    (2026-12-24: four long reviews were cut off and sent again, over and over). Returns the same shape as an answer that isn't streamed. */
+export async function readAnswer(res) {
+  if (!/event-stream/.test(res.headers.get("content-type") ?? "")) return res.json();
+  const out = { content: [], usage: {}, stop_reason: null }; let buf = "", done = false; const dec = new TextDecoder();
+  const line = l => { if (!l.startsWith("data:")) return; const e = JSON.parse(l.slice(5));
+    if (e.type === "message_start") Object.assign(out.usage, e.message?.usage); else if (e.type === "content_block_start") out.content[e.index] = { type: e.content_block?.type, text: e.content_block?.text ?? "" };
+    else if (e.type === "content_block_delta" && e.delta?.type === "text_delta" && out.content[e.index]) out.content[e.index].text += e.delta.text;
+    else if (e.type === "message_delta") { out.stop_reason = e.delta?.stop_reason ?? out.stop_reason; for (const [k, v] of Object.entries(e.usage ?? {})) if (v != null) out.usage[k] = v; } else if (e.type === "message_stop") done = true; else if (e.type === "error") throw new Error("the stream broke off"); };
+  for await (const c of res.body) { buf += dec.decode(c, { stream: true }); let i; while ((i = buf.indexOf("\n")) >= 0) { line(buf.slice(0, i).trim()); buf = buf.slice(i + 1); } }
+  if (!done) throw new Error("the stream ended early"); out.content = out.content.filter(Boolean); return out;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
