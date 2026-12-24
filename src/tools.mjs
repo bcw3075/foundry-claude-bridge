@@ -608,10 +608,22 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
           const gm = foundry.state === "ready" ? await foundry.eval(() => (typeof game.user.hasRole === "function" ? game.user.hasRole("GAMEMASTER") : game.user.role >= 4), undefined, { timeout: 5000 }).catch(() => false) : false;
           if (gm) {
             /* what Game#shutDown sends, from the bridge's own page (its session is a Gamemaster's): no password needed */
-            await foundry.eval(async () => { await fetch("setup", { method: "POST", body: new URLSearchParams({ action: "worldShutdown" }), redirect: "manual" }); return true; }, undefined, { timeout: 15000 }).catch(() => null);
-            const down = await admin.until(async () => { const x = await admin.status(5000); return x.active ? null : x; }, Math.max(5000, Math.min(30000, left() - 90000)));
+            const said = await foundry.eval(async () => {
+              const r = await fetch("setup", { method: "POST", body: new URLSearchParams({ action: "worldShutdown" }), redirect: "manual" });
+              return { refused: r.status >= 400, words: r.type === "opaqueredirect" ? "a redirect" : `${r.status} ${(await r.text().catch(() => "")).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 160)}`.trim() };
+            }, undefined, { timeout: 15000 }).catch(e => ({ refused: false, words: `nothing (${String(e.message).split("\n")[0].slice(0, 160)})` }));
+            const down = await admin.until(async () => { const x = await admin.status(5000); return x.active ? null : x; }, said.refused ? 5000 : Math.max(5000, Math.min(30000, left() - 90000)));
             if (down) mark(`${st.world} shut down by the bridge as GM`);
-            else notes.push(`${st.world} didn't shut down when the bridge asked as GM, so the app restart closes it.`);
+            else {
+              /* 0.21.1: seen live 2026-12-24, the world stayed up; the admin password is tried before the app is touched */
+              const asked = `${st.world} didn't shut down when the bridge asked as GM (Foundry answered ${said.words})`;
+              if (!pw) notes.push(`${asked}, so the app restart closes it.`);
+              else {
+                await stillAlone();
+                try { await admin.shutdown(pw, Math.max(5000, Math.min(20000, left() - 90000))); mark(`${st.world} shut down with the admin password`); notes.push(`${asked}, so the admin password was used.`); }
+                catch (e) { notes.push(`${asked}, nor with the admin password (${scrub(e.message, pw)}), so the app restart closes it.`); }
+              }
+            }
           } else if (pw) {
             try { await admin.shutdown(pw, Math.min(20000, left() - 90000)); mark(`${st.world} shut down with the admin password`); }
             catch { notes.push(`Foundry didn't take the admin password to shut ${st.world} down, so the app restart closes it.`); }

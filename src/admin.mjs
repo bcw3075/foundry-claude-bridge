@@ -621,9 +621,9 @@ export class FoundryAdmin {
   /** Return Foundry to its setup screen (the join page's Return to Setup, with the admin password). */
   async shutdown(pw, ms = 30000) {
     if (!this.jar.size) await this.http("GET", "/join", { timeoutMs: 10000 });
-    await this.http("POST", "/setup", { form: { action: "worldShutdown", adminPassword: pw }, timeoutMs: 15000 });
+    const r = await this.http("POST", "/setup", { form: { action: "worldShutdown", adminPassword: pw }, timeoutMs: 15000 });
     const s = await this.until(async () => { const st = await this.status(5000); return st.active ? null : st; }, Math.max(5000, ms));
-    if (!s) throw new Error("Foundry didn't return to its setup screen (is the admin password in the file right?).");
+    if (!s) throw new Error(`Foundry didn't return to its setup screen (it answered ${r.status}${r.headers.get("location") ? " to " + r.headers.get("location") : ""}; is the admin password in the file right?).`);
     return s;
   }
 

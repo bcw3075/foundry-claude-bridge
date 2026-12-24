@@ -244,6 +244,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
   });
   app.get("/stub/admin", (req, res) => res.json(stubAdmin));
   app.post("/stub/backupmode", (req, res) => { stubAdmin.backupMode = req.query.mode || "ok"; res.json({ mode: stubAdmin.backupMode }); });
+  app.post("/stub/ignoregm", (req, res) => { stubAdmin.ignoreGm = Number(req.query.n); stubAdmin.ignoreGmStatus = Number(req.query.status ?? 0); res.json({}); });   /* the next n GM shutdowns do nothing */
   app.post("/stub/refuselaunch", (req, res) => { stubAdmin.refuseLaunch = Number(req.query.n); res.json({}); });
   app.get("/auth", (req, res) => { if (world.active) return res.redirect("/join"); if (!cookies(req).session) res.setHeader("Set-Cookie", "session=s" + Date.now() + "; Path=/"); res.send("<form method=post><input name=adminPassword></form>"); });
   /* like Foundry: adminUsername must be absent (its configured name is null), success rotates the session and redirects to /setup,
@@ -258,6 +259,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
     let body = req.body; if (typeof body === "string") { try { body = JSON.parse(body); } catch { body = {}; } }
     if (body.action === "worldShutdown") {
       const gm = ["u1", "u2", "u4"].includes(cookies(req).session) && online.has(cookies(req).session);   /* a Gamemaster's own session needs no password */
+      if (gm && stubAdmin.ignoreGm > 0) { stubAdmin.ignoreGm--; return stubAdmin.ignoreGmStatus ? res.status(stubAdmin.ignoreGmStatus).send("<p>Not now</p>") : res.redirect("/join"); }
       if (!gm && body.adminPassword !== ADMIN_PW) return res.redirect("/join");
       closeWorld(); return res.redirect("/");
     }

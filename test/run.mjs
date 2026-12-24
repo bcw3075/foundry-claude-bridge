@@ -1269,6 +1269,12 @@ try {
   check("world_switch waits until the old world's databases are closed before it launches (0.19.0)", r.ok && (await db("")).broken === false && r.data.steps.some(x => /databases closed \(3 were still open/.test(x.step)), r.text.slice(0, 400));
   check("world_switch says when Foundry repaired a database, without failing for it (0.19.0)", r.ok && r.data.notes?.some(n => /messages/.test(n) && /repair/.test(n)) && !r.data.notes.some(n => /actors/.test(n)), r.text.slice(0, 600));
   check("world_switch says it saw the running world's databases open before it closed them (0.20.0)", r.data.steps.some(x => /; [1-9]\d* of the world's own were seen open before\)/.test(x.step)) && !r.data.notes?.some(n => /can't see when they close/.test(n)), r.text.slice(0, 400));
+  /* 0.21.1: a GM shutdown Foundry doesn't act on (seen live 2026-12-24) goes on with the admin password, and the app is left alone */
+  for (const [q, said] of [["n=1", /answered a redirect\)/], ["n=1&status=429", /answered 429 Not now\)/]]) {
+    await fetch("http://127.0.0.1:30999/stub/ignoregm?" + q, { method: "POST" });
+    r = await sw({ world: "pf2-test", relaunch: true });
+    check(`world_switch uses the admin password when Foundry ignores the GM shutdown (0.21.1, ${q})`, r.ok && r.data.bridge === "joined" && r.data.steps.some(x => /shut down with the admin password/.test(x.step)) && !r.data.steps.some(x => /app (closed|restarted)/.test(x.step)) && r.data.notes?.some(n => said.test(n)) && !r.text.includes(stub.adminPassword), r.text.slice(0, 700));
+  }
   { /* locks that can't be seen: a longer wait, and a note */
     await db("noLocks=1"); for (const l of databaseLocks({ foundryDataPath: path.join(fdata, "Data") })) fs.rmSync(l.file, { force: true });
     r = await sw({ world: "pf2-test", relaunch: true });
