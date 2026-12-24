@@ -14,6 +14,7 @@ import { FoundryClient } from "./foundry.mjs";
 import { registerTools } from "./tools.mjs";
 import { SessionManager } from "./sessions.mjs";
 import { ApiWorker } from "./worker.mjs";
+import { BenchLane } from "./bench.mjs";
 import { Painter } from "./painter.mjs";
 import { draftRoutes } from "./draft.mjs";
 import { confirmUpdate } from "./update.mjs";
@@ -54,6 +55,8 @@ const foundry = new FoundryClient(cfg, log);
 const sessions = cfg.allowUi ? new SessionManager(cfg, log) : null;
 /* the API worker (0.4.0): thinks for Encounter Builder's monsters through the Claude API when "anthropicApiKey" is in config.json */
 const worker = new ApiWorker(cfg, foundry, log, audit);
+/* the test lane (0.22.0): many API calls at once for a test script, to a dollar ceiling and an end date */
+const bench = new BenchLane(cfg, foundry, worker, log, audit); worker.bench = bench;
 /* the painter (0.6.0): paints Angel's Map Generator's floors with the owner's Google image key, when its key file is there */
 const painter = new Painter(cfg, foundry, log, audit);
 
@@ -106,8 +109,8 @@ log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "
 /* an update counts as good only once the new code serves and its browser has started (0.11.0; 0.7.0 confirmed on serving alone) */
 foundry.start().then(up => { if (up) confirmUpdate(cfg, log); else foundry.onLaunch = () => confirmUpdate(cfg, log); });
 painter.start();   /* with no key file it answers each ask "no key" */
-worker.start();   /* with no key it only answers a Wake Angel press with "no key" on the GM's card */
-const shutdown = async () => { log("http", "stopping"); worker.stop(); painter.stop(); for (const s of servers) s.close(); await sessions?.stopAll(); await foundry.stop(); process.exit(0); };
+worker.start(); bench.start();   /* with no key it only answers a Wake Angel press with "no key" on the GM's card */
+const shutdown = async () => { log("http", "stopping"); worker.stop(); bench.stop(); painter.stop(); for (const s of servers) s.close(); await sessions?.stopAll(); await foundry.stop(); process.exit(0); };
 process.on("SIGINT", shutdown); process.on("SIGTERM", shutdown);
 /* nothing should get here; if something does, say what before stopping (the Start window starts the bridge again) */
 process.on("unhandledRejection", e => { log("bridge", `stopping on an unexpected error: ${e?.stack ?? e}`); setTimeout(() => process.exit(1), 200); });

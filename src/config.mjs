@@ -75,6 +75,9 @@ const DEFAULTS = {
   apiRetryMs: 5000,
   /* Encounter Builder 0.43.0's Ask Angel (0.4.4): the most calls one ask may make while it looks things up with its tools (each counts against the cap) */
   apiAskRounds: 8,
+  /* the test lane (src/bench.mjs, 0.22.0): its dollar ceiling in all, real fights' spend included, when it shuts itself off, how many calls at once,
+     how long one may take and how often it looks */
+  benchCeiling: 137.5, benchUntil: "2026-12-25T23:45:00Z", benchAtOnce: 24, benchTimeoutS: 600, benchPollMs: 2000,
   /* the Notion API, for Ask Angel's two Notion tools; on only when the owner adds "notionApiKey" here by hand: a read-only internal integration's
      key (Notion: Settings, Connections, Develop or manage integrations; capabilities "Read content" only), with only the campaign pages she shares
      with it. Never logged, audited or sent anywhere but Notion. Tests point the address at a stand-in. */

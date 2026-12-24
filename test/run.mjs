@@ -12,6 +12,7 @@ import { helperTests } from "./draft-helper.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
+import { cleanAsk, BenchLane } from "../src/bench.mjs";
 import { imageOf, errorWords, paintCost, paintTarget, photoUrl, scrubKey, readKey, grantExtra, textOf, lookCost, tokensOf, usageCost, thinkingOf, batchStateOf, batchResultOf, dayOf, modelOf, maskUrl, hasMask, isDraft, draftFacts, draftVote, draftWait, Painter } from "../src/painter.mjs";
 import { verifyDraft, helperKey, bodyHash, refusalLog, pictureSize, pictureTooBig, draftRoutes } from "../src/draft.mjs";
 import { png } from "./stub-comfy.mjs";
@@ -34,6 +35,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   allowAdmin: true, foundryDataPath: "test/.foundry/Data", swapSources: ["http://127.0.0.1:30999/stub/gh/"], adminPasswordFile: "test/.secrets/foundry-admin.txt", worldSwitchS: 90, worldSwitchAnswerS: 2, worldCloseSettleMs: 1500, updateTestOrigins: ["http://127.0.0.1:30999"],
   foundryExe: process.execPath, foundryExeArgs: [path.join(ROOT, "test", "fake-foundry.mjs")], foundryCloseCommand: [process.execPath, path.join(ROOT, "test", "fake-foundry.mjs"), "--quit"],
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
+  benchCeiling: 1, benchUntil: new Date(Date.now() + 86400000).toISOString(), benchPollMs: 300, benchAtOnce: 3,
   paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.8,
   draftPainter: true, draftHelperKey: DKEY, draftJobS: 3, draftMaxMB: 1,
   bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
@@ -507,6 +509,24 @@ try {
     d = await desc();
     check("api worker: a description past the hourly cap is answered with why, with no call made", d.answers[1]?.seq === 702 && /5 API calls in the last hour/.test(d.answers[1]?.meta?.failed ?? "") && (await apiCalls()).length === before + 1, JSON.stringify(d.answers[1] ?? null).slice(0, 200));
     await call("run_script", { code: "window.__stubDescribe.ask = null; return 1" }); }
+  /* 0.22.0: the test lane, here where the hourly cap is used up: its calls don't count against it, and it stops at its own ceiling */
+  { const lane = async () => (await call("run_script", { code: "return JSON.parse(JSON.stringify({ got: window.__benchGot ?? [], left: window.__angelBench?.queue.length ?? null }))" })).data, st = async () => (await call("foundry_status", {})).data?.api;
+    await apiMode("ok"); const before = (await apiCalls()).length, was = await st();
+    await call("run_script", { code: "window.__benchGot = []; window.__angelBench = { queue: [1, 2, 3, 4, 5].map(i => ({ id: 'a' + i, model: 'claude-sonnet-5-6', system: 'bench prompt', text: 'turn ' + i, maxTokens: 1000, effort: 'low' })), answer: a => window.__benchGot.push(a) }; window.__angelBench.queue.push({ id: 'x1', model: 'no-such-model', text: 'x' }, { id: 'big', model: 'claude-fable-5-2', text: 'y', maxTokens: 32000 }); return 1" });
+    await waitFor(async () => (await lane()).got.length >= 7); const g = (await lane()).got, sent = (await apiCalls()).slice(before), now = await st();
+    check("test lane: every ask goes to the API past the hourly cap, with its own prompt and effort, and each answer comes back by its id", ["a1", "a2", "a3", "a4", "a5"].every(id => g.find(a => a.id === id)?.cost > 0 && /Bite the nearest/.test(g.find(a => a.id === id).text)) && sent.length === 5 && sent.every(c => c.hasKey && c.body.system[0].text === "bench prompt" && c.body.output_config.effort === "low" && c.body.max_tokens === 1000), JSON.stringify(g).slice(0, 300));
+    check("test lane: a model with no price is not sent, nor one that could pass the ceiling", g.find(a => a.id === "x1")?.error === "a model with no known price" && g.find(a => a.id === "big")?.error === "ceiling", JSON.stringify(g).slice(-300));
+    check("test lane: the status shows what it spent, and the hourly count didn't move", now?.bench?.calls === 5 && now.bench.lane > 0 && now.bench.ceiling === 1 && now.callsLastHour === was.callsLastHour && !JSON.stringify(g).includes(KEY), JSON.stringify(now));
+    await apiMode("401"); await call("run_script", { code: "window.__benchGot = []; window.__angelBench.queue.push({ id: 'k1', model: 'claude-sonnet-5-6', text: 'x' }); return 1" });
+    await waitFor(async () => (await lane()).got.length > 0); const k = (await lane()).got[0], rest = await st();
+    check("test lane: a refused key makes it rest and say so, with the ask marked to try again", k?.again === true && /refused the key/.test(k.error) && rest?.bench?.pausedS > 200, JSON.stringify([k, rest?.bench]));
+    await apiMode("ok"); await call("run_script", { code: "delete window.__angelBench; return 1" }); }
+  { const cfg = { uiWorlds: ["pf2-test"], benchCeiling: 5, benchUntil: "2020-01-01T00:00:00Z", dataDir: fs.mkdtempSync(path.join(dataDir, "bench-")) }, fz = { state: "ready", eval: async () => { throw new Error("looked"); } }, L = () => new BenchLane(cfg, fz, { key: "k", spent: 0 }, () => {}, () => {});
+    const a = L(); a.start(); check("test lane: past its end date it never opens or looks", !a.open && a.timer === null);
+    cfg.benchUntil = new Date(Date.now() + 60000).toISOString(); const b = L(); b.lane = 2; b.save(); b.pageCeiling = 99; const c = L();
+    check("test lane: its spend is kept over a restart, and a page can't raise the ceiling", c.lane === 2 && c.open && b.ceiling === 5);
+    fs.writeFileSync(c.file, "{oops"); check("test lane: a spend record that can't be read closes it", !L().open);
+    check("test lane: an ask is cleaned before it is sent", cleanAsk({}, { id: "a", model: "claude-opus-5-6", text: "t", effort: "wild", maxTokens: 9e9, tools: [1] }).body.max_tokens === 32000 && !("tools" in cleanAsk({}, { id: "a", model: "claude-opus-5-6", text: "t", tools: [1] }).body) && !!cleanAsk({}, { id: "a b", model: "claude-opus-5-6", text: "t" }).why); }
   /* 0.11.0: a room pick is answered while a fight is on the API route (Wake Angel clears the cap) */
   { const room = async () => (await call("run_script", { code: "return JSON.parse(JSON.stringify(window.__stubRoom))" })).data;
     await apiMode("room"); await setApi("a.event = null; a.want = true");

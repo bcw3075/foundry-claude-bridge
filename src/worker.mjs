@@ -156,7 +156,7 @@ export class ApiWorker {
     }) : null;
   }
   get on() { return !!this.key; }
-  status() { return { key: !!this.key, notion: !!this.notion, listening: this.running, stopped: this.stopped, callsLastHour: this.recent(), spent: Math.round(this.spent * 1000) / 1000, ...(this.models ? { models: this.models.status() } : {}) }; }
+  status() { return { key: !!this.key, notion: !!this.notion, listening: this.running, stopped: this.stopped, callsLastHour: this.recent(), spent: Math.round(this.spent * 1000) / 1000, ...(this.models ? { models: this.models.status() } : {}), ...(this.bench ? { bench: this.bench.status() } : {}) }; }
   start() { if (this.timer) return; this.models?.start(); this.timer = setInterval(() => { this.tick().catch(e => this.log("api", `look failed: ${e.message}`)); }, Math.max(1, Number(this.cfg.apiPollS) || 5) * 1000); }
   stop() { clearInterval(this.timer); this.timer = null; this.models?.stop(); }
   recent() { const hour = Date.now() - 3600000; this.calls = this.calls.filter(t => t > hour); return this.calls.length; }
