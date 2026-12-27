@@ -514,9 +514,12 @@ try {
     await apiMode("ok"); const before = (await apiCalls()).length, was = await st();
     await call("run_script", { code: "window.__benchGot = []; window.__angelBench = { queue: [1, 2, 3, 4, 5].map(i => ({ id: 'a' + i, model: 'claude-sonnet-5-6', system: 'bench prompt', text: 'turn ' + i, maxTokens: 1000, effort: 'low' })), answer: a => window.__benchGot.push(a) }; window.__angelBench.queue.push({ id: 'x1', model: 'no-such-model', text: 'x' }, { id: 'big', model: 'claude-fable-5-2', text: 'y', maxTokens: 32000 }); return 1" });
     await waitFor(async () => (await lane()).got.length >= 7); const g = (await lane()).got, sent = (await apiCalls()).slice(before), now = await st();
-    check("test lane: every ask goes to the API past the hourly cap, with its own prompt and effort, and each answer comes back by its id", ["a1", "a2", "a3", "a4", "a5"].every(id => g.find(a => a.id === id)?.cost > 0 && /Bite the nearest/.test(g.find(a => a.id === id).text)) && sent.length === 5 && sent.every(c => c.hasKey && c.body.system[0].text === "bench prompt" && c.body.output_config.effort === "low" && c.body.max_tokens === 1000), JSON.stringify(g).slice(0, 300));
+    check("test lane: every ask goes to the API past the hourly cap, with its own prompt and effort, and each answer comes back by its id", ["a1", "a2", "a3", "a4", "a5"].every(id => g.find(a => a.id === id)?.cost > 0 && /Bite the nearest/.test(g.find(a => a.id === id).text)) && sent.length === 5 && g.filter(a => a.cost > 0).every(a => a.tries === 1) && sent.every(c => c.hasKey && c.body.system[0].text === "bench prompt" && c.body.output_config.effort === "low" && c.body.max_tokens === 1000), JSON.stringify(g).slice(0, 300));
     check("test lane: a model with no price is not sent, nor one that could pass the ceiling", g.find(a => a.id === "x1")?.error === "a model with no known price" && g.find(a => a.id === "big")?.error === "ceiling", JSON.stringify(g).slice(-300));
     check("test lane: the status shows what it spent, and the hourly count didn't move", now?.bench?.calls === 5 && now.bench.lane > 0 && now.bench.ceiling === 1 && now.callsLastHour === was.callsLastHour && !JSON.stringify(g).includes(KEY), JSON.stringify(now));
+    await call("run_script", { code: "window.__benchGot = []; window.__angelBench.queue.push({ id: 'f1', model: 'claude-opus-5-5', speed: 'fast', text: 'x', maxTokens: 1000 }); return 1" });
+    await waitFor(async () => (await lane()).got.length > 0); const fa = (await lane()).got[0], fb = (await apiCalls()).at(-1).body;
+    check("test lane: a fast ask reaches the API as fast, is counted at twice the price, and its answer says so (0.23.0)", fb.speed === "fast" && fb.model === "claude-opus-5-5" && fa?.speed === "fast" && Math.abs(fa.cost - 0.0188) < 1e-9 && Math.abs((await st()).bench.lane - now.bench.lane - 0.0188) < 0.0011, JSON.stringify(fa));
     await apiMode("401"); await call("run_script", { code: "window.__benchGot = []; window.__angelBench.queue.push({ id: 'k1', model: 'claude-sonnet-5-6', text: 'x' }); return 1" });
     await waitFor(async () => (await lane()).got.length > 0); const k = (await lane()).got[0], rest = await st();
     check("test lane: a refused key makes it rest and say so, with the ask marked to try again", k?.again === true && /refused the key/.test(k.error) && rest?.bench?.pausedS > 200, JSON.stringify([k, rest?.bench]));
@@ -526,6 +529,7 @@ try {
     cfg.benchUntil = new Date(Date.now() + 60000).toISOString(); const b = L(); b.lane = 2; b.save(); b.pageCeiling = 99; const c = L();
     check("test lane: its spend is kept over a restart, and a page can't raise the ceiling", c.lane === 2 && c.open && b.ceiling === 5);
     fs.writeFileSync(c.file, "{oops"); check("test lane: a spend record that can't be read closes it", !L().open);
+    check("test lane: fast mode goes through for a model that has it, held at twice the price, and is refused for one that hasn't (0.23.0)", (() => { const q = (model, speed) => cleanAsk({}, { id: "a", model, text: "t", maxTokens: 1000, speed }), f = q("claude-opus-5-5", "fast"), n = q("claude-opus-5-5"); return f.body?.speed === "fast" && Math.abs(f.most - 2 * n.most) < 1e-9 && !("speed" in n.body) && /speed/.test(q("claude-opus-5-6", "fast").why ?? "") && /speed/.test(q("claude-opus-5-5", "turbo").why ?? ""); })());
     check("test lane: an ask is cleaned before it is sent", cleanAsk({}, { id: "a", model: "claude-opus-5-6", text: "t", effort: "wild", maxTokens: 9e9, tools: [1] }).body.max_tokens === 32000 && !("tools" in cleanAsk({}, { id: "a", model: "claude-opus-5-6", text: "t", tools: [1] }).body) && !!cleanAsk({}, { id: "a b", model: "claude-opus-5-6", text: "t" }).why); }
   /* 0.11.0: a room pick is answered while a fight is on the API route (Wake Angel clears the cap) */
   { const room = async () => (await call("run_script", { code: "return JSON.parse(JSON.stringify(window.__stubRoom))" })).data;
@@ -539,6 +543,39 @@ try {
     /* the cap is used up by now, so the answer is the cap's reason: what matters is that it comes while the fight is listened to (0.10.0 gave none until the fight ended) */
     check("api worker: a room pick is answered while a fight is listened to", listening && rm.answers.at(-1)?.seq === 503 && /5 calls in the last hour/.test(rm.answers.at(-1)?.meta?.failed ?? ""), JSON.stringify({ listening, st, last: rm.answers.at(-1) ?? null }).slice(0, 300));
     await call("run_script", { code: "window.__stubRoom.ask = null; return 1" }); }
+  /* 0.23.0: fast mode's rules, on a worker with a stand-in for the call */
+  { const turn = async ({ cfg = {}, world = "pf2-test", flag = true, call: how, kind = "opus" }) => {
+      const page = vm.createContext({ game: { world: { id: world }, modules: new Map(), combats: new Map() }, __angelFast: flag }), log = [], audits = [], asked = [];
+      const w = new ApiWorker({ anthropicApiKey: KEY, uiWorlds: ["pf2-test"], dataDir, apiFastModel: "claude-opus-5-5", ...cfg }, { state: "ready", eval: async (fn, a) => /submitPlan/.test(String(fn)) ? { state: "ready" } : vm.runInContext(`(${fn})`, page)(a) }, (a, m) => log.push(m), a => audits.push(a));
+      w.system = "p"; w.generation = 1; w.call = async (model, content, sys, o) => { asked.push([model, o.speed ?? null, o.tries ?? null, o.timeoutS ?? null]); return how(asked.length, o); };
+      await w.handle({ seq: 1, kind: "turn", combatId: "c", requestId: "r", model: kind, packet: {} }); return { asked, audits, spent: w.spent, log }; };
+    const ok = (speed) => ({ seconds: 1, json: { content: [{ type: "text", text: "{}" }], usage: { input_tokens: 100, cache_creation_input_tokens: 1000, output_tokens: 200, ...(speed ? { speed } : {}) } } }), near = (a, b) => Math.abs(a - b) < 1e-9;
+    const a = await turn({ call: () => ok() }); check("fast mode: one try of 30 s, and an answer that doesn't say its speed is counted as fast", JSON.stringify(a.asked) === '[["claude-opus-5-5","fast",1,30]]' && near(a.spent, 0.0188), JSON.stringify([a.asked, a.spent]));
+    const b = await turn({ cfg: { apiModels: { opus: "claude-opus-5-5" } }, call: () => ok() }); check("fast mode: also when Opus 5.5 is the usual model", near(b.spent, 0.0188), b.spent);
+    const c = await turn({ call: () => ok("standard") }); check("fast mode: an answer that ran at the usual speed is counted at the usual price", near(c.spent, 0.0094), c.spent);
+    const d = await turn({ call: n => { if (n === 1) throw Object.assign(new Error("no answer within 30 seconds"), { status: 0 }); return ok(); } });
+    check("fast mode: a try with no answer is counted at its most, and the usual model thinks the turn", d.asked.length === 2 && d.asked[1][0] === "claude-opus-5-6" && d.asked[1][1] === null && d.spent > 0.32 + 0.0094 && d.audits.some(x => x.args.speed === "fast" && x.cost > 0.32), JSON.stringify([d.asked, d.spent]));
+    const e = await turn({ call: n => { if (n === 1) throw Object.assign(new Error("busy"), { status: 429 }); return ok(); } }); check("fast mode: a busy answer costs nothing", e.asked.length === 2 && near(e.spent, 0.0094), e.spent);
+    const f = await turn({ world: "campaign", call: () => ok() }), g = await turn({ flag: null, call: () => ok() }), h = await turn({ kind: "sonnet", cfg: { apiFast: true }, call: () => ok() });
+    check("fast mode: a page's switch does nothing outside the test worlds, nothing is fast by default, and never a Sonnet turn", [f, g].every(x => x.asked.length === 1 && x.asked[0][0] === "claude-opus-5-6" && x.asked[0][1] === null) && h.asked[0][0] === "claude-sonnet-5-6" && h.asked[0][1] === null, JSON.stringify([f.asked, g.asked, h.asked]));
+    const i = await turn({ world: "campaign", flag: null, cfg: { apiFast: true }, call: () => ok("fast") }), j = await turn({ cfg: { apiFast: true, apiFastModel: "claude-opus-5-6" }, call: () => ok() }), k = await turn({ cfg: { apiFast: true, apiMaxCallsPerHour: 1 }, call: () => ok() });
+    check("fast mode: the owner's setting turns it on in every world; not with a model that hasn't got it, nor on the last call of the hour", i.asked[0][1] === "fast" && j.asked[0][1] === null && k.asked[0][1] === null, JSON.stringify([i.asked, j.asked, k.asked])); }
+  /* 0.23.0: fast mode. A test world's page turns it on; Opus turns only; a fast call that fails goes to the usual model; the double price is counted */
+  { await apiMode("ok"); await call("run_script", { code: "window.__angelFast = true; return 1" });
+    await setApi(`a.wake = { n: 4, launch: 'L1' }; a.want = true; ${ev(120, "turn", "f1", "opus")}`);
+    await waitFor(async () => (await plansNow()).some(p => p.id === "f1"));
+    const f1 = (await plansNow()).find(p => p.id === "f1"), c1 = (await apiCalls()).at(-1)?.body;
+    check("fast mode: an Opus turn goes to Opus 5.5 with speed fast, at twice the price", c1?.model === "claude-opus-5-5" && c1.speed === "fast" && f1?.meta?.model === "claude-opus-5-5" && Math.abs((f1?.meta?.usage?.cost ?? 0) - 0.0188) < 1e-9, JSON.stringify([c1?.model, c1?.speed, f1?.meta]));
+    await apiMode("nofast"); const n0 = (await apiCalls()).length; await setApi(ev(121, "turn", "f2", "opus"));
+    await waitFor(async () => (await plansNow()).some(p => p.id === "f2"));
+    const f2 = (await plansNow()).find(p => p.id === "f2"), c2 = (await apiCalls()).slice(n0).map(c => c.body);
+    check("fast mode: when it doesn't answer, the usual model thinks the turn once, at the usual price", c2.length === 2 && c2[0].speed === "fast" && c2[1].model === "claude-opus-5-6" && !("speed" in c2[1]) && f2?.meta?.model === "claude-opus-5-6" && Math.abs((f2?.meta?.usage?.cost ?? 0) - 0.0094) < 1e-9, JSON.stringify([c2.map(c => [c.model, c.speed]), f2?.meta]));
+    await apiMode("ok"); await setApi(ev(122, "turn", "f3", "sonnet"));
+    await waitFor(async () => (await plansNow()).some(p => p.id === "f3")); const c3 = (await apiCalls()).at(-1)?.body;
+    check("fast mode: a Sonnet turn stays as it was", c3?.model === "claude-sonnet-5-6" && !("speed" in c3), JSON.stringify([c3?.model, c3?.speed]));
+    await call("run_script", { code: "delete window.__angelFast; return 1" }); await setApi(ev(123, "turn", "f4", "opus"));
+    await waitFor(async () => (await plansNow()).some(p => p.id === "f4")); const c4 = (await apiCalls()).at(-1)?.body;
+    check("fast mode: with the switch gone Opus turns are as before", c4?.model === "claude-opus-5-6" && !("speed" in c4), JSON.stringify([c4?.model, c4?.speed])); }
   await setApi("a.want = false; a.event = null"); await apiMode("ok");
   r = await call("foundry_status"); check("foundry_status shows the API worker", r.ok && r.data.api?.key === true && typeof r.data.api?.callsLastHour === "number" && r.data.api?.notion === true && !JSON.stringify(r.data).includes(KEY) && !JSON.stringify(r.data).includes(NKEY), JSON.stringify(r.data.api));
   const hl = await (await fetch(PUB + "/health")).json(); check("health says whether the API is on, nothing more", ["listening", "ready", "stopped"].includes(hl.api) && !JSON.stringify(hl).includes(KEY) && !("error" in hl), JSON.stringify(hl));

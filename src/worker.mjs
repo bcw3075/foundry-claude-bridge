@@ -46,6 +46,8 @@ async function apiSubmitIn({ combatId, requestId, plan, meta, handOff }) {
   if (handOff != null) return f.handOff(combat, requestId, handOff, meta);
   return f.submitPlan(combat, requestId, plan, meta);
 }
+/* the fast test (0.23.0): a script on the bridge's own page in a test world sets __angelFast, so a test fight can try fast mode with no setting changed */
+function apiFastIn({ worlds }) { return worlds.includes(game.world.id) && globalThis.__angelFast === true; }
 function roomPendingIn({ skip }) { const r = game.modules.get("lythara-encounter-builder")?.api?.room; return typeof r?.pending === "function" ? r.pending(skip) : null; }
 async function roomShowIn({ sceneId }) { const r = game.modules.get("lythara-encounter-builder")?.api?.room; return typeof r?.show === "function" ? r.show(sceneId) : false; }
 async function roomAnswerIn({ sceneId, seq, answer, meta }) { const r = game.modules.get("lythara-encounter-builder")?.api?.room; if (typeof r?.answer !== "function") throw new Error("Encounter Builder can't take a room pick."); return r.answer(sceneId, seq, answer, meta); }
@@ -73,6 +75,12 @@ export const PRICES = { "claude-sonnet-5-6": [2, 2.5, 0.1, 10], "claude-sonnet-5
 /** The model id for the module's word; an unknown word is the default (Sonnet). */
 export function modelFor(cfg, word) { const m = { ...MODELS, ...(cfg?.apiModels ?? {}) }; return typeof word === "string" && Object.hasOwn(m, word) ? m[word] : m.sonnet; }
 export function priceFor(cfg, model) { const p = { ...PRICES, ...(cfg?.apiPrices ?? {}) }; return Object.hasOwn(p, model) ? p[model] : undefined; }
+
+/* Anthropic's fast mode (0.23.0): the same model writing up to 2.5 times as fast at twice the price. Only the models that take it on the Claude API
+   (docs read 2026-12-27: Opus 5.5, not Opus 5.6); the number is how many times the normal price. */
+export const FAST = { "claude-opus-5-5": 2 };
+/** The price of one call at a speed: the one the API says it ran at, or the one asked for when it doesn't say. */
+export function priceAt(price, model, speed) { return price && speed === "fast" ? price.map(x => x * (FAST[model] ?? 2)) : price; }
 
 export function planOf(text) {
   const t = String(text ?? "").trim(); try { return JSON.parse(t); } catch {}
@@ -230,14 +238,26 @@ export class ApiWorker {
       this.stopped = why; this.log("api", `stopped: ${why}`); await this.note({ state: "capped", reason: why });
       return this.handOff(ev, `the API route stopped: ${why}`);
     }
-    const model = modelFor(this.cfg, ev.model);
+    let model = modelFor(this.cfg, ev.model);
+    const usual = model, fast = ev.model === "opus" && this.recent() + 1 < cap && await this.wantsFast(); let ranFast = false;
     const t0 = Date.now(); let out;
     try {
       const content = [{ type: "text", text: `${ASK}\n\n${JSON.stringify(ev)}` }];
       const b = ev.packet?.you?.burrow;
       if (b?.judgeGround || b?.judgeWalls) { try { const img = await look(this.foundry, { region: "element", selector: GROUND, maxWidth: 1400, quality: 70 }); content.push({ type: "image", source: { type: "base64", media_type: img.mimeType, data: img.data } }); } catch (e) { this.log("api", `no map picture for the ground: ${e.message}`); } }
       /* a turn gets at least 8000 tokens to answer in (0.4.5): at 4000, long answers seemed to stop part way through their JSON (never proven: the log held no token counts) */
-      out = await this.whileThinking(() => this.call(model, content, null, { maxTokens: Math.max(8000, Number(this.cfg.apiMaxTokens) || 0) }));
+      const most = { maxTokens: Math.max(8000, Number(this.cfg.apiMaxTokens) || 0) };
+      /* fast mode gets one try; whatever stops it, the usual model thinks the turn at the usual speed, so a turn is never lost to it */
+      out = await this.whileThinking(async () => {
+        if (fast) try { model = this.cfg.apiFastModel; const o = await this.call(model, content, null, { ...most, speed: "fast", tries: 1, timeoutS: 30 }); ranFast = true; return o; } catch (e) {
+          const why = failureWords(e.status, e.apiMessage ?? e.message), p = priceAt(priceFor(this.cfg, model), model, "fast");
+          /* no answer at all (status 0): the API may charge what it had already thought, so it is counted at its most */
+          const lost = e.status || !p ? 0 : (((this.system?.length ?? 0) + content[0].text.length) / 3 * p[1] + most.maxTokens * p[3]) / 1e6; this.spent += lost;
+          this.audit({ tool: "api-worker", args: { requestId: ev.requestId, kind: ev.kind, model, speed: "fast" }, ok: false, error: why, ms: Date.now() - t0, cost: lost });
+          this.log("api", `fast mode didn't answer (${why}): the usual model thinks this one`); model = usual;
+        }
+        return this.call(model, content, null, most);
+      });
     } catch (e) {
       const why = failureWords(e.status, e.apiMessage ?? e.message);
       this.audit({ tool: "api-worker", args: { requestId: ev.requestId, kind: ev.kind, model }, ok: false, error: why, ms: Date.now() - t0 });
@@ -245,7 +265,7 @@ export class ApiWorker {
       else this.log("api", `${ev.monster ?? "a monster"} (${ev.kind}): ${why}`);
       return this.handOff(ev, why);
     }
-    const u = out.json.usage ?? {}, price = priceFor(this.cfg, model);
+    const u = out.json.usage ?? {}, price = priceAt(priceFor(this.cfg, model), model, u.speed ?? (ranFast ? "fast" : null));   /* an answer that doesn't say its speed is counted at what was asked */
     const cost = price ? costOf(u, price) : null, text = (out.json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
     if (cost != null) this.spent += cost;
     /* the answer goes in as it came when it holds no JSON: the module refuses it in words, and its own count of tries decides what comes next */
@@ -262,6 +282,11 @@ export class ApiWorker {
     if (!landed) await this.handOff(ev, `the API's answer couldn't be handed in (${String(res?.error ?? res?.reason ?? "no answer").slice(0, 120)})`);
     this.audit({ tool: "api-worker", args: { requestId: ev.requestId, kind: ev.kind, model }, ok: !res?.error, ms: Date.now() - t0, seconds: out.seconds, cost, outTokens: u.output_tokens ?? null, stop, state: res?.state ?? null, ...(res?.error ? { error: res.error } : {}) });
     this.log("api", `${ev.monster ?? "a monster"} (${ev.kind}, ${model}): ${res?.state ?? "?"}${res?.reason ? ` (${String(res.reason).slice(0, 120)})` : ""}, ${out.seconds.toFixed(1)} s, ${u.output_tokens ?? "?"} out${cut ? " (cut off)" : ""}${cost != null ? `, $${cost.toFixed(4)}` : ""}`);
+  }
+  /** Is fast mode on: the owner's setting (apiFast), or a test in a test world? Only with a model that takes it. */
+  async wantsFast() {
+    if (!Object.hasOwn(FAST, this.cfg.apiFastModel ?? "")) return false; if (this.cfg.apiFast === true) return true;
+    try { return await this.foundry.eval(apiFastIn, { worlds: this.cfg.uiWorlds ?? [] }, { timeout: 2000 }) === true; } catch { return false; }
   }
   async handOff(ev, why) {
     try { await this.foundry.eval(apiSubmitIn, { combatId: ev.combatId, requestId: ev.requestId, plan: null, meta: { by: "api", generation: this.generation }, handOff: why }); }
@@ -419,18 +444,18 @@ export class ApiWorker {
   }
   /** One call to the Messages API, the module's prompt as a cached system prompt. Three tries in all for a busy or failing API, each counted
       against the hourly cap and given apiTimeoutS seconds. Redirects are refused, so the key never goes to another address (review 11). */
-  async call(model, content, system = null, { messages = null, tools = null, maxTokens: most = null, timeoutS = null } = {}) {
+  async call(model, content, system = null, { messages = null, tools = null, maxTokens: most = null, timeoutS = null, speed = null, tries = 3 } = {}) {
     const url = this.cfg.apiUrl || "https://api.anthropic.com/v1/messages", maxTokens = Math.max(500, most ?? (Number(this.cfg.apiMaxTokens) || 4000));
-    const body = JSON.stringify({ model, max_tokens: maxTokens, system: [{ type: "text", text: system ?? this.system, cache_control: { type: "ephemeral" } }], messages: messages ?? [{ role: "user", content }], ...(tools?.length ? { tools } : {}) });
+    const body = JSON.stringify({ model, max_tokens: maxTokens, system: [{ type: "text", text: system ?? this.system, cache_control: { type: "ephemeral" } }], messages: messages ?? [{ role: "user", content }], ...(tools?.length ? { tools } : {}), ...(speed ? { speed } : {}) });
     for (let attempt = 0; ; attempt++) {
       const limit = Math.max(10, timeoutS ?? (Number(this.cfg.apiTimeoutS) || 60)), t0 = Date.now(), ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), limit * 1000);
       let res, json; this.calls.push(Date.now());
       try { res = await fetch(url, { method: "POST", redirect: "error", signal: ctl.signal, headers: { "x-api-key": this.key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body }); json = await res.json().catch(() => ({})); }
-      catch (e) { clearTimeout(timer); if (attempt < 2) { await sleep(this.retryMs * (attempt + 1)); continue; } const err = new Error(ctl.signal.aborted ? `no answer within ${limit} seconds` : `the API couldn't be reached (${String(e?.cause?.code ?? e?.name ?? "network error").slice(0, 40)})`); err.status = 0; throw err; }   /* never the raw message: it can quote a header */
+      catch (e) { clearTimeout(timer); if (attempt < tries - 1) { await sleep(this.retryMs * (attempt + 1)); continue; } const err = new Error(ctl.signal.aborted ? `no answer within ${limit} seconds` : `the API couldn't be reached (${String(e?.cause?.code ?? e?.name ?? "network error").slice(0, 40)})`); err.status = 0; throw err; }   /* never the raw message: it can quote a header */
       clearTimeout(timer);
       if (res.ok) return { seconds: (Date.now() - t0) / 1000, json };
       const msg = json?.error?.message ?? res.statusText ?? "";
-      if ((res.status === 429 || res.status >= 500) && attempt < 2) { await sleep(this.retryMs * (attempt + 1)); continue; }
+      if ((res.status === 429 || res.status >= 500) && attempt < tries - 1) { await sleep(this.retryMs * (attempt + 1)); continue; }
       const err = new Error(`The API answered ${res.status}`); err.status = res.status; err.apiMessage = msg; throw err;
     }
   }

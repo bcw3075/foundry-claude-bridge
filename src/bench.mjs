@@ -5,7 +5,7 @@
    The key stays in this process, as in worker.mjs: never logged, sent to the page or written down. */
 import fs from "node:fs";
 import path from "node:path";
-import { costOf, priceFor, hardFailure, failureWords } from "./worker.mjs";
+import { costOf, priceFor, priceAt, hardFailure, failureWords, FAST } from "./worker.mjs";
 
 /* ---------- in-page functions (self-contained) ---------- */
 function benchTakeIn({ worlds, free }) {
@@ -23,11 +23,13 @@ function benchGiveIn({ answers }) {
 export function cleanAsk(cfg, a) {
   const bad = why => ({ why });
   if (typeof a?.id !== "string" || !/^[\w.:|-]{1,120}$/.test(a.id)) return bad("no usable id");
-  const price = typeof a.model === "string" ? priceFor(cfg, a.model) : undefined; if (!price) return bad("a model with no known price");
+  const base = typeof a.model === "string" ? priceFor(cfg, a.model) : undefined; if (!base) return bad("a model with no known price");
+  if (a.speed != null && !(a.speed === "fast" && Object.hasOwn(FAST, a.model))) return bad("a speed that model doesn't have");
+  const price = priceAt(base, a.model, a.speed);   /* held and counted at the fast price even if the API ran it slower */
   if (typeof a.text !== "string" || !a.text || a.text.length > 400000) return bad("no text, or too long");
   if (a.system != null && (typeof a.system !== "string" || a.system.length > 400000)) return bad("a system prompt that isn't text");
   const maxTokens = Math.min(32000, Math.max(500, Math.floor(Number(a.maxTokens)) || 8000)), effort = ["low", "medium", "high", "xhigh", "max"].includes(a.effort) ? a.effort : null;
-  const body = { model: a.model, max_tokens: maxTokens, stream: true, ...(a.system ? { system: [{ type: "text", text: a.system, cache_control: { type: "ephemeral" } }] } : {}), messages: [{ role: "user", content: a.text }], ...(effort ? { output_config: { effort } } : {}) };
+  const body = { model: a.model, max_tokens: maxTokens, stream: true, ...(a.system ? { system: [{ type: "text", text: a.system, cache_control: { type: "ephemeral" } }] } : {}), messages: [{ role: "user", content: a.text }], ...(effort ? { output_config: { effort } } : {}), ...(a.speed ? { speed: a.speed } : {}) };
   /* the most it can cost: every character a third of a token, written to the cache, and every output token used */
   const most = (((a.system?.length ?? 0) + a.text.length) / 3 * Math.max(price[0], price[1]) + maxTokens * price[3]) / 1e6;
   return { id: a.id, body, price, most };
@@ -76,8 +78,8 @@ export class BenchLane {
   async one({ id, body, price, most }) {
     const url = this.cfg.apiUrl || "https://api.anthropic.com/v1/messages", limit = Math.max(10, Number(this.cfg.benchTimeoutS) || 1500) * 1000, retry = Math.max(0, Number(this.cfg.apiRetryMs ?? 5000));
     for (let attempt = 0; ; attempt++) {
-      const t0 = Date.now(), ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), limit); let res, json = {};
-      try { res = await fetch(url, { method: "POST", redirect: "error", signal: ctl.signal, headers: { "x-api-key": this.worker.key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify(body) }); json = await readAnswer(res); }
+      const t0 = Date.now(), ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), limit); let res, json = {}, first = null;
+      try { res = await fetch(url, { method: "POST", redirect: "error", signal: ctl.signal, headers: { "x-api-key": this.worker.key, "anthropic-version": "2023-06-01", "content-type": "application/json" }, body: JSON.stringify(body) }); json = await readAnswer(res, () => { first ??= (Date.now() - t0) / 1000; }); }
       catch (e) {
         const late = ctl.signal.aborted; if (late || res?.ok) { this.lane += most; this.calls++; this.save(); return { id, error: late ? "no answer in time" : "an answer that couldn't be read", cost: most }; }
         /* cut off while the API was already thinking: it may be charged, so it is counted at its most and never sent again by itself */
@@ -89,7 +91,7 @@ export class BenchLane {
         const u = json.usage ?? {}, cost = costOf(u, price), text = (json.content ?? []).filter(x => x.type === "text").map(x => x.text).join("");
         this.lane += cost; this.calls++; this.last = { at: new Date().toISOString(), ok: true }; this.save();
         this.audit({ tool: "bench", args: { id, model: body.model }, ok: true, ms: Date.now() - t0, cost, outTokens: u.output_tokens ?? null, stop: json.stop_reason ?? null });
-        return { id, text, stop: json.stop_reason ?? null, cost, seconds, in: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), cached: u.cache_read_input_tokens ?? 0, out: u.output_tokens ?? 0 };
+        return { id, text, stop: json.stop_reason ?? null, cost, seconds, first, speed: u.speed ?? null, tries: attempt + 1, in: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), cached: u.cache_read_input_tokens ?? 0, out: u.output_tokens ?? 0 };
       }
       const msg = json?.error?.message ?? "", why = failureWords(res.status, msg);
       this.last = { at: new Date().toISOString(), ok: false, status: res.status, why };
@@ -105,12 +107,12 @@ export class BenchLane {
 }
 /** The answer, streamed: Node gives up on a call that sends nothing for five minutes, and a long one that isn't streamed sends nothing until it is done
     (2026-12-24: four long reviews were cut off and sent again, over and over). Returns the same shape as an answer that isn't streamed. */
-export async function readAnswer(res) {
+export async function readAnswer(res, onText = null) {
   if (!/event-stream/.test(res.headers.get("content-type") ?? "")) return res.json();
   const out = { content: [], usage: {}, stop_reason: null }; let buf = "", done = false; const dec = new TextDecoder();
   const line = l => { if (!l.startsWith("data:")) return; const e = JSON.parse(l.slice(5));
     if (e.type === "message_start") Object.assign(out.usage, e.message?.usage); else if (e.type === "content_block_start") out.content[e.index] = { type: e.content_block?.type, text: e.content_block?.text ?? "" };
-    else if (e.type === "content_block_delta" && e.delta?.type === "text_delta" && out.content[e.index]) out.content[e.index].text += e.delta.text;
+    else if (e.type === "content_block_delta" && e.delta?.type === "text_delta" && out.content[e.index]) { onText?.(); out.content[e.index].text += e.delta.text; }
     else if (e.type === "message_delta") { out.stop_reason = e.delta?.stop_reason ?? out.stop_reason; for (const [k, v] of Object.entries(e.usage ?? {})) if (v != null) out.usage[k] = v; } else if (e.type === "message_stop") done = true; else if (e.type === "error") throw new Error("the stream broke off"); };
   for await (const c of res.body) { buf += dec.decode(c, { stream: true }); let i; while ((i = buf.indexOf("\n")) >= 0) { line(buf.slice(0, i).trim()); buf = buf.slice(i + 1); } }
   if (!done) throw new Error("the stream ended early"); out.content = out.content.filter(Boolean); return out;

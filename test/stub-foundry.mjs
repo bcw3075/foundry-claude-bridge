@@ -154,6 +154,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
     api.calls.push({ at: Date.now(), hasKey: !!req.headers["x-api-key"], version: req.headers["anthropic-version"] ?? null, mode: api.mode, body });
     if (api.mode === "401") return res.status(401).json({ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } });
     if (api.mode === "500") return res.status(500).json({ type: "error", error: { type: "api_error", message: "Internal server error" } });
+    if (api.mode === "nofast" && body?.speed) return res.status(429).json({ type: "error", error: { type: "rate_limit_error", message: "fast mode is busy" } });
     /* Ask Angel: three tools at once, then the answer; "askloop" asks for a tool every time */
     if (api.mode === "ask" || api.mode === "askloop") { const rounds = (body?.messages ?? []).filter(m => m.role === "user" && Array.isArray(m.content) && m.content.some(c => c.type === "tool_result")).length;
       if (api.mode === "askloop" || rounds === 0) return res.json({ content: [{ type: "text", text: "Looking." }, { type: "tool_use", id: `t${rounds}a`, name: "find_creatures", input: { query: "wolf" } }, { type: "tool_use", id: `t${rounds}b`, name: "notion_search", input: { query: "road" } }, { type: "tool_use", id: `t${rounds}c`, name: "notion_page", input: { id: "0123456789abcdef0123456789abcdef" } }], usage: { input_tokens: 2000, output_tokens: 80 }, stop_reason: "tool_use" });
@@ -163,7 +164,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
     if (api.mode === "text") return res.json({ content: [{ type: "text", text: "I would bite the wizard." }], usage: { input_tokens: 10, output_tokens: 5 }, stop_reason: "end_turn" });
     if (api.mode === "cut") return res.json({ content: [{ type: "text", text: "I would bite the wizard." }], usage: { input_tokens: 10, output_tokens: 8000 }, stop_reason: "max_tokens" });
     res.json({ content: [{ type: "text", text: '```json\n{ "requestId": "r1", "reason": "Bite the nearest.", "steps": [{ "do": "strike", "item": "jaws", "target": "E1" }] }\n```' }],
-      usage: { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 0, output_tokens: 200 }, stop_reason: "end_turn" });
+      usage: { input_tokens: 100, cache_creation_input_tokens: 1000, cache_read_input_tokens: 0, output_tokens: 200, ...(body?.speed ? { speed: body.speed } : {}) }, stop_reason: "end_turn" });
   });
   /* a stand-in for Google's image API (0.6.0): records each call (whether a key came, never the key) and answers by its mode; a photograph to fetch */
   const paint = { mode: "ok", calls: [] };

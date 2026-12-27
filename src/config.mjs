@@ -63,6 +63,9 @@ const DEFAULTS = {
   newerModels: true,
   modelsUrl: "https://api.anthropic.com/v1/models",
   modelsTickS: 60,
+  /* fast mode (0.23.0): with apiFast true, every turn Opus would think is thought by apiFastModel in Anthropic's fast mode, at twice the price; a turn
+     it doesn't answer goes to the usual model. Off until the owner says so: it was built for her test of 2026-12-27 */
+  apiFast: false, apiFastModel: "claude-opus-5-5",
   /* a guard against a fault that loops: past this many calls in an hour the worker stops until Wake Angel (about $5 at worst at 120) */
   apiMaxCallsPerHour: 120,
   /* how often the worker looks whether a fight is on the API route, in seconds (a read that writes nothing) */
