@@ -208,5 +208,19 @@ A one-off script the owner runs herself on the bridge's PC (`node tools/api-test
 4. Build the zip from the commit with git archive in zip format, from HEAD, into dist/foundry-claude-bridge.zip (dist/ is export-ignore in .gitattributes, so a zip never holds the last one), unzip it fresh, `npm install` and `npm test` there, then commit `dist/foundry-claude-bridge.zip` on its own and push. Note the zip's sha256.
 5. From 0.7.0 on, install with `bridge_update({ sha256 })` from any chat (a `dryRun` first shows what changes); new config keys still go into `config.json` by hand. Before 0.7.0 (and to install 0.7.0 itself), the owner unzips it over the install folder, keeping `config.json` and `data/`. They run `npm install` if dependencies changed, then restart the bridge window. If tools changed, they reconnect the connector. New config keys (`allowUi`, `uiWorlds`, `uiAccounts`, `anthropicApiKey`, and for the admin tools `allowAdmin`, `swapSources`, `ownAccounts`, and `foundryDataPath` if Foundry's data isn't in the default place) are added to `config.json` by hand; setup writes only the keys it asks about. The API worker's other keys (`apiUrl`, `apiModels`, `apiPrices`, `apiMaxCallsPerHour`, `apiPollS`, `apiMaxTokens`, `apiTimeoutS`, `apiRetryMs`) have defaults in `src/config.mjs` and need no line unless changed.
 
+## Two bridges on one machine
+A machine can run two Foundry servers, each with a bridge of its own (say, a live game and a private test copy). Both bridges run **the same release of this program**: never a separate version, branch or hand edit in one of them. What differs is only each one's `config.json`:
+
+| Setting | Why it must differ, or be watched |
+|---|---|
+| `port`, `publicUrl` | each bridge has its own port and its own public address (its own tunnel route and connector) |
+| `foundryUrl`, `foundryDataPath`, `foundryLogsPath` | each bridge drives its own Foundry |
+| `foundryExe` | the app restart (`restartApp`) ends **every** process of that exe. Two Foundries started from the same exe would be closed together, so the second bridge names a file that doesn't exist: the restart then refuses before it closes anything, and `world_switch` relies on the setup sign-in |
+| keys, spending limits, `benchCeiling` | each bridge counts only its own calls, so hourly and daily limits add up across the two. Write `benchCeiling: 0` out where paid tests must stay closed: a missing line falls back to the default |
+
+- **Releases:** `bridge_update` on the test bridge first, try it there, then the same zip with the same `sha256` on the live one. `foundry_status` shows `bridge.version` in each; a difference is a fault to fix.
+- `bridge_update` never replaces `src/launch.mjs` or the start `.cmd` files: a change there is put into both by hand.
+- Both connectors offer the same tool names: check which Foundry a call reaches (the page address, through `run_script`) before a write.
+
 ## Keep out of this repo
 `config.json`, `data/`, and any campaign content. The repo is public.
