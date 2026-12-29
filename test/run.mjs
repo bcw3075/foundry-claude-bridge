@@ -104,11 +104,17 @@ try {
   check("authorization server metadata has DCR + PKCE S256", !!asm.registration_endpoint && asm.code_challenge_methods_supported?.includes("S256"), JSON.stringify(asm).slice(0, 200));
   const reg = await (await fetch(asm.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }) })).json();
   check("dynamic client registration", !!reg.client_id, reg.client_id);
+  /* the same registration once more, at each step of a connection: the connection goes on, and only one unused copy is kept (0.23.1) */
+  const register = async () => (await (await fetch(asm.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }) })).json()).client_id;
+  const registered = () => Object.keys(JSON.parse(fs.readFileSync(path.join(dataDir, "clients.json"), "utf8")));
+  const copies = [];
   const verifier = crypto.randomBytes(32).toString("base64url"), challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
   const authUrl = `${asm.authorization_endpoint}?response_type=code&client_id=${reg.client_id}&redirect_uri=${encodeURIComponent("https://claude.ai/api/mcp/auth_callback")}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz&resource=${encodeURIComponent(PUB + "/mcp")}&scope=foundry`;
   const consent = await (await fetch(authUrl)).text();
   const reqId = consent.match(/name="request" value="([^"]+)"/)?.[1];
   check("consent page shown", !!reqId && /Approve/.test(consent));
+  copies.push(await register());
+  check("a second registration leaves an open approval alone", registered().includes(reg.client_id));
   check("the consent page says where the approval goes", /class="host">claude\.ai</.test(consent));
   { const evil = await fetch(asm.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://example.net/api/mcp/auth_callback"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }) });
     const ej = await evil.json().catch(() => ({}));
@@ -121,8 +127,12 @@ try {
   const loc = new URL(good.headers.get("location") ?? "http://x/");
   const code = loc.searchParams.get("code");
   check("right passphrase redirects with code + state", good.status === 302 && !!code && loc.searchParams.get("state") === "xyz", loc.origin + loc.pathname);
+  copies.push(await register());
+  check("…and an approved one", registered().includes(reg.client_id));
   const tok = await (await fetch(asm.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: reg.client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback", resource: PUB + "/mcp" }) })).json();
   check("token exchange", !!tok.access_token && !!tok.refresh_token, JSON.stringify(tok).slice(0, 80));
+  copies.push(await register());
+  check("…and a connected one, with one unused copy kept", registered().includes(reg.client_id) && registered().includes(copies[2]) && !registered().includes(copies[0]) && !registered().includes(copies[1]), registered().join(" "));
   const reuse = await (await fetch(asm.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: reg.client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback" }) })).json();
   check("code can't be used twice", !reuse.access_token, reuse.error);
   const ref = await (await fetch(asm.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tok.refresh_token, client_id: reg.client_id }) })).json();

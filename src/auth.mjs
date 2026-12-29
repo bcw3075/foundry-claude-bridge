@@ -86,8 +86,9 @@ export class BridgeAuthProvider {
         const bad = uris.find(u => !this.redirectAllowed(u));
         if (!uris.length || bad) throw new InvalidClientMetadataError(`This bridge only connects to Claude: ${bad ? JSON.stringify(bad) + " is" : "no return address is"} not on its list (allowedRedirects in config.json).`);
         const full = { ...client, client_id: rand(16), client_id_issued_at: now() };
-        /* keep the store small: one Claude registration per redirect set is plenty */
-        for (const [id, c] of Object.entries(this.clients.data)) if (JSON.stringify(c.redirect_uris) === JSON.stringify(full.redirect_uris) && c.client_name === full.client_name) delete this.clients.data[id];
+        /* keep the store small: one unused registration per name and redirect set is plenty */
+        const used = this.usedClients();
+        for (const [id, c] of Object.entries(this.clients.data)) if (!used.has(id) && JSON.stringify(c.redirect_uris) === JSON.stringify(full.redirect_uris) && c.client_name === full.client_name) delete this.clients.data[id];
         this.clients.data[full.client_id] = full; this.tidyClients(); this.clients.save();
         this.log("auth", `registered client ${full.client_name ?? full.client_id}`);
         return full;
@@ -95,10 +96,12 @@ export class BridgeAuthProvider {
     };
   }
 
+  /** The ids of clients in use: with a token, or in the middle of an approval. */
+  usedClients() { return new Set([...Object.values(this.tokens.data.access), ...Object.values(this.tokens.data.refresh), ...this.pending.values(), ...this.codes.values()].map(r => r.client_id)); }
+
   /** Keep clients.json small (0.13.0): a client that never got a token goes after a day, and at most 50 stay (those without a token go first, oldest first). */
   tidyClients() {
-    /* in use: a client with a token, or one in the middle of an approval */
-    const used = new Set([...Object.values(this.tokens.data.access), ...Object.values(this.tokens.data.refresh), ...this.pending.values(), ...this.codes.values()].map(r => r.client_id));
+    const used = this.usedClients();
     const c = this.clients.data, t = now(), before = Object.keys(c).length;
     for (const [id, v] of Object.entries(c)) if (!used.has(id) && t - (Number(v.client_id_issued_at) || 0) > 86400) delete c[id];
     const spare = Object.entries(c).filter(([id]) => !used.has(id)).sort((a, b) => (Number(a[1].client_id_issued_at) || 0) - (Number(b[1].client_id_issued_at) || 0));
