@@ -87,9 +87,13 @@ export function planOf(text) {
   const a = t.indexOf("{"), b = t.lastIndexOf("}"); if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch {} }
   return null;
 }
-/** Dollars for one call, from the usage the API reports and the prices per million tokens [fresh input, cache write, cache read, output]. */
+/** What storing a million tokens for an hour costs (0.23.2): twice the fresh price, on every model (docs read 2026-12-30); the 5-minute price is p[1]. */
+export const hourPrice = p => p[0] * 2;
+/** Dollars for one call, from the usage the API reports and the prices per million tokens [fresh input, 5-minute cache write, cache read, output].
+    `cache_creation` says how much of what was stored was stored for an hour; without it everything counts as five minutes. */
 export function costOf(u = {}, p = [0, 0, 0, 0]) {
-  return ((u.input_tokens ?? 0) * p[0] + (u.cache_creation_input_tokens ?? 0) * p[1] + (u.cache_read_input_tokens ?? 0) * p[2] + (u.output_tokens ?? 0) * p[3]) / 1e6;
+  const all = u.cache_creation_input_tokens ?? 0, hour = Math.min(all, u.cache_creation?.ephemeral_1h_input_tokens ?? 0);
+  return ((u.input_tokens ?? 0) * p[0] + (all - hour) * p[1] + hour * hourPrice(p) + (u.cache_read_input_tokens ?? 0) * p[2] + (u.output_tokens ?? 0) * p[3]) / 1e6;
 }
 /** The tools sent with an ask: the module's (each a name, a description and an object schema), then Notion's when there is a key. */
 export function askTools(moduleTools, notion) {
@@ -252,7 +256,7 @@ export class ApiWorker {
         if (fast) try { model = this.cfg.apiFastModel; const o = await this.call(model, content, null, { ...most, speed: "fast", tries: 1, timeoutS: 30 }); ranFast = true; return o; } catch (e) {
           const why = failureWords(e.status, e.apiMessage ?? e.message), p = priceAt(priceFor(this.cfg, model), model, "fast");
           /* no answer at all (status 0): the API may charge what it had already thought, so it is counted at its most */
-          const lost = e.status || !p ? 0 : (((this.system?.length ?? 0) + content[0].text.length) / 3 * p[1] + most.maxTokens * p[3]) / 1e6; this.spent += lost;
+          const lost = e.status || !p ? 0 : (((this.system?.length ?? 0) + content[0].text.length) / 3 * (this.cfg.apiCacheHour === false ? p[1] : hourPrice(p)) + most.maxTokens * p[3]) / 1e6; this.spent += lost;
           this.audit({ tool: "api-worker", args: { requestId: ev.requestId, kind: ev.kind, model, speed: "fast" }, ok: false, error: why, ms: Date.now() - t0, cost: lost });
           this.log("api", `fast mode didn't answer (${why}): the usual model thinks this one`); model = usual;
         }
@@ -442,11 +446,12 @@ export class ApiWorker {
     const t = setInterval(() => { this.foundry.eval(apiAliveIn, { generation: this.generation }).catch(() => {}); }, 30000);
     try { return await fn(); } finally { clearInterval(t); }
   }
-  /** One call to the Messages API, the module's prompt as a cached system prompt. Three tries in all for a busy or failing API, each counted
+  /** One call to the Messages API, the module's prompt as a cached system prompt. The fight's own prompt is stored for an hour (0.23.2: a table's
+      round often takes more than 5 minutes, and then each monster turn paid to store it again); a call with its own `system` for 5 minutes. Three tries in all for a busy or failing API, each counted
       against the hourly cap and given apiTimeoutS seconds. Redirects are refused, so the key never goes to another address (review 11). */
   async call(model, content, system = null, { messages = null, tools = null, maxTokens: most = null, timeoutS = null, speed = null, tries = 3 } = {}) {
     const url = this.cfg.apiUrl || "https://api.anthropic.com/v1/messages", maxTokens = Math.max(500, most ?? (Number(this.cfg.apiMaxTokens) || 4000));
-    const body = JSON.stringify({ model, max_tokens: maxTokens, system: [{ type: "text", text: system ?? this.system, cache_control: { type: "ephemeral" } }], messages: messages ?? [{ role: "user", content }], ...(tools?.length ? { tools } : {}), ...(speed ? { speed } : {}) });
+    const body = JSON.stringify({ model, max_tokens: maxTokens, system: [{ type: "text", text: system ?? this.system, cache_control: { type: "ephemeral", ...(system == null && this.cfg.apiCacheHour !== false ? { ttl: "1h" } : {}) } }], messages: messages ?? [{ role: "user", content }], ...(tools?.length ? { tools } : {}), ...(speed ? { speed } : {}) });
     for (let attempt = 0; ; attempt++) {
       const limit = Math.max(10, timeoutS ?? (Number(this.cfg.apiTimeoutS) || 60)), t0 = Date.now(), ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), limit * 1000);
       let res, json; this.calls.push(Date.now());

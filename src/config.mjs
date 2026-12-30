@@ -56,8 +56,11 @@ const DEFAULTS = {
   apiUrl: "https://api.anthropic.com/v1/messages",
   /* the model each of Encounter Builder's picks means; change these when newer models come, no code change needed */
   apiModels: { sonnet: "claude-sonnet-5-6", opus: "claude-opus-5-6", fable: "claude-fable-5-2" },
-  /* dollars per million tokens [fresh input, 5-minute cache write, cache read, output], for the cost shown in the module's History (checked 2026-12-21; the models before them stay, for a config.json that names one) */
+  /* dollars per million tokens [fresh input, 5-minute cache write, cache read, output], for the cost shown in the module's History; an hour's cache write is twice the fresh price (checked 2026-12-21; the models before them stay, for a config.json that names one) */
   apiPrices: { "claude-sonnet-5-6": [2, 2.5, 0.1, 10], "claude-sonnet-5-5": [2, 2.5, 0.1, 10], "claude-opus-5-6": [4, 5, 0.2, 20], "claude-opus-5-5": [4, 5, 0.2, 20], "claude-fable-5-2": [8, 10, 0.2, 40] },
+  /* the monsters' instructions are stored at the API for an hour, not 5 minutes (0.23.2): storing costs twice the fresh price instead of 1.25 times,
+     but a fight whose turns are more than 5 minutes apart pays it once. false goes back to 5 minutes */
+  apiCacheHour: true,
   /* a few times a day the bridge looks whether a newer Claude model is out than apiModels names, and whispers it once to the world's GMs (0.17.0,
      src/newer.mjs); nothing is switched. false turns it off; tests point the address at a stand-in and look more often */
   newerModels: true,
