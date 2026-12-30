@@ -12,6 +12,8 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
   app.use(express.text({ type: "*/*" }));
   const WORLDS = { "pf2-test": "PF2 Test", "other-world": "Other World", "old-world": "Old World" }, ADMIN_PW = "stub admin é pw";
   let world = { active: true, id: "pf2-test", title: "PF2 Test" }, gmOnline = true, appUp = true;
+  /* the real server starts every world paused and keeps the pause itself; /stub/pause also sets how long the world has run */
+  let paused = false, launchedAt = Date.now(); const pauses = [];
   const stubAdmin = { signedIn: 0, failed: 0, refusedOrigin: 0, backups: [], launches: [] };
   /* worlds made in an older Foundry: launched from the setup page they migrate; started with --world they leave the app on its setup page */
   const OLD = new Set(["old-world"]);   /* setup sign-ins as Foundry would log them */
@@ -31,7 +33,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
       foundryLog("info", 'Connected to database "actors"');
       foundryLog("error", 'Failed to connect to database "messages": Database is not open'); foundryLog("warn", "Attempting database repair");
       if (dbs.broken) foundryLog("error", 'Migration failed for database "actors": Error: Database is not open');
-      setLocks(id, true); world.active = true; setTimeout(() => { foundryLog("info", 'Connected to database "messages"'); foundryLog("info", "Launching World | Complete"); }, 1500);
+      setLocks(id, true); world.active = true; paused = true; launchedAt = Date.now(); setTimeout(() => { foundryLog("info", 'Connected to database "messages"'); foundryLog("info", "Launching World | Complete"); }, 1500);
     }, 1500); };
   app.post("/stub/db", (req, res) => { if (req.query.breakNext) dbs.breakNext = true; if (req.query.noLocks) dbs.noLocks = req.query.noLocks === "1"; if (req.query.failStatus) dbs.failStatus = Number(req.query.failStatus); if (req.query.closeMs) dbs.closeMs = Number(req.query.closeMs); if (req.query.broken) dbs.broken = req.query.broken === "1"; res.json(dbs); });
   app.post("/stub/someone", (req, res) => { if (req.query.on === "1") online.add("u1"); else online.delete("u1"); res.json([...online]); });
@@ -105,7 +107,7 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
         handOff:async(c,id,reason,meta)=>{window.__stubApi.handoffs.push({combat:c.id,id,reason,meta});return {state:"requested",handedOff:true}},
         route:{wanted:()=>({ok:true,want:window.__stubApi.want,wake:window.__stubApi.wake,launch:window.__stubApi.launch}),note:async n=>{window.__stubApi.notes.push(n);return n},
           alive:async g=>{window.__stubApi.alives++;return {ok:true}},spend:async(c,u)=>{window.__stubApi.spends.push({combat:c.id,...u});return true}}}}};
-      window.game={ready:${!dbs.broken},version:"14.369",paused:false,world:${JSON.stringify({ id: world.id, title: world.title })},system:{id:"pf2e",version:"8.6.1"},
+      window.game={ready:${!dbs.broken},version:"14.369",paused:${paused},togglePause(p,o){this.paused=p;if(o?.broadcast)fetch("/stub/pause?on="+(p?1:0),{method:"POST"})},world:${JSON.stringify({ id: world.id, title: world.title })},system:{id:"pf2e",version:"8.6.1"},
         user:Object.assign(users.find(u=>u.id==="${uid}"),{targets:new Set()}),users:Object.assign(coll(users),{activeGM:users[1]}),
         time:{worldTime:12345},modules:Object.assign([{id:"lythara-survey-sheet",version:"0.2.2",active:true,api:{createSheet:async a=>{await new Promise(r=>setTimeout(r,300));return {name:a.name||"Sheet",scene:"s9"}},renderSheet:async(s,o)=>({map:{bytes:1000,fingerprint:1}}),syncExploration:async()=>({harvested:1,restored:[["Village sheet",5]]}),exploredArea:()=>66.29,exportSheet:s=>({ok:true,scene:s.id,fingerprint:-356423167}),applySheet:async d=>({ok:true,sheets:[]})}},encounterBuilder,mapGenerator],{get(id){return this.find(m=>m.id===id)}}),
         settings:{get:(ns,k)=>window.__stubSettings[k]},
@@ -231,9 +233,10 @@ export function startStub(port = 30999, { backupsDir = null, foundryDir = null }
   app.get("/stub/notion/v1/blocks/:id/children", (req, res) => { notion.calls.push({ path: `blocks/${req.params.id}`, auth: /^Bearer secret_/.test(req.headers.authorization ?? ""), version: req.headers["notion-version"] ?? null });
     if (req.params.id === "tg1") return res.json({ results: [{ id: "b9", type: "bulleted_list_item", bulleted_list_item: { rich_text: [{ plain_text: "a den by the ford" }] }, has_children: false }], has_more: false });
     res.json({ results: [{ id: "b1", type: "heading_2", heading_2: { rich_text: [{ plain_text: "The road" }] }, has_children: false }, { id: "b2", type: "paragraph", paragraph: { rich_text: [{ plain_text: "Wolves hunt here at night." }] }, has_children: false }, { id: "tg1", type: "toggle", toggle: { rich_text: [{ plain_text: "Lairs" }] }, has_children: true }], has_more: false }); });
+  app.post("/stub/pause", (req, res) => { if (req.query.on) { paused = req.query.on === "1"; pauses.push(paused); } if (req.query.upS) launchedAt = Date.now() - 1000 * req.query.upS; res.json({ paused, pauses }); });
   app.get("/stub/alive", (req, res) => res.json({ alive: world.active, online: [...online].map(id => userNames[id]).concat(world.active && gmOnline ? ["Gamemaster"] : []) }));
   /* Foundry's status and setup routes as the admin tools use them (0.5.0) */
-  app.get("/api/status", (req, res) => dbs.closing && !world.active && ++dbs.asked > 1 && dbs.failStatus-- > 0 ? res.status(500).send("busy") : !appUp ? res.status(503).send("down") : res.json(world.active ? { active: true, version: "14.369", world: world.id, system: "pf2e", users: online.size } : { active: false, version: "14.369" }));
+  app.get("/api/status", (req, res) => dbs.closing && !world.active && ++dbs.asked > 1 && dbs.failStatus-- > 0 ? res.status(500).send("busy") : !appUp ? res.status(503).send("down") : res.json(world.active ? { active: true, version: "14.369", world: world.id, system: "pf2e", users: online.size, uptime: Date.now() - launchedAt } : { active: false, version: "14.369" }));
   /* Foundry 14's origin check on every POST (dist/server/express.mjs): Sec-Fetch-Site must be same-origin, or without it the Origin must be
      its own protocol://host; else 400 before any handler. A browser page sends Origin by itself; Node's fetch sends neither. */
   app.use(["/auth", "/setup", "/join"], (req, res, next) => {

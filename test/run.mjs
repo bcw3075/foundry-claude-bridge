@@ -1324,6 +1324,8 @@ try {
   r = await sw({ world: "other-world" });
   check("world_switch switches worlds through setup with the admin password and the bridge joins", r.ok && r.data.changed && r.data.to === "other-world" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app restarted/.test(x.step)), r.text.slice(0, 400));
   r = await call("foundry_status"); check("foundry_status shows the new world", r.ok && r.data.worldId === "other-world", r.text.slice(0, 120));
+  const pauseNow = async (q = "") => (await (await fetch("http://127.0.0.1:30999/stub/pause" + q, { method: "POST" })).json());
+  check("a world outside unpauseWorlds stays paused after its launch (0.23.3)", (await pauseNow()).paused === true);
   { const a = await (await fetch("http://127.0.0.1:30999/stub/admin")).json();
     check("the setup sign-in passes Foundry's origin check (0.16.2): signed in, no request refused for its origin, one wrong password before", a.signedIn >= 1 && a.refusedOrigin === 0 && a.failed === 1, JSON.stringify(a)); }
   r = await sw({ world: "ghost-world" });
@@ -1337,6 +1339,16 @@ try {
   check("world_switch launches from the setup screen through the sign-in (UTF-8 password file with a BOM, no line end)", r.ok && r.data.to === "pf2-test" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app (closed|restarted)/.test(x.step)), r.text.slice(0, 300));
   r = await sw({ world: "pf2-test", relaunch: true });
   check("world_switch relaunch restarts the running world through the sign-in", r.ok && r.data.changed && r.data.from === "pf2-test" && r.data.to === "pf2-test" && r.data.bridge === "joined" && r.data.steps.some(x => x.step === "signed in to setup") && !r.data.steps.some(x => /app (closed|restarted)/.test(x.step)), r.text.slice(0, 300));
+  /* 0.23.3: a launched world is unpaused once; a pause made after that is a person's, and stays through rejoins */
+  { let p = null; for (let i = 0; i < 20 && (p = await pauseNow()).paused; i++) await new Promise(z => setTimeout(z, 500));
+    check("the bridge unpauses a world in unpauseWorlds after its launch", p.paused === false, JSON.stringify(p));
+    const joins = () => out.split('joined "PF2 Test"').length, rejoin = async () => { const n = joins(); await call("run_script", { code: "setTimeout(() => { location.href = '/join'; }, 100); return 1" });
+      for (let i = 0; i < 80 && joins() === n; i++) await new Promise(z => setTimeout(z, 500)); await new Promise(z => setTimeout(z, 1500)); return joins() > n; };
+    await pauseNow("?on=1"); const j1 = await rejoin(), p1 = await pauseNow();
+    check("a pause made by a person stays when the bridge rejoins", j1 && p1.paused === true, `rejoined ${j1} ${JSON.stringify(p1)}`);
+    fs.rmSync(path.join(dataDir, "launch-unpaused.json")); await pauseNow("?upS=400"); const j2 = await rejoin(), p2 = await pauseNow();
+    check("a world that has run longer than unpauseWithinS is left paused", j2 && p2.paused === true, `rejoined ${j2} ${JSON.stringify(p2)}`);
+    await pauseNow("?on=0"); }
   /* 0.19.0: Foundry says "no world" before its databases are closed (seen live 2026-12-22): launching then breaks the new world */
   const db = q => fetch("http://127.0.0.1:30999/stub/db?" + q, { method: "POST" }).then(x => x.json());
   check("world_switch waits until the old world's databases are closed before it launches (0.19.0)", r.ok && (await db("")).broken === false && r.data.steps.some(x => /databases closed \(3 were still open/.test(x.step)), r.text.slice(0, 400));

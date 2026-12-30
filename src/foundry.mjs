@@ -1,6 +1,8 @@
 /* The hidden Foundry client. One Chromium page stays joined to the world as the bridge's GM user,
    and every tool runs as a function inside that page. Reconnects by itself when the world restarts.
    The join flow and the in-page helpers are shared with the test sessions in sessions.mjs. */
+import fs from "node:fs";
+import path from "node:path";
 import { chromium } from "playwright";
 
 /** Chromium launch options shared by the bridge's browser and the session browser. */
@@ -110,6 +112,12 @@ export async function evalOn(page, fn, arg, ms) {
   finally { clearTimeout(timer); }
 }
 
+/** In the page: which world runs, how long it has run (ms, by the server's own count) and whether it is paused. */
+async function launchFacts() {
+  const s = await (await fetch("/api/status", { signal: AbortSignal.timeout(8000) })).json();
+  return { world: s.active ? s.world : null, uptime: s.uptime, paused: game.paused };
+}
+
 /** Reload a joined page, optionally clearing the browser cache first (module files are cached for hours). Reinstalls the helpers. */
 export async function reloadPage(page, { clearCache = false } = {}) {
   if (clearCache) { const cdp = await page.context().newCDPSession(page); try { await cdp.send("Network.clearBrowserCache"); } finally { await cdp.detach().catch(() => {}); } }
@@ -209,7 +217,29 @@ export class FoundryClient {
     if (page !== this.page) return;
     this.state = "ready"; this.lastError = null; this.since = new Date().toISOString();
     this.log("foundry", `joined "${info.world}" as ${info.user} (role ${info.role})`);
+    this.launchSeen = false; await this.unpauseLaunch();
     if (info.role < 3) this.log("foundry", "warning: the bridge user is not a GM, most tools will be refused by Foundry");
+  }
+
+  /** Foundry starts every world paused: unpause a world in unpauseWorlds once after each launch (0.23.3). A pause made later by a person is never
+      undone: a launch is known by its start time (now less the server's uptime), it is dealt with once, that is remembered in dataDir across
+      bridge restarts, and a world up longer than unpauseWithinS is left as it is. A look that fails is made again by the watchdog. Never throws. */
+  async unpauseLaunch() {
+    const worlds = this.cfg.unpauseWorlds;
+    if (this.launchSeen || !Array.isArray(worlds) || !worlds.length) return;
+    try {
+      const f = await withTimeout(this.page.evaluate(launchFacts), 10000);
+      if (!worlds.includes(f.world) || !Number.isFinite(f.uptime) || f.uptime > (this.cfg.unpauseWithinS ?? 300) * 1000) { this.launchSeen = true; return; }
+      const at = Date.now() - f.uptime, file = path.join(this.cfg.dataDir, "launch-unpaused.json");
+      let last = null; try { last = JSON.parse(fs.readFileSync(file, "utf8")); } catch { /* the first one */ }
+      if (last?.world === f.world && Math.abs(last.at - at) < 10000) { this.launchSeen = true; return; }
+      /* written first: if it can't be, the world stays paused rather than being unpaused again and again */
+      fs.writeFileSync(file, JSON.stringify({ world: f.world, at }));
+      this.launchSeen = true;
+      if (!f.paused) return;
+      await withTimeout(this.page.evaluate(() => { game.togglePause(false, { broadcast: true }); }), 10000);
+      this.log("foundry", `unpaused "${f.world}" after its launch`);
+    } catch (e) { this.log("foundry", `couldn't look whether the world needs unpausing: ${String(e?.message ?? e).split("\n")[0]}`); }
   }
 
   /** Reload the page (the watchdog stands back while it happens). Rejoins if the reload lands on the join screen. */
@@ -234,7 +264,8 @@ export class FoundryClient {
     if (alive) {
       /* a reload Foundry made by itself (a module turned on) keeps the login but clears the helpers: put them back */
       if (!(await withTimeout(this.page.evaluate(() => !!window.__bridge), 10000).catch(() => true))) { await installHelpers(this.page).catch(() => {}); this.log("foundry", "the page reloaded itself: helpers put back"); }
-      if (this.state !== "ready") { this.state = "ready"; this.log("foundry", "connection is back"); } return; }
+      if (this.state !== "ready") { this.state = "ready"; this.launchSeen = false; this.log("foundry", "connection is back"); }
+      await this.unpauseLaunch(); return; }
     if (this.state === "ready") this.log("foundry", "connection lost, will rejoin");
     this.state = "down";
     try { await this.join(); } catch (e) { this.fail(e); }

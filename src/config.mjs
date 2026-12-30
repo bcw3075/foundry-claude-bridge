@@ -30,6 +30,9 @@ const DEFAULTS = {
   /* keep the bridge's own mouse pointer from showing on other people's screens (Rhea, 2026-12-01: players saw it in a live game).
      Set false only to see it while testing. */
   hideCursor: true,
+  /* the worlds (ids) the bridge unpauses once after each launch (0.23.3): Foundry starts every world paused, and the owner wants hers running unless
+     she pauses it herself. Only within unpauseWithinS seconds of the launch, never on a reload or a rejoin. [] turns it off. */
+  unpauseWorlds: ["pf2", "pf2-test"], unpauseWithinS: 300,
   /* the UI tools only work while one of these worlds is running (world ids) */
   uiWorlds: ["pf2-test"],
   /* the Foundry accounts the two test sessions join as. Neither may be the bridge's own account, and the tools refuse
