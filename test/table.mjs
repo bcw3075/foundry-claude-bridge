@@ -1,0 +1,59 @@
+/* The table's door (0.24.0), without Foundry or a browser: `node test/table.mjs` alone, or from test/run.mjs. */
+import crypto from "node:crypto";
+import express from "express";
+import { pathToFileURL } from "node:url";
+import { TableLink, tableRoutes, cleanLine, saysName } from "../src/table.mjs";
+
+export async function tableTests(check) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519"), other = crypto.generateKeyPairSync("ed25519").privateKey;
+  const cfg = { tableKey: publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64"), tableKeepMin: 30 }, logs = [];
+  const link = new TableLink(cfg), app = express(); tableRoutes(app, cfg, link, (a, m) => logs.push(m));
+  const srv = await new Promise(r => { const s = app.listen(0, "127.0.0.1", () => r(s)); }), base = `http://127.0.0.1:${srv.address().port}`;
+  const sign = (body, { key = privateKey, time = Date.now(), path = "/table/lines" } = {}) => { const nonce = crypto.randomBytes(16).toString("hex"), hash = crypto.createHash("sha256").update(body).digest("hex");
+    return { "x-draft-time": String(time), "x-draft-nonce": nonce, "x-draft-hash": hash, "x-draft-sig": crypto.sign(null, Buffer.from(`POST\n${path}\n${time}\n${nonce}\n${hash}`), key).toString("base64") }; };
+  const post = async (v, o = {}) => { const b = Buffer.isBuffer(v) ? v : Buffer.from(JSON.stringify(v)); const r = await fetch(base + (o.url ?? "/table/lines"), { method: "POST", headers: o.headers ?? (o.unsigned ? {} : sign(o.signed ?? b, o)), body: b }); const text = await r.text(); let json = null; try { json = JSON.parse(text); } catch { /* not JSON */ } return { status: r.status, text, json }; };
+  const L = (n, text, role = "GM", who = "Gem") => ({ n, at: Date.now(), who, role, text }), S = (lines, more = {}) => ({ session: "s1", table: "t", lines, ...more });
+  try {
+    check("table: a name is heard as a whole word, in any case, through punctuation", saysName("So, ANGEL: what now?", ["angel"]) && saysName("hey V.A., look", ["V A"]) && !saysName("the angelic host", ["Angel"]) && !saysName("x", ["", "..."]));
+    check("table: a line is cleaned, a broken one dropped", cleanLine({ n: 1, at: 5, who: "A\nB", role: "boss", text: " hi\u0000\n there " })?.text === "hi there" && cleanLine({ n: 1, at: 5, who: "A\nB", role: "boss", text: "x" }).role === "player" && [null, {}, { n: 0, at: 1, text: "x" }, { n: 1, at: "1", text: "x" }, { n: 1, at: 1, text: "  " }].every(v => cleanLine(v) === null));
+    const bad = [await post(S([L(1, "secret words")]), { unsigned: true }), await post(S([L(1, "secret words")]), { key: other }), await post(S([L(1, "secret words")]), { time: Date.now() - 120e3 }), await post(S([L(1, "secret words")]), { path: "/draft/next" }), await post(S([L(1, "secret words")]), { signed: Buffer.from("{}") })];
+    const q = await post(S([]), { url: "/table/lines?x=1" }), big = await post(Buffer.alloc(300000, 97)), junk = await post(Buffer.from("nope")), get = await fetch(base + "/table/lines"), many = await post(S(Array.from({ length: 201 }, (_, i) => L(i + 1, "x"))));
+    check("table: unsigned, wrong key, stale, signed for another door and altered are 401; a query, an oversized, a broken and an overlong batch 400; GET reads nothing; nothing is kept",
+      bad.every(r => r.status === 401 && r.text === "no") && [q, big, junk, many].every(r => r.status === 400) && get.status === 404 && link.lines.length === 0 && link.refused >= 9, JSON.stringify([bad.map(r => r.status), q.status, big.status, junk.status, many.status, get.status, link.refused]));
+    const b1 = Buffer.from(JSON.stringify(S([L(1, "hello there")]))), h1 = sign(b1), ok = await post(b1, { headers: h1 }), rep = await post(b1, { headers: h1 });
+    check("table: a signed batch is taken once; the same request again is refused", ok.status === 200 && ok.json.taken === 1 && ok.json.listening === false && rep.status === 401 && link.lines.length === 1);
+    const twice = await post(S([L(1, "hello there"), L(2, "second")]));
+    check("table: a line sent again in a new batch isn't doubled", twice.json.taken === 1 && twice.json.top === 2 && link.lines.length === 2);
+    const hello = await link.listen({});
+    check("table: the first listening call answers at once with the last lines and a listener number", hello.why === "hello" && hello.listener > 0 && hello.lines.length === 2 && hello.cursor === link.base + 2 && hello.lines[0].role === "GM");
+    const C = n => link.base + n, A = { listener: hello.listener, names: ["Angel", "VA"], maxSeconds: 5, settleMs: 300 };
+    let t0 = Date.now(), w = link.listen({ ...A, cursor: C(2) }); await post(S([L(3, "just talking", "player", "Kim")])); await new Promise(r => setTimeout(r, 300));
+    await post(S([L(4, "Angel, what's the")])); await new Promise(r => setTimeout(r, 150)); await post(S([L(5, "range of a longbow?")])); let r = await w, took = Date.now() - t0;
+    check("table: talk alone doesn't wake it; a name does, after the sentence's second piece, with every line since", r.why === "called" && r.lines.length === 3 && r.lines[1].toYou && !r.lines[0].toYou && r.cursor === C(5) && took < 1500, `${took} ms ${JSON.stringify(r)}`);
+    r = await link.listen({ ...A, cursor: C(2) }); check("table: an old cursor gets the same lines again (a dropped call loses nothing)", r.lines.length === 3);
+    await post(S([L(6, "I am Angel the bot", "angel", "Angel")])); t0 = Date.now(); r = await link.listen({ ...A, cursor: C(5), maxSeconds: 1 });
+    check("table: the bot's own line never wakes it, and the time runs out with the line in hand", r.why === "time" && r.lines.length === 1 && Date.now() - t0 >= 900 && !r.lines[0].toYou, JSON.stringify(r));
+    w = link.listen({ ...A, cursor: C(6), every: true }); await post(S([L(7, "anything")])); check("table: every: true wakes at any speech", (await w).why === "said");
+    w = link.listen({ ...A, cursor: C(7) }); const n2 = await link.listen({}); r = await w; const r3 = await link.listen({ ...A, cursor: C(7) });
+    check("table: a second chat takes over and the first is told, also while it waits", n2.listener === hello.listener + 1 && r.superseded === true && r3.superseded === true);
+    const B = { ...A, listener: n2.listener }, ac = new AbortController(); w = link.listen({ ...B, cursor: C(7) }, { signal: ac.signal }); ac.abort(); r = await w;
+    check("table: a caller that goes away leaves nothing waiting", r.why === "gone" && link.waiting.size === 0);
+    let n = 0; r = await link.listen({ ...B, cursor: C(7) }, { extra: async () => ++n > 1 ? { notes: [{ from: "GM", text: "help" }] } : null }); check("table: a private GM note wakes it", r.why === "note" && r.notes[0].text === "help");
+    w = link.listen({ ...B, cursor: C(7) }); await post(S([L(8, "bye")], { ended: true })); r = await w; check("table: the session's end wakes it", r.why === "ended" && r.session.ended === true);
+    await post({ session: "s2", table: "t", lines: [L(1, "new day")] }); r = await link.listen({ ...B, cursor: C(8), maxSeconds: 0 }); check("table: a new session starts its own count, the cursor goes on", r.lines.length === 1 && r.cursor === C(9) && r.session.ended === false);
+    /* review 1: an end without lines, two tables at once, a busy table, a time no clock has */
+    w = link.listen({ ...B, cursor: C(9) }); await post({ session: "s2", table: "t", lines: [], ended: true }); r = await w; const r5 = await link.listen({ ...B, cursor: C(9), maxSeconds: 0 });
+    check("table: an end that brings no lines wakes it too, once", r.why === "ended" && r5.why === "time", JSON.stringify([r.why, r5.why]));
+    const two = new TableLink(cfg), T = (id, n) => two.take({ session: id, table: id, lines: [L(n, id + n)] }); T("a", 1); T("b", 1); T("a", 1); T("a", 2); two.take({ session: "b", table: "b", lines: [], ended: true }); T("a", 3); r = await two.listen({});
+    check("table: two tables at once: nothing doubled, one's end isn't the other's, the other table's lines say so", r.lines.length === 4 && r.session.table === "a" && !r.session.ended && r.lines.filter(l => l.table === "b").length === 1, JSON.stringify(r));
+    { const busy = new TableLink(cfg), h = await busy.listen({}); let k = 0; const say = () => busy.take({ session: "a", table: "a", lines: [L(++k, k === 1 ? "VA?" : "chatter", "player", "Kim")] }), iv = setInterval(say, 100); say(); const t = Date.now(); r = await busy.listen({ listener: h.listener, cursor: h.cursor, names: ["VA"], maxSeconds: 5, settleMs: 300 }); clearInterval(iv);
+      check("table: at a busy table a name still wakes it soon", r.why === "called" && Date.now() - t < 1200, `${Date.now() - t} ms`); }
+    check("table: a time no clock has is dropped", cleanLine({ n: 1, at: 1e300, text: "x" }) === null);
+    const far = await link.listen({ ...B, cursor: 42, maxSeconds: 0 }); check("table: a cursor from before a restart starts from what is held", far.lines.length === 9 && far.restarted === true, JSON.stringify(far).slice(0, 200));
+    const old = new TableLink({ tableKeepMin: 1 }, () => old.t); old.t = 0; old.take(S([L(1, "a")])); old.t = 61e3; check("table: lines are forgotten after tableKeepMin", old.since(0).length === 0);
+    for (let i = 0; i < 4; i++) link.take({ session: "s3", table: "t", lines: Array.from({ length: 200 }, (_, k) => L(i * 200 + k + 1, "x")) }); r = await link.listen({ ...B, cursor: C(9), maxSeconds: 0 });
+    check("table: at most 600 lines are held, and a listener that fell behind is told how many it missed", link.lines.length === 600 && r.missed === 200, `${link.lines.length} ${r.missed}`);
+    check("table: nothing said reaches the log or the status", !/secret words|longbow|hello/.test(logs.join("\n") + JSON.stringify(link.status())) && logs.length > 0, logs[0]);
+  } finally { srv.close(); srv.closeAllConnections?.(); }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) { let bad = 0; await tableTests((n, ok, i = "") => { if (!ok) bad++; console.log(`${ok ? "PASS" : "FAIL"} ${n}${i ? " — " + i : ""}`); }); process.exit(bad ? 1 : 0); }

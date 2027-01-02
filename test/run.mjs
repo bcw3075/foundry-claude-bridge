@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startStub } from "./stub-foundry.mjs";
 import { helperTests } from "./draft-helper.mjs";
+import { tableTests } from "./table.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
 import { askTools, costOf, failureWords, hardFailure, notionLine, notionTitle, planOf, ApiWorker } from "../src/worker.mjs";
@@ -37,7 +38,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
   benchCeiling: 1, benchUntil: new Date(Date.now() + 86400000).toISOString(), benchPollMs: 300, benchAtOnce: 3,
   paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.8,
-  draftPainter: true, draftHelperKey: DKEY, draftJobS: 3, draftMaxMB: 1,
+  draftPainter: true, draftHelperKey: DKEY, draftJobS: 3, draftMaxMB: 1, tableDoor: true, tableKey: DKEY,
   bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
   bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"`,
   bridgeBrowserCommand: `"${process.execPath}" -e "require('fs').writeFileSync('browser-ran.txt', '1'); if (require('fs').existsSync('browser-fail.txt')) process.exit(4)"` }));
@@ -818,6 +819,23 @@ try {
     await call("run_script", { code: "window.__stubPaint.ask = null; return 1" });
   }
 
+  /* ---- the table's door (0.24.0): on its own, then through the running bridge ---- */
+  await tableTests(check);
+  {
+    const tpost = async lines => { const b = Buffer.from(JSON.stringify({ session: "s1", table: "home", lines })), time = Date.now(), nonce = crypto.randomBytes(16).toString("hex"), hash = crypto.createHash("sha256").update(b).digest("hex");
+      return (await fetch(PUB + "/table/lines", { method: "POST", headers: { "x-draft-time": String(time), "x-draft-nonce": nonce, "x-draft-hash": hash, "x-draft-sig": crypto.sign(null, Buffer.from(`POST\n/table/lines\n${time}\n${nonce}\n${hash}`), DPRIV).toString("base64") }, body: b })).status; };
+    const WORDS = "zebra lantern password";
+    const h = await call("table_listen", {}), w = call("table_listen", { listener: h.data.listener, cursor: h.data.cursor, noteCursor: h.data.noteCursor, maxSeconds: 20 }), t0 = Date.now();
+    const st = await tpost([{ n: 1, at: Date.now(), who: "Gem", role: "GM", text: "Angel, " + WORDS }]), r = await w, took = Date.now() - t0;
+    check("table: through the bridge, a signed line wakes the waiting table_listen, with where the fight stands", h.ok && st === 200 && r.data.why === "called" && r.data.lines[0].text.includes(WORDS) && /^round 2, turn: Test Hero/.test(r.data.fight ?? "") && took < 5000, `${took} ms ${r.text.slice(0, 300)}`);
+    const n = call("table_listen", { listener: h.data.listener, cursor: r.data.cursor, noteCursor: r.data.noteCursor, maxSeconds: 20 });
+    await call("run_script", { code: "const m = await ChatMessage.create({ content: 'help me', whisper: ['u1'], speaker: {} }); m.author = { name: 'Gamemaster', isGM: true }; const p = await ChatMessage.create({ content: 'from a player', whisper: ['u1'], speaker: {} }); p.author = { name: 'Kim', isGM: false }; return 1" });
+    const g = await n, again = await call("table_listen", { listener: h.data.listener, cursor: g.data.cursor, noteCursor: g.data.noteCursor, maxSeconds: 2 }), lost = await call("table_listen", { listener: h.data.listener, cursor: r.data.cursor, noteCursor: r.data.noteCursor, maxSeconds: 2 });
+    check("table: the GM's /gm note wakes it once; a player's whisper doesn't", g.data.why === "note" && g.data.notes.length === 1 && g.data.notes[0].text === "help me" && again.data.why === "time" && lost.data.why === "note", g.text.slice(0, 300));
+    const files = ["bridge.log", "audit.log"].map(f => fs.readFileSync(path.join(dataDir, f), "utf8")).join("");
+    check("table: the words reach no log and no audit record; the status shows only that it is on", !files.includes(WORDS) && /"tool":"table_listen"/.test(files) && (await call("foundry_status", {})).data.table?.on === true);
+  }
+
   /* ---- the draft painter (0.16.0): the helper on the owner's PC fetches draft jobs through a signed door; never Google, never counted ---- */
   {
     const DIR = "worlds/pf2-test/angel-map-generator", DM = "local-klein";
@@ -1568,6 +1586,7 @@ try {
   await client2.connect(new StreamableHTTPClientTransport(new URL(PUB + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + ref.access_token } } }));
   const tools2 = (await client2.listTools()).tools.map(t => t.name);
   check("ui and admin tools absent when allowUi and allowAdmin are off", !tools2.some(t => /^ui_|^session$|^client_tools$|^module_swap$|^world_switch$|^package_update$/.test(t)) && tools2.includes("run_script"), tools2.join(","));
+  check("table: with tableDoor off (the default) there is no tool and no door", !tools2.includes("table_listen") && (await fetch(PUB + "/table/lines", { method: "POST", body: "{}" })).status === 404);
   check("fight tools stay when allowUi is off", tools2.includes("fight_wait") && tools2.includes("fight_plan"), tools2.join(","));
   const r2 = await client2.callTool({ name: "run_script", arguments: { code: "return 1", target: "gm" } });
   check("run_script on a session is refused when ui is off", r2.isError && /allowUi/.test(r2.content[0].text), r2.content[0].text);

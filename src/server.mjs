@@ -17,6 +17,7 @@ import { ApiWorker } from "./worker.mjs";
 import { BenchLane } from "./bench.mjs";
 import { Painter } from "./painter.mjs";
 import { draftRoutes } from "./draft.mjs";
+import { TableLink, tableRoutes } from "./table.mjs";
 import { confirmUpdate } from "./update.mjs";
 
 let cfg;
@@ -77,6 +78,9 @@ app.post("/approve", express.urlencoded({ extended: false }), (req, res) => prov
 /* the draft painter's door (0.16.0): the helper on the owner's PC fetches draft jobs with signed requests. Only when draftPainter is true;
    otherwise the routes don't exist and answer 404 like any unknown path */
 if (cfg.draftPainter === true) draftRoutes(app, cfg, painter, log);
+/* the table's door (0.24.0): what the owner's Discord bot hears, for table_listen. Only when tableDoor is true */
+const table = cfg.tableDoor === true ? new TableLink(cfg) : null;
+if (table) tableRoutes(app, cfg, table, log);
 
 app.get("/", (req, res) => res.type("text").send(`Foundry Claude Bridge\nAdd ${mcpUrl.href} as a custom connector in Claude.\nFoundry: ${foundry.state}\n`));   /* the reason it is down is in foundry_status, behind sign-in (0.13.0) */
 app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key", draft: cfg.draftPainter === true ? "on" : "off" }));   /* the helper's state only in foundry_status (signed in) */
@@ -88,7 +92,7 @@ app.all("/mcp", bearer, express.json({ limit: "4mb" }), async (req, res) => {
     "Tools that act inside the owner's Foundry VTT world as the bridge's GM user. Reads are safe; writes change the live game. Long map jobs return a job id for job_status. fight_wait and fight_plan let a chat think for Encounter Builder's monsters: wait for a turn, hand in a plan, wait again. "
     + (cfg.allowUi ? "The session, ui_* and client_tools tools act on hidden test sessions (gm, player) with real input; the runner's page is left alone unless forced. " : "")
     + (cfg.allowAdmin ? "module_swap puts a module release in place (backup and hash check); world_switch relaunches or changes the running world, refusing while other people are online unless forced; bridge_update installs a release of the bridge itself and restarts it." : "") });
-  registerTools(server, foundry, cfg, audit, sessions, worker, painter, { version: VERSION, restart: () => { setTimeout(() => shutdown(), 2000); setTimeout(() => process.exit(0), 20000).unref(); } });
+  registerTools(server, foundry, cfg, audit, sessions, worker, painter, { version: VERSION, table, restart: () => { setTimeout(() => shutdown(), 2000); setTimeout(() => process.exit(0), 20000).unref(); } });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on("close", () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
   try { await server.connect(transport); await transport.handleRequest(req, res, req.body); }
@@ -105,7 +109,7 @@ const listen = (host) => new Promise(res => { const s = app.listen(cfg.port, hos
   log("http", `listening on http://${host.includes(":") ? "[" + host + "]" : host}:${cfg.port}`); res(s); }); });
 for (const h of ["127.0.0.1", "::1"]) { const s = await listen(h); if (s) servers.push(s); }
 if (!servers.length) { log("http", `could not open port ${cfg.port} (is another copy of the bridge running?): stopping`); process.exit(1); }
-log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "off"}, ui ${cfg.allowUi ? "ALLOWED (" + cfg.uiWorlds.join(", ") + ")" : "off"}, api ${worker.on ? "on (Encounter Builder's API route)" : "off (no anthropicApiKey)"}, admin ${cfg.allowAdmin ? "ALLOWED (module_swap, world_switch, bridge_update)" : "off"}, paint ${painter.hasKey ? "on (" + cfg.paintModel + ")" : "off (no key file)"}, draft ${cfg.draftPainter === true ? (cfg.draftHelperKey ? "on (/draft, " + cfg.draftModel + ")" : "on but no draftHelperKey") : "off"}`);
+log("http", `public ${cfg.publicUrl}, scripts ${cfg.allowScripts ? "ALLOWED" : "off"}, ui ${cfg.allowUi ? "ALLOWED (" + cfg.uiWorlds.join(", ") + ")" : "off"}, api ${worker.on ? "on (Encounter Builder's API route)" : "off (no anthropicApiKey)"}, admin ${cfg.allowAdmin ? "ALLOWED (module_swap, world_switch, bridge_update)" : "off"}, paint ${painter.hasKey ? "on (" + cfg.paintModel + ")" : "off (no key file)"}, draft ${cfg.draftPainter === true ? (cfg.draftHelperKey ? "on (/draft, " + cfg.draftModel + ")" : "on but no draftHelperKey") : "off"}, table ${table ? (cfg.tableKey ? "on (/table)" : "on but no tableKey") : "off"}`);
 /* an update counts as good only once the new code serves and its browser has started (0.11.0; 0.7.0 confirmed on serving alone) */
 foundry.start().then(up => { if (up) confirmUpdate(cfg, log); else foundry.onLaunch = () => confirmUpdate(cfg, log); });
 painter.start();   /* with no key file it answers each ask "no key" */

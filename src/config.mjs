@@ -206,7 +206,17 @@ const DEFAULTS = {
   /* the helper counts as away when it hasn't polled for this long, in seconds */
   draftSeenS: 20,
   /* the largest painting the helper may send, in megabytes */
-  draftMaxMB: 20
+  draftMaxMB: 20,
+  /* ---- the table's door (0.24.0, src/table.mjs): the owner's Discord bot sends the lines said at her game to /table/lines, signed with its own key,
+     and a chat hears them with table_listen. Off unless true: no route, no tool. Lines are kept in memory only. ---- */
+  tableDoor: false,
+  /* the bot's public key (not a secret), in the forms draftHelperKey takes */
+  tableKey: "",
+  /* how long a line is kept, in minutes */
+  tableKeepMin: 30,
+  /* whether the game being played is this bridge's own world: then table_listen also brings the GM's /gm notes and where the fight stands. false on
+     a bridge beside another world (the test copy's), where those would be the wrong world's */
+  tableFoundry: true
 };
 
 export function loadConfig() {
