@@ -74,7 +74,14 @@ export async function tableTests(check) {
       say({ ...L(21, "Angel, two"), quick: true }); a = await call({ cursor: cur() - 1, maxSeconds: 0 }); say({ ...L(22, "Yes.", "angel", "Angel"), re: 21 }); a = await call({ cursor: a.cursor, maxSeconds: 6 });
       check("table: answered in between: no wake", a.why === "time" && a.lines.length === 1 && a.lines[0].text === "Yes.");
       { const o = q.listen({ ...N, cursor: cur(), maxSeconds: 3 }, { extra: async () => { await new Promise(r => setTimeout(r, 150)); return { notes: ["x"] }; } }); await new Promise(r => setTimeout(r, 30)); const n = await q.listen({}); a = await o; check("table: a chat that was replaced while Foundry was asked gets no notes", a.superseded === true && !a.notes); N.listener = n.listener; }
-      w = call(); say(L(32, "Angel, plain", "player")); a = await w; check("table: an unmarked line calls as before", a.why === "called" && a.lines[0].toYou); }
+      /* two questions at once, one handed on: whose it was */
+      w = call({ maxSeconds: 3 }); say({ ...L(41, "Angel, heal me", "player", "Kim"), quick: true }, { ...L(42, "Angel, heal Sam", "GM", "Dana"), quick: true }); say({ ...L(43, "(not for her)", "angel"), re: 41, skip: true }, { ...L(44, "On it.", "angel"), re: 42, handed: true }); a = await w;
+      check("table: a handed-on reply says whose question it was", a.why === "called" && a.lines.at(-1).ask?.who === "Dana" && a.lines.at(-1).ask.role === "GM" && a.lines.at(-1).ask.text === "Angel, heal Sam", JSON.stringify(a.lines.at(-1)));
+      /* no name in it, and no answer: still the chat's. The answer that then comes late doesn't call twice */
+      w = call({ maxSeconds: 9 }); say({ ...L(45, "and how far can I jump", "player", "Sam"), quick: true }); a = await w; check("table: a follow-up without a name that got no answer calls the chat", a.why === "called" && a.lines[0].toYou === true, JSON.stringify(a.lines));
+      w = call({ cursor: a.cursor }); say({ ...L(46, "Let me look.", "angel"), re: 45, handed: true }); a = await w; check("table: an answer later than that doesn't call again", a.why === "time" && a.lines.length === 1 && a.lines[0].late === true && !a.lines[0].toYou && !a.lines[0].handed, JSON.stringify(a.lines));
+      { const o = call({ maxSeconds: 8 }), n = call({ maxSeconds: 1 }); const t1 = Date.now(), gone = await o; check("table: a wait its chat gave up on ends when the next call comes", gone.superseded === true && Date.now() - t1 < 500 && (await n).why === "time" && q.waiting.size === 0); }
+      w = call(); say(L(52, "Angel, plain", "player")); a = await w; check("table: an unmarked line calls as before", a.why === "called" && a.lines[0].toYou); }
     check("table: nothing said reaches the log or the status", !/secret words|longbow|hello/.test(logs.join("\n") + JSON.stringify(link.status())) && logs.length > 0, logs[0]);
   } finally { srv.close(); srv.closeAllConnections?.(); }
 }

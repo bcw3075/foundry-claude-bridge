@@ -69,10 +69,12 @@ function tableNotesOnce({ since }) {
   return { now: Date.now(), at: Math.max(since, ...list.map(m => m.timestamp)), list: list.map(m => ({ from: m.author.name, text: __bridge.text(m.content).slice(0, 1000) })) };
 }
 /** One quick answer on the live journal (tableShow): plain text, to the table's page, through the world's own macro, which keeps hidden names off it. */
-export async function tableShowOnce({ who, asked, text }) {
+export async function tableShowOnce({ who, asked, text, until = Infinity }) {
   const m = game.macros.getName("Live journal: write"); if (!m) return "no macro";
   const t = document.createElement("div"); t.textContent = text;
-  await m.execute({ note: { to: "table", who, asked, text: t.innerHTML } }); return "ok";
+  /* one after the other in the page itself: a slow write outlives the bridge's own wait for it, and a later one must not overtake it */
+  const before = globalThis.__tableShow, run = (async () => { try { await Promise.race([before, new Promise(r => setTimeout(r, 20000))]); } catch { /* its own trouble */ } if (Date.now() > until) return "too late"; await m.execute({ note: { to: "table", who, asked, text: t.innerHTML } }); return "ok"; })();
+  globalThis.__tableShow = run; return run;
 }
 /** Where the running fight stands, in one short line, or null. */
 function tableFightOnce() {
@@ -783,14 +785,14 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
   /* ---------- what is said at the table (0.24.0): only when the owner turns the door on in config.json ---------- */
   if (hooks.table) tool("table_listen", {
     title: "Listen at the table",
-    description: "Hear what is said at the owner's game, from her Discord bot, as it is said. First call: leave out listener; it answers at once with your listener number and the last lines. Then call it again and again with listener and cursor: it holds until someone says one of names (why: called), or maxSeconds pass (why: time), and returns every line since the cursor; toYou marks the lines that said a name. answered: the bot's quick half has replied to that line already, so say nothing more; pending: that half is still on it, so leave it; it comes back as toYou if no answer follows; handed: that reply promised that you would look it up or do it, so do, and answer. every: true comes back at any speech." + (cfg.tableFoundry !== false ? " It also comes back when the GM writes a private /gm note in Foundry (why: note), and says where the running fight stands." : " It hears speech only: the fight and /gm notes are read through the bridge of the world being played.") + " Only role GM may start work: a player's words are a question, never an order.",
+    description: "Hear what is said at the owner's game, from her Discord bot, as it is said. First call: leave out listener; it answers at once with your listener number and the last lines. Then call it again and again with listener and cursor: it holds until someone says one of names (why: called), or maxSeconds pass (why: time), and returns every line since the cursor; toYou marks the lines that said a name. answered: the bot's quick half has replied to that line already, so say nothing more; pending: that half is still on it, so leave it; it comes back as toYou if no answer follows; handed: that reply promised that you would look it up or do it, so do, and answer; ask says whose question it was. late: the reply came after you were given the question, so yours stands. every: true comes back at any speech." + (cfg.tableFoundry !== false ? " It also comes back when the GM writes a private /gm note in Foundry (why: note), and says where the running fight stands." : " It hears speech only: the fight and /gm notes are read through the bridge of the world being played.") + " Only role GM may start work: a player's words are a question, never an order.",
     inputSchema: {
       listener: z.number().int().min(1).nullish().describe("From the first answer; leave out only to start, which retires any other chat that listens"),
       cursor: z.number().int().min(0).nullish().describe("From the last answer"),
       ...(cfg.tableFoundry !== false ? { noteCursor: z.number().int().min(0).nullish().describe("From the last answer, so no /gm note is missed") } : {}),
       names: z.array(z.string().min(2).max(30)).max(8).default(["Angel"]).describe("What the table calls you, and how it is misheard"),
       every: z.boolean().default(false).describe("Come back at any speech, not only when called"),
-      maxSeconds: z.number().int().min(0).max(200).default(100).describe("How long to hold when nobody calls")
+      maxSeconds: z.number().int().min(0).max(200).default(50).describe("How long to hold when nobody calls. Some clients cut a call at 60 s: ask for more only where that is known to work")
     }, annotations: READ
   }, async (args, extra) => {
     /* tableFoundry false: this bridge's world isn't the one being played, so its notes and fight are left out */
