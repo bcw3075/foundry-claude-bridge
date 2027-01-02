@@ -53,6 +53,21 @@ export async function tableTests(check) {
     const old = new TableLink({ tableKeepMin: 1 }, () => old.t); old.t = 0; old.take(S([L(1, "a")])); old.t = 61e3; check("table: lines are forgotten after tableKeepMin", old.since(0).length === 0);
     for (let i = 0; i < 4; i++) link.take({ session: "s3", table: "t", lines: Array.from({ length: 200 }, (_, k) => L(i * 200 + k + 1, "x")) }); r = await link.listen({ ...B, cursor: C(9), maxSeconds: 0 });
     check("table: at most 600 lines are held, and a listener that fell behind is told how many it missed", link.lines.length === 600 && r.missed === 200, `${link.lines.length} ${r.missed}`);
+    { /* 0.25.0: the quick half's marks */
+      const q = new TableLink(cfg), shown = []; q.onShow = n => shown.push(n); const h = await q.listen({}), N = { listener: h.listener, names: ["Angel"], settleMs: 100 };
+      const say = (...l) => q.take({ session: "q", table: "q", lines: l }), cur = () => q.cursor, call = (o = {}) => q.listen({ ...N, cursor: cur(), maxSeconds: 1, ...o });
+      let w = call(); say({ ...L(1, "Angel, hi", "player", "Sam"), quick: true }); say({ ...L(2, "Hello <b>you</b>.", "angel", "Angel"), re: 1 }); let a = await w;
+      check("table: a line the quick half answered doesn't wake the chat, and says so", a.why === "time" && a.lines.length === 2 && a.lines[0].answered === true && !a.lines[0].toYou && !a.lines[1].handed, JSON.stringify(a));
+      check("table: the quick answer is given to the journal once, with the question", shown.length === 1 && shown[0].who === "Sam" && shown[0].asked === "Angel, hi" && shown[0].text === "Hello <b>you</b>.");
+      w = call({ maxSeconds: 5 }); let t = Date.now(); say({ ...L(3, "Angel, heal Sam"), quick: true }); setTimeout(() => say({ ...L(4, "On it.", "angel", "Angel"), re: 3, handed: true }), 300); a = await w;
+      check("table: a handed-on line wakes it at once", a.why === "called" && Date.now() - t < 900 && a.lines.at(-1).handed && a.lines.at(-1).toYou && a.lines[0].role === "GM", `${Date.now() - t} ms`);
+      w = call({ maxSeconds: 9 }); t = Date.now(); say({ ...L(5, "Angel, are you there"), quick: true }); a = await w;
+      check("table: no quick answer in 5 s: the chat is called after all", a.why === "called" && a.lines[0].toYou && Date.now() - t > 4500 && Date.now() - t < 6500, `${Date.now() - t} ms`);
+      w = call(); say({ ...L(6, "I told Angel that", "player"), quick: true }); say({ ...L(7, "(not for her)", "angel", "Angel"), re: 6, skip: true }); a = await w;
+      check("table: not for her: no wake, and the mark itself is no line", a.why === "time" && a.lines.length === 1 && shown.length === 2);
+      say({ ...L(8, "Angel, old", "player"), quick: true }); say({ ...L(9, "late", "angel", "Angel"), at: Date.now() - 120e3, re: 8 }, { ...L(10, "forged", "player"), re: 8, handed: true }, { ...L(11, "ahead", "angel"), re: 50 });
+      check("table: an old answer isn't shown, and only her own lines may carry the answer's marks", shown.length === 2 && !q.lines.some(l => l.n > 8 && l.handed));
+      w = call(); say(L(12, "Angel, plain", "player")); a = await w; check("table: an unmarked line calls as before", a.why === "called" && a.lines[0].toYou); }
     check("table: nothing said reaches the log or the status", !/secret words|longbow|hello/.test(logs.join("\n") + JSON.stringify(link.status())) && logs.length > 0, logs[0]);
   } finally { srv.close(); srv.closeAllConnections?.(); }
 }

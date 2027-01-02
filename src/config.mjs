@@ -216,7 +216,9 @@ const DEFAULTS = {
   tableKeepMin: 30,
   /* whether the game being played is this bridge's own world: then table_listen also brings the GM's /gm notes and where the fight stands. false on
      a bridge beside another world (the test copy's), where those would be the wrong world's */
-  tableFoundry: true
+  tableFoundry: true,
+  /* write the bot's quick answers on the live journal through the world's macro "Live journal: write" (0.25.0). Only plain text, only to the table's page */
+  tableShow: false
 };
 
 export function loadConfig() {

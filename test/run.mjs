@@ -38,7 +38,7 @@ fs.writeFileSync(cfgPath, JSON.stringify({ publicUrl: PUB, port: PORT, foundryUr
   paintKeyFile: "test/.secrets/google-image-key.txt", paintUrl: "http://127.0.0.1:30999/stub/paint/v1beta/interactions", paintPollS: 1, paintRetryMs: 50, paintMaxPerHour: 8,
   benchCeiling: 1, benchUntil: new Date(Date.now() + 86400000).toISOString(), benchPollMs: 300, benchAtOnce: 3,
   paintBatchUrl: "http://127.0.0.1:30999/stub/paint/v1beta", paintBatchPollS: 1, paintMaxDollarsPerDay: 0.8,
-  draftPainter: true, draftHelperKey: DKEY, draftJobS: 3, draftMaxMB: 1, tableDoor: true, tableKey: DKEY,
+  draftPainter: true, draftHelperKey: DKEY, draftJobS: 3, draftMaxMB: 1, tableDoor: true, tableKey: DKEY, tableShow: true,
   bridgeRoot: "test/.bridge", bridgeBackupDir: "test/.bridge-backups", bridgeUpdateZip: "http://127.0.0.1:30999/stub/gh/bridge/release.zip", bridgeRestart: false,
   bridgeNpmCommand: `"${process.execPath}" -e "require('fs').writeFileSync('npm-ran.txt', String(Date.now())); if (require('fs').existsSync('npm-fail.txt')) process.exit(3)"`,
   bridgeBrowserCommand: `"${process.execPath}" -e "require('fs').writeFileSync('browser-ran.txt', '1'); if (require('fs').existsSync('browser-fail.txt')) process.exit(4)"` }));
@@ -832,6 +832,10 @@ try {
     await call("run_script", { code: "const m = await ChatMessage.create({ content: 'help me', whisper: ['u1'], speaker: {} }); m.author = { name: 'Gamemaster', isGM: true }; const p = await ChatMessage.create({ content: 'from a player', whisper: ['u1'], speaker: {} }); p.author = { name: 'Kim', isGM: false }; return 1" });
     const g = await n, again = await call("table_listen", { listener: h.data.listener, cursor: g.data.cursor, noteCursor: g.data.noteCursor, maxSeconds: 2 }), lost = await call("table_listen", { listener: h.data.listener, cursor: r.data.cursor, noteCursor: r.data.noteCursor, maxSeconds: 2 });
     check("table: the GM's /gm note wakes it once; a player's whisper doesn't", g.data.why === "note" && g.data.notes.length === 1 && g.data.notes[0].text === "help me" && again.data.why === "time" && lost.data.why === "note", g.text.slice(0, 300));
+    await call("run_script", { code: "globalThis.__lj = []; game.macros ??= {}; const was = game.macros.getName?.bind(game.macros); game.macros.getName = n => n === 'Live journal: write' ? { execute: async o => { __lj.push(o); } } : was?.(n); return 1" });
+    await tpost([{ n: 20, at: Date.now(), who: "Kim", role: "player", text: "Angel, hi", quick: true }, { n: 21, at: Date.now(), who: "Angel", role: "angel", text: "Hi <img src=x onerror=alert(1)> " + WORDS, re: 20 }]); await sleep(700);
+    const lj = await call("run_script", { code: "return __lj" }), note = JSON.stringify(lj.data);
+    check("table: a quick answer reaches the live journal's macro as plain text, to the table", /"to":"table"/.test(note) && /&lt;img/.test(note) && !/<img/.test(note) && /"who":"Kim"/.test(note), note.slice(0, 300));
     const files = ["bridge.log", "audit.log"].map(f => fs.readFileSync(path.join(dataDir, f), "utf8")).join("");
     check("table: the words reach no log and no audit record; the status shows only that it is on", !files.includes(WORDS) && /"tool":"table_listen"/.test(files) && (await call("foundry_status", {})).data.table?.on === true);
   }

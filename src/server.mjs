@@ -11,7 +11,7 @@ import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middlew
 import { loadConfig } from "./config.mjs";
 import { BridgeAuthProvider } from "./auth.mjs";
 import { FoundryClient } from "./foundry.mjs";
-import { registerTools } from "./tools.mjs";
+import { registerTools, tableShowOnce } from "./tools.mjs";
 import { SessionManager } from "./sessions.mjs";
 import { ApiWorker } from "./worker.mjs";
 import { BenchLane } from "./bench.mjs";
@@ -81,6 +81,8 @@ if (cfg.draftPainter === true) draftRoutes(app, cfg, painter, log);
 /* the table's door (0.24.0): what the owner's Discord bot hears, for table_listen. Only when tableDoor is true */
 const table = cfg.tableDoor === true ? new TableLink(cfg) : null;
 if (table) tableRoutes(app, cfg, table, log);
+/* one after the other, so two answers never write the page at once; a failure is logged without the words */
+if (table && cfg.tableShow === true) { let last = Promise.resolve(); table.onShow = note => { last = last.then(() => foundry.state === "ready" ? foundry.eval(tableShowOnce, note, { timeout: 8000 }) : "not connected").then(r => { if (r !== "ok") log("table", `a quick answer wasn't shown: ${r}`); }).catch(() => log("table", "a quick answer wasn't shown: the page refused it")); }; }
 
 app.get("/", (req, res) => res.type("text").send(`Foundry Claude Bridge\nAdd ${mcpUrl.href} as a custom connector in Claude.\nFoundry: ${foundry.state}\n`));   /* the reason it is down is in foundry_status, behind sign-in (0.13.0) */
 app.get("/health", (req, res) => res.json({ ok: true, foundry: foundry.state, since: foundry.since, api: !worker.on ? "off" : worker.stopped ? "stopped" : worker.running ? "listening" : "ready", paint: painter.hasKey ? (painter.busy ? "painting" : "ready") : "no key", draft: cfg.draftPainter === true ? "on" : "off" }));   /* the helper's state only in foundry_status (signed in) */
