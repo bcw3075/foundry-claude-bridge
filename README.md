@@ -67,6 +67,8 @@ None of them is ever logged, audited or shown by a tool.
 
 The draft painter (0.16.0, free) is apart from these: with `draftPainter: true` and `draftHelperKey` (the public key the helper on your PC prints; not a secret) in `config.json`, the map generator's draft asks (`draftModel`, "local-klein") wait for the helper on your PC, which fetches them from `/draft` on the bridge's public address with signed requests. Off by default, and then those addresses don't exist. `draftWaitS`, `draftJobS`, `draftSeenS` and `draftMaxMB` tune it (docs/DEVELOPING.md, "The draft painter").
 
+Hearing the table (0.24.0): with `tableDoor: true` and `tableKey` (the public key your Discord bot prints; not a secret) in `config.json`, the bot sends what is said at your game to `/table/lines` with signed requests, and Claude hears it with the `table_listen` tool. The words are kept in memory only. Off by default (docs/DEVELOPING.md, "The table's door").
+
 The helper for your PC is the `helper/` folder: copy it to the PC and follow [helper/README.md](helper/README.md) (Node only, no npm install).
 
 ## Testing without Foundry
