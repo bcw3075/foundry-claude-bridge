@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { startStub } from "./stub-foundry.mjs";
 import { helperTests } from "./draft-helper.mjs";
+import { tableShowOnce } from "../src/tools.mjs";
 import { tableTests } from "./table.mjs";
 import { hashPassphrase, tokenKey } from "../src/auth.mjs";
 import { playwrightIn, noScripts } from "../src/update.mjs";
@@ -836,6 +837,10 @@ try {
     await tpost([{ n: 20, at: Date.now(), who: "Kim", role: "player", text: "Angel, hi", quick: true }, { n: 21, at: Date.now(), who: "Angel", role: "angel", text: "Hi <img src=x onerror=alert(1)> " + WORDS, re: 20 }]); await new Promise(r => setTimeout(r, 700));
     const lj = await call("run_script", { code: "return __lj" }), note = JSON.stringify(lj.data);
     check("table: a quick answer reaches the live journal's macro as plain text, to the table", /"to":"table"/.test(note) && /&lt;img/.test(note) && !/<img/.test(note) && /"who":"Kim"/.test(note), note.slice(0, 300));
+    /* review 3: a write that outlives the bridge's wait isn't overtaken, and one that waited too long is dropped */
+    { const order = [], F = tableShowOnce, was = [globalThis.game, globalThis.document]; globalThis.game = { macros: { getName: () => ({ execute: async o => { const x = o.note.text; order.push("+" + x); await new Promise(r => setTimeout(r, x === "a" ? 400 : 1)); order.push("-" + x); } }) } }; globalThis.document = { createElement: () => ({ set textContent(v) { this.innerHTML = v; } }) };
+      const all = await Promise.all([F({ text: "a" }), F({ text: "b", until: Date.now() + 100 }), F({ text: "c", until: Date.now() + 9000 })]); [globalThis.game, globalThis.document] = was; delete globalThis.__tableShow;
+      check("table: a slow journal write is never overtaken, and an expired one is dropped", order.join("") === "+a-a+c-c" && all.join() === "ok,too late,ok", order.join("") + all); }
     const files = ["bridge.log", "audit.log"].map(f => fs.readFileSync(path.join(dataDir, f), "utf8")).join("");
     check("table: the words reach no log and no audit record; the status shows only that it is on", !files.includes(WORDS) && /"tool":"table_listen"/.test(files) && (await call("foundry_status", {})).data.table?.on === true);
   }

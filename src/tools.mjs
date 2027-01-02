@@ -73,7 +73,7 @@ export async function tableShowOnce({ who, asked, text, until = Infinity }) {
   const m = game.macros.getName("Live journal: write"); if (!m) return "no macro";
   const t = document.createElement("div"); t.textContent = text;
   /* one after the other in the page itself: a slow write outlives the bridge's own wait for it, and a later one must not overtake it */
-  const before = globalThis.__tableShow, run = (async () => { try { await Promise.race([before, new Promise(r => setTimeout(r, 20000))]); } catch { /* its own trouble */ } if (Date.now() > until) return "too late"; await m.execute({ note: { to: "table", who, asked, text: t.innerHTML } }); return "ok"; })();
+  const run = Promise.resolve(globalThis.__tableShow).catch(() => {}).then(async () => { if (Date.now() > until) return "too late"; await m.execute({ note: { to: "table", who, asked, text: t.innerHTML } }); return "ok"; });
   globalThis.__tableShow = run; return run;
 }
 /** Where the running fight stands, in one short line, or null. */
@@ -797,12 +797,14 @@ export function registerTools(server, foundry, cfg, audit, sessions = null, work
   }, async (args, extra) => {
     /* tableFoundry false: this bridge's world isn't the one being played, so its notes and fight are left out */
     /* noteCursor goes back and forth with the caller, so a note in an answer that never arrived is handed over again (review 1) */
+    const ticket = hooks.table.enter(args); if (ticket.superseded) return json(ticket);
     const here = cfg.tableFoundry !== false; let noteAt = args.noteCursor ?? null;
     const notes = async () => { if (foundry.state !== "ready") return null; try { return await foundry.eval(tableNotesOnce, { since: noteAt ?? Number.MAX_SAFE_INTEGER }, { timeout: 2500 }); } catch { return null; } };
     const look = async () => { const r = await notes(); if (!r) return null; if (noteAt == null) { noteAt = r.now; return null; } if (!r.list.length) return null; noteAt = r.at; return { notes: r.list }; };
     if (here && noteAt == null) await look();
-    const out = await hooks.table.listen(args, { signal: extra?.signal, extra: here ? look : null });
+    const out = await hooks.table.listen(args, { signal: extra?.signal, extra: here ? look : null, ticket });
     if (here && !out.superseded && foundry.state === "ready") try { const f = await foundry.eval(tableFightOnce, null, { timeout: 2500 }); if (f) out.fight = f; } catch { /* the lines matter more */ }
+    const gone = hooks.table.passed(ticket); if (gone) return json(gone); /* a newer call came while the fight was asked: it gets these lines */
     if (here && noteAt != null && !out.superseded) out.noteCursor = noteAt;
     return json(out);
   });
