@@ -67,7 +67,14 @@ export async function tableTests(check) {
       check("table: not for her: no wake, and the mark itself is no line", a.why === "time" && a.lines.length === 1 && shown.length === 2);
       say({ ...L(8, "Angel, old", "player"), quick: true }); say({ ...L(9, "late", "angel", "Angel"), at: Date.now() - 120e3, re: 8 }, { ...L(10, "forged", "player"), re: 8, handed: true }, { ...L(11, "ahead", "angel"), re: 50 });
       check("table: an old answer isn't shown, and only her own lines may carry the answer's marks", shown.length === 2 && !q.lines.some(l => l.n > 8 && l.handed));
-      w = call(); say(L(12, "Angel, plain", "player")); a = await w; check("table: an unmarked line calls as before", a.why === "called" && a.lines[0].toYou); }
+      a = null; say({ ...L(20, "Angel, one more"), quick: true }); const c0 = cur() - 1; a = await call({ cursor: c0, maxSeconds: 0 });
+      check("table: a call that ends while the quick half is on a line says pending, not toYou", a.lines.at(-1).pending === true && !a.lines.at(-1).toYou && a.cursor === cur(), JSON.stringify(a.lines.at(-1)));
+      t = Date.now(); a = await call({ cursor: a.cursor, maxSeconds: 9 }); check("table: and the next call still wakes for it when no answer comes", a.why === "called" && a.lines.length === 1 && a.lines[0].toYou && a.lines[0].text === "Angel, one more" && Date.now() - t > 4000 && Date.now() - t < 6500, `${Date.now() - t} ms ${JSON.stringify(a.lines)}`);
+      a = await call({ cursor: a.cursor, maxSeconds: 0 }); check("table: once", a.lines.length === 0);
+      say({ ...L(21, "Angel, two"), quick: true }); a = await call({ cursor: cur() - 1, maxSeconds: 0 }); say({ ...L(22, "Yes.", "angel", "Angel"), re: 21 }); a = await call({ cursor: a.cursor, maxSeconds: 6 });
+      check("table: answered in between: no wake", a.why === "time" && a.lines.length === 1 && a.lines[0].text === "Yes.");
+      { const o = q.listen({ ...N, cursor: cur(), maxSeconds: 3 }, { extra: async () => { await new Promise(r => setTimeout(r, 150)); return { notes: ["x"] }; } }); await new Promise(r => setTimeout(r, 30)); const n = await q.listen({}); a = await o; check("table: a chat that was replaced while Foundry was asked gets no notes", a.superseded === true && !a.notes); N.listener = n.listener; }
+      w = call(); say(L(32, "Angel, plain", "player")); a = await w; check("table: an unmarked line calls as before", a.why === "called" && a.lines[0].toYou); }
     check("table: nothing said reaches the log or the status", !/secret words|longbow|hello/.test(logs.join("\n") + JSON.stringify(link.status())) && logs.length > 0, logs[0]);
   } finally { srv.close(); srv.closeAllConnections?.(); }
 }
